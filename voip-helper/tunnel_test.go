@@ -250,6 +250,26 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	}
 }
 
+func TestForwardNeedsAPresharedKey(t *testing.T) {
+	priv := key.NewNode()
+	ci := tailcat.ConnInfo{
+		ServerPublic:      tailcat.NodePublic{NodePublic: priv.Public()},
+		ServerDiscoPublic: tailcat.DiscoPublicForNode(priv),
+		RegionID:          1,
+	}
+	local := freePort(t)
+	if f, err := forward(context.Background(), t.Logf, ci.Addr(), local, 5000); err == nil {
+		f.Close()
+		t.Fatal("forward took an address without a pre-shared key")
+	}
+	// Nothing was left listening.
+	if l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(local))); err != nil {
+		t.Fatalf("the local port is still taken: %v", err)
+	} else {
+		l.Close()
+	}
+}
+
 func TestArgsAreStrict(t *testing.T) {
 	if _, err := parseServeArgs([]string{"--key=new", "5000"}); err != nil {
 		t.Fatal(err)

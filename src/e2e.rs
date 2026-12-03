@@ -2,8 +2,9 @@
 //!
 //! Two KittyConnects in one process, a host and a friend, connect to each
 //! other through real tunnels: the official TailCat for the Hub, File Share,
-//! Port Forward and Mounts, and the VOIP helper for a room (voice and video
-//! over UDP, chat and attachments over TCP). Everything goes through the
+//! Port Forward (and a Minecraft LAN world) and Mounts, and the VOIP helper
+//! for a room (voice, video and its sound over UDP, chat and attachments over
+//! TCP) and a game API session. Everything goes through the
 //! app's own code for each tab, the same calls the page's buttons make, and
 //! carries random markers. `tools/encryption-check/run.sh` captures every
 //! packet on the machine meanwhile, and checks that no marker (and no code)

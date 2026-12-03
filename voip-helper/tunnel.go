@@ -184,6 +184,16 @@ type udpFlow struct {
 }
 
 func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, remote uint16) (*forwarder, error) {
+	// Only to an address with a pre-shared key. TailCat would connect to one
+	// without (for its 0.5.0 and earlier), leaving only the server's public
+	// key, which every relay sees, between a stranger and the tunnel.
+	ci, err := tailcat.ParseAddr(addr)
+	if err != nil {
+		return nil, err
+	}
+	if ci.PresharedKey.IsZero() {
+		return nil, errors.New("refusing an address without a WireGuard pre-shared key")
+	}
 	at := netip.AddrPortFrom(loopback, local)
 	tl, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(at))
 	if err != nil {
