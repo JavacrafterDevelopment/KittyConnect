@@ -59,9 +59,14 @@ func localRelay(t *testing.T) *tailcfg.DERPRegion {
 		RegionID:   1,
 		RegionCode: "D",
 		Nodes: []*tailcfg.DERPNode{{
-			Name:             "t1",
-			RegionID:         1,
-			HostName:         "T",
+			Name:     "t1",
+			RegionID: 1,
+			// Named by its loopback address: since TailCat 0.8.0, relay
+			// connections go through HTTPS_PROXY (or ALL_PROXY) when one
+			// is set, except to localhost and loopback addresses. Under
+			// any other name, a machine with a proxy would send this
+			// relay's connections there, and the proxy can't reach it.
+			HostName:         "127.0.0.1",
 			IPv4:             "127.0.0.1",
 			IPv6:             "none",
 			STUNPort:         uln.LocalAddr().(*net.UDPAddr).Port,
