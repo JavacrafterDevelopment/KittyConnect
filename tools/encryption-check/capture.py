@@ -15,11 +15,13 @@
           Everything in it must be WireGuard, disco (TailCat's path
           finding, NaCl-encrypted), STUN, or TailCat's "meow" introduction
           (public keys only).
-        - local: everything else, all on this machine between KittyConnect
-          and its own TailCat programs (127.0.0.1 / ::1). This never leaves
-          a real PC, so plaintext is expected here.
+        - local: between two loopback addresses (127.0.0.1 / ::1), all on
+          this machine between KittyConnect and its own TailCat programs.
+          This never leaves a real PC, so plaintext is expected here.
+        - outside: anything else, which on a real PC is the network. No
+          marker or code may ever be here.
       Then checks that no marker or code the test sent appears anywhere in
-      tunnel traffic, that every tunnel UDP packet is WireGuard, disco
+      tunnel or outside traffic, that every tunnel UDP packet is WireGuard, disco
       (TailCat's NaCl-encrypted path finding) or STUN, that everything the
       relay carried is WireGuard or disco, and how random the WireGuard
       payload bytes are. Exits 1 if anything fails.
@@ -132,6 +134,10 @@ def capture(out_path, stop_path):
 
 # -------------------------------------------------------------------- check
 
+def loopback(ip):
+    return ip.startswith("127.") or ip == "::1" or ip.startswith("::ffff:127.")
+
+
 def entropy(data):
     if not data:
         return 0.0
@@ -213,6 +219,7 @@ def check(cap_path, report_path, derp_port, label):
     needles["any KCMARK"] = b"KCMARK"
 
     found_tunnel = Counter()
+    found_outside = Counter()
     found_local = Counter()
     found_local_udp = Counter()
     kinds = Counter()
@@ -234,6 +241,11 @@ def check(cap_path, report_path, derp_port, label):
                     wg_payload += pay[16:]
             if proto == "tcp" and (sp == derp_port or dp == derp_port):
                 derp_streams[(src, sp, dst, dp)].append((seq, pay))
+        elif not (loopback(src) and loopback(dst)):
+            # Not TailCat's, and not between two loopback addresses: on a
+            # real PC this is the network itself.
+            for k in hits:
+                found_outside[k] += 1
         else:
             for k in hits:
                 found_local[k] += 1
@@ -267,18 +279,21 @@ def check(cap_path, report_path, derp_port, label):
     for o in odd:
         print(f"  unrecognised relayed packet: {len(o)} bytes, starts {o[:24].hex()}")
     print(f"WireGuard payload: {len(wg_payload):,} bytes, entropy {entropy(bytes(wg_payload)):.4f} bits/byte (8 = random)")
-    print("\nmarker / code                  seen on this PC (plaintext, expected)   seen in tunnel/relay traffic")
+    print("\nmarker / code                  seen on this PC (plaintext, expected)   seen in tunnel/relay traffic   seen outside loopback")
     fail = []
     for k in sorted(needles):
         local, udp, tun = found_local[k], found_local_udp[k], found_tunnel[k]
         note = f"{local} packets" + (f" ({udp} UDP)" if udp else "")
-        print(f"  {k:30} {note:40} {tun}")
+        out = found_outside[k]
+        print(f"  {k:30} {note:40} {tun:<30} {out}")
         if tun:
             fail.append(f"{k} appeared in tunnel/relay traffic")
+        if out:
+            fail.append(f"{k} left loopback outside the tunnel")
         # Codes never need to travel at all (only the room's, in a hub invite).
         if k != "any KCMARK" and not k.startswith("code:") and not local:
             fail.append(f"{k} never seen at all (the capture missed it, or it was never sent)")
-    for k in ("VoiceFriend", "VoiceHost", "Video", "GameUdp"):
+    for k in ("VoiceFriend", "VoiceHost", "Video", "ShareAudio", "GameUdp"):
         if found_local_udp[k] < 2:
             fail.append(f"{k} wasn't seen as UDP on both sides of a tunnel")
     if kinds.get("OTHER"):

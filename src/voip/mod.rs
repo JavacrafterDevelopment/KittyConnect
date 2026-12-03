@@ -1318,6 +1318,15 @@ impl Voip {
         }
     }
 
+    /// For the end-to-end check: one packet of a screen share's sound, as
+    /// the capture hands it to the media sender.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn test_share_audio(&self, seq: u32, opus: &[u8]) {
+        if let Some(m) = self.conn.as_ref().and_then(|c| c.media.as_ref()) {
+            m.urgent(media::share_audio(seq, opus));
+        }
+    }
+
     pub fn json(&self) -> Value {
         json!({
             "st": self.st,
