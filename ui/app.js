@@ -727,18 +727,20 @@ $('toast-dismiss').addEventListener('click', () => {
 });
 
 $('hub-room').addEventListener('click', (e) => {
-  const inv = e.target.closest('[data-hub-invite]');
-  if (inv) {
-    const to = hubState.members.filter((m) => m.id !== hubState.me && hubPicked.has(m.id)).map((m) => m.id);
-    return post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
-  }
   const kick = e.target.closest('[data-hub-kick]');
   if (kick) {
     const m = hubState.members.find((x) => x.id === Number(kick.dataset.hubKick));
     if (m && confirm(`Remove ${m.name} from the hub?`)) post({ cmd: 'hub.kick', id: m.id });
   }
 });
-$('hub-room').addEventListener('change', (e) => {
+// The Invite card sits outside the temporary hub's bar (a saved hub uses it too).
+$('hub-share').addEventListener('click', (e) => {
+  const inv = e.target.closest('[data-hub-invite]');
+  if (!inv) return;
+  const to = hubState.members.filter((m) => m.id !== hubState.me && hubPicked.has(m.id)).map((m) => m.id);
+  post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
+});
+$('hub-share').addEventListener('change', (e) => {
   const pick = e.target.closest('[data-hub-pick]');
   if (!pick) return;
   const id = Number(pick.dataset.hubPick);
