@@ -15,8 +15,9 @@
           Everything in it must be WireGuard, disco (TailCat's path
           finding, NaCl-encrypted), STUN, or TailCat's "meow" introduction
           (public keys only).
-        - local: between two loopback addresses (127.0.0.1 / ::1), all on
-          this machine between KittyConnect and its own TailCat programs.
+        - local: between two loopback addresses (127.0.0.1 / ::1), or
+          multicast from one that can't leave (loopback interface, TTL 0), all
+          on this machine between KittyConnect and its own TailCat programs.
           This never leaves a real PC, so plaintext is expected here.
         - outside: anything else, which on a real PC is the network. No
           marker or code may ever be here.
@@ -110,21 +111,21 @@ def capture(out_path, stop_path):
         if eth == 0x0800:
             ip = frame[14:]
             ihl = (ip[0] & 0xF) * 4
-            proto, body = ip[9], ip[ihl:]
+            proto, body, ttl = ip[9], ip[ihl:], ip[8]
             src, dst = socket.inet_ntop(socket.AF_INET, ip[12:16]), socket.inet_ntop(socket.AF_INET, ip[16:20])
         elif eth == 0x86DD:
             ip = frame[14:]
-            proto, body = ip[6], ip[40:]
+            proto, body, ttl = ip[6], ip[40:], ip[7]
             src, dst = socket.inet_ntop(socket.AF_INET6, ip[8:24]), socket.inet_ntop(socket.AF_INET6, ip[24:40])
         else:
             continue
         if proto == 6 and len(body) >= 20:
             sp, dp, seq = struct.unpack("!HHI", body[:8])
             off = (body[12] >> 4) * 4
-            packets.append(("tcp", src, sp, dst, dp, seq, bytes(body[off:])))
+            packets.append(("tcp", src, sp, dst, dp, seq, bytes(body[off:]), sa[0], ttl))
         elif proto == 17 and len(body) >= 8:
             sp, dp = struct.unpack("!HH", body[:4])
-            packets.append(("udp", src, sp, dst, dp, 0, bytes(body[8:])))
+            packets.append(("udp", src, sp, dst, dp, 0, bytes(body[8:]), sa[0], ttl))
     stop.set()
     owners_snapshot(owners)
     with open(out_path, "wb") as f:
@@ -136,6 +137,16 @@ def capture(out_path, stop_path):
 
 def loopback(ip):
     return ip.startswith("127.") or ip == "::1" or ip.startswith("::ffff:127.")
+
+
+def stays_here(src, dst, ifname, ttl):
+    """Between two loopback addresses, or multicast from loopback that can't
+    leave this machine (on the loopback interface, with TTL 0: Minecraft LAN
+    announcements to a joiner's own Minecraft)."""
+    if loopback(src) and loopback(dst):
+        return True
+    multicast = dst.startswith("224.") or dst.lower().startswith("ff")
+    return multicast and loopback(src) and ifname == "lo" and ttl == 0
 
 
 def entropy(data):
@@ -226,7 +237,7 @@ def check(cap_path, report_path, derp_port, label):
     tunnel_bytes = 0
     wg_payload = bytearray()
     derp_streams = defaultdict(list)
-    for proto, src, sp, dst, dp, seq, pay in packets:
+    for proto, src, sp, dst, dp, seq, pay, ifname, ttl in packets:
         is_relay = relay_socket(proto, sp) or relay_socket(proto, dp)
         is_tunnel = is_relay or tunnel_socket(proto, sp) or tunnel_socket(proto, dp)
         hits = [k for k, n in needles.items() if n in pay]
@@ -241,7 +252,7 @@ def check(cap_path, report_path, derp_port, label):
                     wg_payload += pay[16:]
             if proto == "tcp" and (sp == derp_port or dp == derp_port):
                 derp_streams[(src, sp, dst, dp)].append((seq, pay))
-        elif not (loopback(src) and loopback(dst)):
+        elif not stays_here(src, dst, ifname, ttl):
             # Not TailCat's, and not between two loopback addresses: on a
             # real PC this is the network itself.
             for k in hits:
