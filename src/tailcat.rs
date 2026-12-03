@@ -30,7 +30,7 @@ use crate::UserEvent;
 
 /// The TailCat version of both programs. The VOIP helper's `go.mod` must name
 /// the same one (the build checks).
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 #[cfg(windows)]
 static OFFICIAL: &[u8] = include_bytes!("../vendor/tailcat.exe");
 #[cfg(windows)]

@@ -151,21 +151,21 @@ mod tests {
 
     #[test]
     fn only_kittyconnects_tailcat_programs() {
-        assert!(is_ours("tailcat-0.7.0.exe"));
-        assert!(is_ours("kc-voip-0.7.1-tc0.7.0.exe"));
-        assert!(is_ours("KC-VOIP-0.6.0-tc0.7.0.EXE"));
-        assert!(!is_ours("tailcat-0.7.0.exe.part"));
+        assert!(is_ours("tailcat-0.8.0.exe"));
+        assert!(is_ours("kc-voip-0.7.1-tc0.8.0.exe"));
+        assert!(is_ours("KC-VOIP-0.6.0-tc0.8.0.EXE"));
+        assert!(!is_ours("tailcat-0.8.0.exe.part"));
         assert!(!is_ours("notepad.exe"));
         assert!(!is_ours("tailcat.dll"));
-        assert!(!is_ours("other-tailcat-0.7.0.exe"));
+        assert!(!is_ours("other-tailcat-0.8.0.exe"));
     }
 
     #[test]
     fn every_command_names_one_program() {
         let progs: Vec<PathBuf> = if cfg!(windows) {
-            vec![r"C:\Users\Tom & Jerry\KittyConnect\KittyConnect.exe".into(), r"C:\x\data\bin\tailcat-0.7.0.exe".into()]
+            vec![r"C:\Users\Tom & Jerry\KittyConnect\KittyConnect.exe".into(), r"C:\x\data\bin\tailcat-0.8.0.exe".into()]
         } else {
-            vec!["/Users/Tom & Jerry/KittyConnect/KittyConnect.exe".into(), "/x/data/bin/tailcat-0.7.0.exe".into()]
+            vec!["/Users/Tom & Jerry/KittyConnect/KittyConnect.exe".into(), "/x/data/bin/tailcat-0.8.0.exe".into()]
         };
         let cmd = command(&progs);
         let parts: Vec<&str> = cmd.split(" & netsh").collect();

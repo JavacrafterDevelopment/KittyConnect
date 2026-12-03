@@ -283,14 +283,14 @@ share kills its code for good, and the next start gets a new one.
 
 - Two TailCat programs are embedded in the exe and unpacked to `data\bin\` on
   first use:
-  - **TailCat 0.7.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
+  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
     TailCat's security updates by bumping one version. On Windows it's **the
     official build** (hash-pinned). TailCat publishes no macOS build, so on a
     Mac it's built from TailCat's source at the same version, with the official
     build tags and flags, the way Homebrew builds it
     (`tools/build-tailcat-macos.sh`).
   - **`kc-voip`**, for VOIP rooms only. It's built from `voip-helper\` on the
-    TailCat *library*, the same version 0.7.0, and takes the same `serve` and
+    TailCat *library*, the same version 0.8.0, and takes the same `serve` and
     `forward` commands. The difference is that it carries UDP as well as TCP
     on the room's port, which voice and screen share need; the official
     command line only forwards TCP. It's built with the same Go build tags as
@@ -298,6 +298,10 @@ share kills its code for good, and the next start gets a new one.
     and the WireGuard pre-shared key, and has no other options. When the
     official tailcat can serve UDP itself, rooms can go back to it and
     `voip-helper\` can be deleted.
+- Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
+  or `ALL_PROXY`, or Windows' own proxy settings), as TailCat does since 0.8.0,
+  so they work behind a proxy too. The proxy only sees the relay connection,
+  and everything in it is WireGuard-encrypted.
 - Each has its own home and config folder, `data\tailcat-home\` and
   `data\voip-home\`, so no keys or settings go into your user profile, and the
   two never share any.

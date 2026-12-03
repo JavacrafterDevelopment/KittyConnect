@@ -9,8 +9,8 @@
 
 $ErrorActionPreference = 'Stop'
 
-$version = '0.7.0'
-$sha256  = 'f04cac07e3bf6c700b0b543df0d3315a3b312cd5a05ee76714e1cc848e9b2dff'
+$version = '0.8.0'
+$sha256  = '55d8c33f474fb2ecac31bc433ab9d713844e2bf80605737b1de9448ada747243'
 $zipName = "tailcat_${version}_windows_amd64.zip"
 
 $root   = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
