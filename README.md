@@ -294,8 +294,11 @@ share kills its code for good, and the next start gets a new one.
     `forward` commands. The difference is that it carries UDP as well as TCP
     on the room's port, which voice and screen share need; the official
     command line only forwards TCP. It's built with the same Go build tags as
-    the official binaries, listens only on `127.0.0.1`, always uses a new key
-    and the WireGuard pre-shared key, and has no other options. When the
+    the official binaries, listens only on `127.0.0.1`, always uses a new key,
+    the WireGuard pre-shared key and TailCat's hybrid post-quantum
+    (ML-KEM-768) handshake, and has no other options. It joins only room and
+    game codes that use the hybrid handshake, so a code from an older
+    Portside is refused with a note to update. When the
     official tailcat can serve UDP itself, rooms can go back to it and
     `voip-helper\` can be deleted.
 - Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`

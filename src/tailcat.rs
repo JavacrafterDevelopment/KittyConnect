@@ -292,15 +292,24 @@ const PSK_MISSING: &str =
 ///   leaves only the server's public key, something every relay sees,
 ///   between a stranger and the tunnel. KittyConnect has never made such a
 ///   code, so one is either very old or made to look like ours.
+/// - `forward` on `kc-voip` (rooms and game sessions) only goes to an
+///   address for TailCat's hybrid post-quantum handshake, which `kc-voip`
+///   always serves. One without is from an older KittyConnect.
 pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, String> {
     let mut out = args.to_vec();
     match args.first().map(String::as_str) {
         Some("serve") if binary == Binary::Official => out.insert(1, "--psk=true".into()),
         Some("forward") if !args.get(1).is_some_and(|a| has_psk(a)) => return Err(PSK_MISSING.into()),
+        Some("forward") if binary == Binary::Voip && !args.get(1).is_some_and(|a| is_hybrid(a)) => {
+            return Err(HYBRID_MISSING.into())
+        }
         _ => {}
     }
     Ok(out)
 }
+
+const HYBRID_MISSING: &str =
+    "That code is from an older Portside without post-quantum encryption, so it won't be joined. Ask your friend to update Portside and send a new code.";
 
 /// True if a tailcat address carries a WireGuard pre-shared key: 32 bytes,
 /// or 16 in an address for TailCat's hybrid (post-quantum) handshake, and
@@ -310,11 +319,23 @@ pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, Stri
 /// `"q"` is the pre-shared key and `"y"` says hybrid. This reads just enough
 /// CBOR to find them, and calls anything it can't read "no key".
 pub fn has_psk(addr: &str) -> bool {
+    psk_hybrid(addr).is_some()
+}
+
+/// True if a tailcat address is for TailCat's hybrid (post-quantum,
+/// ML-KEM-768) handshake and carries a pre-shared key (see [`has_psk`]).
+pub fn is_hybrid(addr: &str) -> bool {
+    psk_hybrid(addr) == Some(true)
+}
+
+/// For an address with a valid pre-shared key, whether it says hybrid.
+/// None for one without a key, or anything that can't be read.
+fn psk_hybrid(addr: &str) -> Option<bool> {
     use base64::Engine as _;
-    let Some(rest) = addr.strip_prefix("tc") else { return false };
-    let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest) else { return false };
+    let rest = addr.strip_prefix("tc")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest).ok()?;
     let mut c = Cbor { b: &b, i: 0 };
-    let Some((5, n)) = c.head() else { return false };
+    let Some((5, n)) = c.head() else { return None };
     let (mut psk, mut hybrid) = (None, false);
     for _ in 0..n {
         let key = match c.head() {
@@ -337,14 +358,15 @@ pub fn has_psk(addr: &str) -> bool {
             None => false,
         };
         if !ok {
-            return false;
+            return None;
         }
     }
     let want = if hybrid { 16 } else { 32 };
-    c.i == b.len() && psk.is_some_and(|k| k.len() == want && k.iter().any(|&x| x != 0))
+    let valid = c.i == b.len() && psk.is_some_and(|k| k.len() == want && k.iter().any(|&x| x != 0));
+    valid.then_some(hybrid)
 }
 
-/// Just enough of a CBOR reader for [`has_psk`]: definite lengths only, as
+/// Just enough of a CBOR reader for [`psk_hybrid`]: definite lengths only, as
 /// TailCat writes them.
 struct Cbor<'a> {
     b: &'a [u8],
@@ -871,10 +893,22 @@ mod tests {
         assert_eq!(checked_args(Binary::Voip, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--key=new", "8080"]));
         // Joining: only addresses with one, on either program.
         for b in [Binary::Official, Binary::Voip] {
-            assert!(checked_args(b, &v(&["forward", PSK_07, "5000:80"])).is_ok());
             assert!(checked_args(b, &v(&["forward", HYBRID_08, "5000:80"])).is_ok());
             assert_eq!(checked_args(b, &v(&["forward", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
+            assert_eq!(checked_args(b, &v(&["forward", HYBRID_NO_PSK_08, "5000:80"])).unwrap_err(), PSK_MISSING);
             assert!(checked_args(b, &v(&["forward"])).is_err());
+        }
+        // Rooms and game sessions (kc-voip) join hybrid addresses only.
+        for a in [PSK_07, PSK_08, EMBEDDED_07] {
+            assert_eq!(checked_args(Binary::Voip, &v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+        }
+    }
+
+    #[test]
+    fn sees_the_hybrid_handshake_in_an_address() {
+        assert!(is_hybrid(HYBRID_08));
+        for a in [PSK_07, NO_PSK_07, EMBEDDED_07, PSK_08, HYBRID_NO_PSK_08, "tc", "hello"] {
+            assert!(!is_hybrid(a), "{a}");
         }
     }
 

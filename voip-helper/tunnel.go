@@ -51,9 +51,12 @@ func serve(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.D
 		fmt.Fprintf(os.Stderr, "# Selected bootstrap relay region %v, %v\n", region.RegionID, region.RegionName)
 	}
 
-	// A fresh identity and pre-shared key for every room.
+	// A fresh identity and pre-shared key for every room, and the hybrid
+	// post-quantum (ML-KEM-768) handshake, whose post-quantum protection
+	// doesn't depend on the code staying secret. Its address carries a
+	// 128-bit pre-shared key, which both ends use in its ForHybrid form.
 	priv := key.NewNode()
-	psk := tailcat.NewPresharedKey()
+	psk := tailcat.NewPresharedKey().ForHybrid()
 	if psk.IsZero() {
 		return nil, "", errors.New("refusing to serve without a WireGuard pre-shared key")
 	}
@@ -62,6 +65,7 @@ func serve(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.D
 	s := &tailcat.Server{
 		Key:          priv,
 		PresharedKey: psk,
+		Hybrid:       true,
 		Logf:         logf,
 		Region:       region,
 		// The packet filter admits only this port, TCP and UDP, and the
@@ -111,6 +115,7 @@ func serve(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.D
 		ServerPublic:      tailcat.NodePublic{NodePublic: priv.Public()},
 		ServerDiscoPublic: tailcat.DiscoPublicForNode(priv),
 		PresharedKey:      psk,
+		Hybrid:            true,
 	}
 	if embed {
 		ci.Region = []*tailcfg.DERPRegion{region}
@@ -184,15 +189,22 @@ type udpFlow struct {
 }
 
 func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, remote uint16) (*forwarder, error) {
-	// Only to an address with a pre-shared key. TailCat would connect to one
-	// without (for its 0.5.0 and earlier), leaving only the server's public
-	// key, which every relay sees, between a stranger and the tunnel.
+	// Only to a hybrid address with a pre-shared key. TailCat would connect
+	// to one without a key (for its 0.5.0 and earlier), leaving only the
+	// server's public key, which every relay sees, between a stranger and
+	// the tunnel.
 	ci, err := tailcat.ParseAddr(addr)
 	if err != nil {
 		return nil, err
 	}
 	if ci.PresharedKey.IsZero() {
 		return nil, errors.New("refusing an address without a WireGuard pre-shared key")
+	}
+	// Only to a hybrid address. Every room kc-voip serves is one; an address
+	// without it is from an older KittyConnect, and joining it would fall
+	// back to the classic handshake.
+	if !ci.Hybrid {
+		return nil, errors.New("refusing an address without the hybrid post-quantum handshake (update the host's KittyConnect)")
 	}
 	at := netip.AddrPortFrom(loopback, local)
 	tl, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(at))

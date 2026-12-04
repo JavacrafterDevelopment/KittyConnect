@@ -22,6 +22,9 @@
 //   - The WireGuard pre-shared key is always on. There is no --psk option,
 //     and forward refuses an address without one.
 //   - Every room gets a new ephemeral key (--key=new is the only key mode).
+//   - Every room uses TailCat's hybrid post-quantum (ML-KEM-768) handshake.
+//     There is no --hybrid option: serve always uses it, and forward refuses
+//     an address without it.
 package main
 
 import (

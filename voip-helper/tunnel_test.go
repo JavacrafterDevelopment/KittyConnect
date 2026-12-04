@@ -192,6 +192,9 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	if ci.PresharedKey.IsZero() {
 		t.Fatal("the address must carry a WireGuard pre-shared key")
 	}
+	if !ci.Hybrid {
+		t.Fatal("the address must use the hybrid post-quantum handshake")
+	}
 
 	local := freePort(t)
 	f, err := forward(ctx, t.Logf, addr, local, room.port)
@@ -250,23 +253,37 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	}
 }
 
-func TestForwardNeedsAPresharedKey(t *testing.T) {
+// forward refuses an address without a pre-shared key (hybrid or not), and
+// a classic address that has one: rooms are hybrid only.
+func TestForwardNeedsHybridWithAPresharedKey(t *testing.T) {
 	priv := key.NewNode()
-	ci := tailcat.ConnInfo{
-		ServerPublic:      tailcat.NodePublic{NodePublic: priv.Public()},
-		ServerDiscoPublic: tailcat.DiscoPublicForNode(priv),
-		RegionID:          1,
-	}
-	local := freePort(t)
-	if f, err := forward(context.Background(), t.Logf, ci.Addr(), local, 5000); err == nil {
-		f.Close()
-		t.Fatal("forward took an address without a pre-shared key")
-	}
-	// Nothing was left listening.
-	if l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(local))); err != nil {
-		t.Fatalf("the local port is still taken: %v", err)
-	} else {
-		l.Close()
+	for _, tc := range []struct {
+		name   string
+		psk    tailcat.PresharedKey
+		hybrid bool
+	}{
+		{"no pre-shared key", tailcat.PresharedKey{}, false},
+		{"hybrid, no pre-shared key", tailcat.PresharedKey{}, true},
+		{"classic handshake", tailcat.NewPresharedKey(), false},
+	} {
+		ci := tailcat.ConnInfo{
+			ServerPublic:      tailcat.NodePublic{NodePublic: priv.Public()},
+			ServerDiscoPublic: tailcat.DiscoPublicForNode(priv),
+			PresharedKey:      tc.psk,
+			Hybrid:            tc.hybrid,
+			RegionID:          1,
+		}
+		local := freePort(t)
+		if f, err := forward(context.Background(), t.Logf, ci.Addr(), local, 5000); err == nil {
+			f.Close()
+			t.Fatalf("%s: forward took the address", tc.name)
+		}
+		// Nothing was left listening.
+		if l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(local))); err != nil {
+			t.Fatalf("%s: the local port is still taken: %v", tc.name, err)
+		} else {
+			l.Close()
+		}
 	}
 }
 
