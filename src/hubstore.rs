@@ -20,6 +20,14 @@
 //! On disk, in the data folder: `hubs/<id>/hub.json` and
 //! `hubs/<id>/key.private.json` (TailCat's own key file). An expired hub is
 //! deleted, key and all.
+//!
+//! Every saved hub and every address book entry also says which format it
+//! was made in (`v`; a file or message from before formats were numbered
+//! has none, which reads as 0, the oldest). That's so a release that breaks
+//! old saved hubs can drop them: raise [`HUB_FORMAT`], set
+//! [`MIN_HUB_FORMAT`] to the oldest format that still works, and turn on
+//! [`DROP_OUTDATED`]. With it off (the default) nothing is ever dropped for
+//! its format, whatever the numbers say.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +45,27 @@ pub const MAX_BOOK: usize = 64;
 /// Codes deleted from a hub, remembered so an old copy can't bring them back.
 pub const MAX_GONE: usize = 128;
 
+/// The format this version saves hubs and address book entries in. Raise it
+/// whenever saved hubs or codes change in a way older ones can't follow.
+/// (0: from before formats were numbered.)
+pub const HUB_FORMAT: u32 = 1;
+/// The oldest format still kept, when [`DROP_OUTDATED`] is on.
+pub const MIN_HUB_FORMAT: u32 = 0;
+/// Off by default. Turn it on in a release that breaks old saved hubs: then
+/// at startup every saved hub older than [`MIN_HUB_FORMAT`] is deleted, key
+/// and all, and address book entries older than it are dropped (from our
+/// own books, and from whatever books arrive).
+pub const DROP_OUTDATED: bool = false;
+
+/// The oldest format kept right now: None if nothing is dropped.
+pub fn keep_from() -> Option<u32> {
+    DROP_OUTDATED.then_some(MIN_HUB_FORMAT)
+}
+
+fn outdated(v: u32, keep_from: Option<u32>) -> bool {
+    keep_from.is_some_and(|min| v < min)
+}
+
 /// One person's code for the hub.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -46,6 +75,9 @@ pub struct Entry {
     /// 0 from KittyConnect 0.12.0, which didn't say).
     #[serde(default)]
     pub at: u64,
+    /// The format the code was made in ([`HUB_FORMAT`]; 0 if it didn't say).
+    #[serde(default)]
+    pub v: u32,
 }
 
 /// A code deleted from the hub, and when.
@@ -89,6 +121,9 @@ pub struct Saved {
     /// When the address book last changed (0: not since it was saved).
     #[serde(default)]
     pub updated: u64,
+    /// The format it was saved in ([`HUB_FORMAT`]; 0 if it didn't say).
+    #[serde(default)]
+    pub v: u32,
 }
 
 pub fn now() -> u64 {
@@ -114,11 +149,13 @@ pub fn clamp_life(secs: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    /// The oldest format kept ([`keep_from`]).
+    keep_from: Option<u32>,
 }
 
 impl Default for Store {
     fn default() -> Store {
-        Store { root: crate::portable::data_dir().join("hubs") }
+        Store { root: crate::portable::data_dir().join("hubs"), keep_from: keep_from() }
     }
 }
 
@@ -126,7 +163,14 @@ impl Store {
     /// Somewhere else (the end-to-end check runs two apps on one PC).
     #[cfg(test)]
     pub fn at(root: PathBuf) -> Store {
-        Store { root }
+        Store { root, keep_from: keep_from() }
+    }
+
+    /// As if [`DROP_OUTDATED`] were on, keeping `min` and newer.
+    #[cfg(test)]
+    pub fn keeping_from(mut self, min: u32) -> Store {
+        self.keep_from = Some(min);
+        self
     }
 
     fn dir(&self, id: &str) -> Option<PathBuf> {
@@ -139,7 +183,9 @@ impl Store {
     }
 
     /// Every saved hub that hasn't expired, soonest to expire first. Expired
-    /// or broken ones are deleted.
+    /// or broken ones are deleted, and so are outdated ones when
+    /// [`DROP_OUTDATED`] is on (and their outdated address book entries
+    /// dropped).
     pub fn load_all(&self) -> Vec<Saved> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(&self.root) else { return out };
@@ -152,9 +198,15 @@ impl Store {
         let saved = std::fs::read(e.path().join("hub.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
-            .filter(|s| s.id == name && s.expires > now && self.key_path(&s.id).is_some_and(|k| k.is_file()));
+            .filter(|s| s.id == name && s.expires > now && self.key_path(&s.id).is_some_and(|k| k.is_file()))
+            .filter(|s| !outdated(s.v, self.keep_from));
         match saved {
-            Some(s) => out.push(s),
+            Some(mut s) => {
+                if drop_outdated(&mut s.book, self.keep_from) {
+                    let _ = self.store(&s);
+                }
+                out.push(s)
+            }
             None => self.delete(&name),
         }
     }
@@ -187,13 +239,25 @@ impl Store {
 }
 
 /// An address book entry as it arrives: a hub code (written out clean), a
-/// name and when. None if it isn't one.
-pub fn entry(name: &str, code_text: &str, at: u64) -> Option<Entry> {
+/// name, when, and the format the code was made in. None if it isn't one.
+pub fn entry(name: &str, code_text: &str, at: u64, v: u32) -> Option<Entry> {
     let mut name = crate::hub::clean(name, crate::peers::MAX_NAME);
     if name.is_empty() {
         name = "Someone".into();
     }
-    Some(Entry { name, code: clean_code(code_text)?, at: when(at) })
+    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v })
+}
+
+/// A format number from a message (`"v"`): 0 if it doesn't say.
+pub fn format_from(msg: &serde_json::Value) -> u32 {
+    msg["v"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
+}
+
+/// Drops address book entries older than `keep_from`. True if any went.
+fn drop_outdated(book: &mut Vec<Entry>, keep_from: Option<u32>) -> bool {
+    let before = book.len();
+    book.retain(|e| !outdated(e.v, keep_from));
+    book.len() != before
 }
 
 /// A hub code written out clean. None if it isn't one.
@@ -211,9 +275,16 @@ fn when(at: u64) -> u64 {
 /// Merges another copy's book into ours, code by code, newest wins: an entry
 /// (someone saved it, or renamed) against our entry for that code, or
 /// against a deletion. A deletion wins a tie. Keeps the book within
-/// [`MAX_BOOK`] and the deletions within [`MAX_GONE`]. True if anything changed.
+/// [`MAX_BOOK`] and the deletions within [`MAX_GONE`]. With
+/// [`DROP_OUTDATED`] on, outdated entries are dropped, ours and theirs. True
+/// if anything changed.
 pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], deletes: &[Gone]) -> bool {
+    merge_keeping(book, gone, entries, deletes, keep_from())
+}
+
+fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], deletes: &[Gone], keep_from: Option<u32>) -> bool {
     let (book_before, gone_before) = (book.clone(), gone.clone());
+    drop_outdated(book, keep_from);
     for d in deletes {
         let Some(code) = clean_code(&d.code) else { continue };
         let at = when(d.at);
@@ -225,7 +296,10 @@ pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], del
         book.retain(|e| !(e.code == code && e.at <= at));
     }
     for e in entries {
-        let Some(e) = entry(&e.name, &e.code, e.at) else { continue };
+        if outdated(e.v, keep_from) {
+            continue;
+        }
+        let Some(e) = entry(&e.name, &e.code, e.at, e.v) else { continue };
         if let Some(g) = gone.iter().find(|g| g.code == e.code) {
             if g.at >= e.at {
                 continue;
@@ -234,9 +308,13 @@ pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], del
             gone.retain(|g| g.code != e.code);
         }
         if let Some(b) = book.iter_mut().find(|b| b.code == e.code) {
+            // The same code is the same format, whoever says so; an old copy
+            // that doesn't say can't make it look older.
+            let v = b.v.max(e.v);
             if e.at > b.at {
                 *b = e;
             }
+            b.v = v;
         } else if book.len() < MAX_BOOK {
             book.push(e);
         }
@@ -302,7 +380,7 @@ mod tests {
     }
 
     fn e(name: &str, code: &str, at: u64) -> Entry {
-        Entry { name: name.into(), code: code.into(), at }
+        Entry { name: name.into(), code: code.into(), at, v: 0 }
     }
 
     fn g(code: &str, at: u64) -> Gone {
@@ -376,6 +454,7 @@ mod tests {
             book: Vec::new(),
             gone: Vec::new(),
             updated: 0,
+            v: HUB_FORMAT,
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "{}").unwrap();
@@ -385,5 +464,54 @@ mod tests {
         st.store(&s).unwrap();
         assert!(!st.load_all().iter().any(|x| x.id == s.id), "an expired hub is gone");
         assert!(!key.exists(), "key and all");
+    }
+
+    #[test]
+    fn nothing_is_dropped_for_its_format_unless_turned_on() {
+        assert!(!DROP_OUTDATED, "only a release that breaks old saved hubs turns this on");
+        let old = r#"{"id":"00000000000000000000000000000000","name":"x","expires":1,"port":21000,"code":"c","book":[{"name":"Kit","code":"c"}]}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!((s.v, s.book[0].v), (0, 0), "no format: the oldest");
+        assert_eq!(format_from(&serde_json::json!({ "op": "address" })), 0);
+        assert_eq!(format_from(&serde_json::json!({ "v": 3 })), 3);
+        // Off: an old entry merges like any other.
+        let (mut book, mut gone) = (Vec::new(), Vec::new());
+        assert!(merge(&mut book, &mut gone, &[e("Kit", &code::hub(21001, A), 100)], &[]));
+    }
+
+    #[test]
+    fn outdated_entries_are_dropped_when_turned_on() {
+        let (kit, jo) = (code::hub(21001, A), code::hub(21002, B));
+        let new = |name: &str, code: &str, at| Entry { v: 2, ..e(name, code, at) };
+        let (mut book, mut gone) = (vec![e("Kit", &kit, 10), new("Jo", &jo, 20)], Vec::new());
+        // Ours: Kit's entry is too old and goes; theirs: an old one doesn't come in.
+        assert!(merge_keeping(&mut book, &mut gone, &[e("Sam", &code::hub(21003, A), 30)], &[], Some(2)));
+        assert_eq!(book, vec![new("Jo", &jo, 20)]);
+        // A newer name from a copy that doesn't say its format: still format 2.
+        let mut b2 = vec![new("Jo", &jo, 20)];
+        merge(&mut b2, &mut Vec::new(), &[e("Joanna", &jo, 40)], &[]);
+        assert_eq!(b2, vec![new("Joanna", &jo, 40)]);
+    }
+
+    #[test]
+    fn outdated_saved_hubs_are_deleted_when_turned_on() {
+        let root = std::env::temp_dir().join(format!("kc-hubs-{}", new_id()));
+        let st = Store::at(root.clone());
+        let save = |v: u32, book: Vec<Entry>| {
+            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, A), book, gone: Vec::new(), updated: 0, v };
+            std::fs::write(st.prepare(&s.id).unwrap(), "{}").unwrap();
+            st.store(&s).unwrap();
+            s
+        };
+        let old = save(0, Vec::new());
+        let new = save(2, vec![e("Kit", &code::hub(21001, A), 10), Entry { v: 2, ..e("Jo", &code::hub(21002, B), 20) }]);
+        // Off: both kept, as they are.
+        assert_eq!(st.load_all().len(), 2);
+        // On: the old hub is deleted, key and all; the new one keeps only its new entries.
+        let loaded = Store::at(root).keeping_from(2).load_all();
+        assert_eq!(loaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [new.id.as_str()]);
+        assert_eq!(loaded[0].book.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Jo"]);
+        assert!(!st.key_path(&old.id).unwrap().exists());
+        assert_eq!(st.load_all()[0].book.len(), 1, "and that's kept");
     }
 }

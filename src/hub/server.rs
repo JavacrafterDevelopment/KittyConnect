@@ -394,7 +394,9 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     if let (Some(code), true) = (code, st.meta.expires.is_some()) {
                         let st = &mut *st;
                         let at = st.stamp(&code);
-                        if let Some(e) = hubstore::entry(&name, &code, at) {
+                        // A new name, same code: same format.
+                        let v = st.book.iter().find(|e| e.code == code).map_or(0, |e| e.v);
+                        if let Some(e) = hubstore::entry(&name, &code, at, v) {
                             if hubstore::merge(&mut st.book, &mut st.gone, &[e], &[]) {
                                 st.broadcast(&st.book_msg());
                             }
@@ -419,7 +421,7 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                         let name = st.members.iter().find(|m| m.id == id).map(|m| m.name.clone()).unwrap_or_default();
                         let code = hubstore::clean_code(msg["code"].as_str().unwrap_or_default()).unwrap_or_default();
                         let at = st.stamp(&code);
-                        match hubstore::entry(&name, &code, at) {
+                        match hubstore::entry(&name, &code, at, hubstore::format_from(&msg)) {
                             Some(e) => {
                                 // Everyone's member list says who could take over.
                                 let new_code = st.members.iter_mut().find(|m| m.id == id).filter(|m| m.code.as_ref() != Some(&e.code)).map(|m| {
