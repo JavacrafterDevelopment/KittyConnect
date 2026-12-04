@@ -2,21 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.16.0",
-      "published": "2026-11-24T07:46:18Z",
-      "notes": "## What's Changed\n* Game API: let your own games use Portside, with P2P multiplayer over UDP/TCP (0.16.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/5\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.15.0...v0.16.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.16.0",
+      "version": "0.17.0",
+      "published": "2026-12-04T03:55:45Z",
+      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.16.0/KittyConnect-windows-x64.zip",
-        "size": 16113086,
-        "sha256": "e9facc235ee047feb4f0609c59a39aa2cc29e7563c977f70e3defdf578dcf2c9"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-windows-x64.zip",
+        "size": 16954479,
+        "sha256": "41b8554f6c0006aa1122c00e6f5dc6780cad6d0803ef0ef282d91db52af1c5ee"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 39739392,
-          "sha256": "3df0c1ab2b1adc7fd9bdb93ef0c11f3ec0e9ea1f86d23a9a1fda85e73f0330c7"
+          "size": 41964032,
+          "sha256": "ca07d1df07a5357326bfa493ae84644518393c38f637eb3f86ce01e0b3a634c7"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",
+          "size": 1479,
+          "sha256": "dd26a7abddd02e2d0aba97805b31f248ef7835d9e10da289b22e3b8ab78b324d"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_alexbrainman_sspi/VERSION.txt",
+          "size": 65,
+          "sha256": "4ed6da2b4e7a3a07730d35cbabeca206ebed1b2511d9ce2f2656294acc4a4152"
         },
         {
           "path": "licenses/kc-voip/github.com_anmitsu_go-shlex/LICENSE",
@@ -29,6 +39,16 @@
           "sha256": "e8458ccbf6c61c7a78fbde864c46a441651d1d6c1d3708f20a1ebde930acacb8"
         },
         {
+          "path": "licenses/kc-voip/github.com_coder_websocket/LICENSE.txt",
+          "size": 720,
+          "sha256": "cc0975a5f6305145bdd7b41ce9479632fdac3870e6ac4281f28017f18c767c4e"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_coder_websocket/VERSION.txt",
+          "size": 36,
+          "sha256": "45e251ec1964e1f5c141194fa0d738157b8912181336a86c7a6042583c9ac6d4"
+        },
+        {
           "path": "licenses/kc-voip/github.com_dblohm7_wingoes/LICENSE",
           "size": 1522,
           "sha256": "d92e8b4d5e41d2effe12a1df45143765c2256bb915553a4515a16ffd9603c06a"
@@ -36,7 +56,7 @@
         {
           "path": "licenses/kc-voip/github.com_dblohm7_wingoes/VERSION.txt",
           "size": 63,
-          "sha256": "56439e23544266c63df7cf7c9b4277b2cd755bde6517c8e859bf0a5f4cc25c6d"
+          "sha256": "06819f237af11bd85c23af98692e5393b265a0ec4ae36ca626fa6caccbbe660f"
         },
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/LICENSE",
@@ -46,17 +66,17 @@
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 37,
-          "sha256": "cdaf46ac8be86437eb6ce15b06cbe9fd2639a391d911b790869646e36cff6488"
+          "sha256": "3b2bc8a762c9c77152b3739d5d60dd01b309290910c699925f6f4e7f44e0728f"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/VERSION.txt",
           "size": 34,
-          "sha256": "c8bb2c37f2792dfceb6ef835db3fe26c1dd2b46126f2b9b4ef973fdcbb136c88"
+          "sha256": "d61213645a0f65da39c472b33607c3a2695449e7e0b1b3a3c825db88c2ce4e03"
         },
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/LICENSE",
@@ -66,7 +86,7 @@
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/VERSION.txt",
           "size": 71,
-          "sha256": "0f5436fccb75e52c32b6f5b263a6909ac8ff0f5aa38c90be89f84acb51822caf"
+          "sha256": "2bfc33e5ee6dfcfcbc0c70d318ddb65aeb106f472e8ac6d8fdf0b5e33c062391"
         },
         {
           "path": "licenses/kc-voip/github.com_golang_groupcache/LICENSE",
@@ -96,7 +116,7 @@
         {
           "path": "licenses/kc-voip/github.com_klauspost_compress/VERSION.txt",
           "size": 39,
-          "sha256": "e58a8d4318841984c4dd731d81316ba05e8a801c6e6c9e32d5c4bbaf44c4a538"
+          "sha256": "c5dab342c040bea63ce6d52f81ffb3f294a995cd1f404a412899cd0b9dbcf995"
         },
         {
           "path": "licenses/kc-voip/github.com_kr_fs/LICENSE",
@@ -115,8 +135,8 @@
         },
         {
           "path": "licenses/kc-voip/github.com_pkg_sftp/VERSION.txt",
-          "size": 29,
-          "sha256": "d81c6071553aa0b0fb261302b9ba648c48add40b756c60d00259680340949745"
+          "size": 30,
+          "sha256": "f6766ac79f54d88bd4eb3812d85abb412562ffc96e27c15899728c3902abe21d"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_certstore/LICENSE.md",
@@ -136,7 +156,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 69,
-          "sha256": "fe94cd7d8b14ae7f22a7381e8965ca2cabf49708fa125b32f177472037434b8d"
+          "sha256": "22a35e53e17c7f15fe1956cfb557f99ca11151cda3babe07ed548aec577dfd55"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_go-winio/LICENSE",
@@ -156,7 +176,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/VERSION.txt",
           "size": 37,
-          "sha256": "61206e9d30be34cee2f4c17cca6332031a5e28d4fb8911763cccc15e9fa4eaaa"
+          "sha256": "7d4e8b392cda2ca79acb212fb244ba983dcf0759ce2818a8e98fb92225b7af9b"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/LICENSE",
@@ -166,7 +186,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 70,
-          "sha256": "3fb5f94cde73100d0d9df7e302fa0d3d589373fdc9b5241bd3e1d4a5d65bec28"
+          "sha256": "73c9fe767ead01758b90a0ec74177c02a95244db0abc5a292427c2d65a07220e"
         },
         {
           "path": "licenses/kc-voip/github.com_x448_float16/LICENSE",
@@ -191,7 +211,7 @@
         {
           "path": "licenses/kc-voip/go/VERSION.txt",
           "size": 13,
-          "sha256": "0ea04aedba3e0540ac6a1fef1c6521c8c0149d414b7d22e9122f8bc7c8445e69"
+          "sha256": "3637f7693762a4b16109110c3810b9f6229c643ddbe0c128dedc32e119f69cf3"
         },
         {
           "path": "licenses/kc-voip/go4.org_mem/LICENSE",
@@ -226,7 +246,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_crypto/VERSION.txt",
           "size": 29,
-          "sha256": "fc67dcf4ad91157265e375f6c3505d421de389c2a64af28666e8527a82eefb91"
+          "sha256": "ae4959e1ab16a600064c5bb772ad439a9d42ca7d204c4858edfcf1638aa418ed"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_exp/LICENSE",
@@ -241,7 +261,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_exp/VERSION.txt",
           "size": 53,
-          "sha256": "d978a538b93718859cf4f35fa569efafe39a69da3bde74b6fed5840e87dc2801"
+          "sha256": "3d4706d57fbd44b849f937f05807bba7af7c285d36fdd58c145fb57c130a93fb"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_net/LICENSE",
@@ -256,7 +276,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_net/VERSION.txt",
           "size": 26,
-          "sha256": "c9da3dc592f921ffa695bbef3f215de46ab267f54a18b56eed591363d9a2e2dc"
+          "sha256": "e37bfbf8d4e0eb911f4a3bec01ac1f9dbbcd87d78db9d5f9e1c2104cf0c90816"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_sys/LICENSE",
@@ -271,7 +291,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_sys/VERSION.txt",
           "size": 26,
-          "sha256": "863ee955f94b0f70fabad2e38d8710218b8a50e14ae881db4b236551ca12650f"
+          "sha256": "e7d6d8a2d210778b8eae99e3f94a5e8d0f67ba9f6bce0a25ecde474d9c9da2f3"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_term/LICENSE",
@@ -286,7 +306,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_term/VERSION.txt",
           "size": 27,
-          "sha256": "be8a87308165a52671580447bad1116d49877644470f0b8e4422df94bfa12dfe"
+          "sha256": "95d053500caa09d1a97360d2c1320b2ef1748a7fe4309fd506c392920961eb26"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_text/LICENSE",
@@ -301,7 +321,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_text/VERSION.txt",
           "size": 27,
-          "sha256": "3b16e0f16309e5f36fa6aebb51189551343988557dfc78284856a539ea244455"
+          "sha256": "ff9e59547fa9df70843d748598d18945beb9f7cc69f17b1b50ab12dffdeddb5e"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_time/LICENSE",
@@ -316,7 +336,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_time/VERSION.txt",
           "size": 27,
-          "sha256": "078cb5bb564c12f0dc7d36c227283aca26cd7f60c0157865fce543ebe9a2049c"
+          "sha256": "89328f99bc41a75da1857f01398b98c5fca86977c6b20c09791fd2ae07e1de31"
         },
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wintun/LICENSE",
@@ -331,12 +351,12 @@
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wireguard_windows/COPYING",
           "size": 1084,
-          "sha256": "76ab82fe34e6ad03d064b0fdf4ba892e28fc20f740aeda49b5ac8d58c727a20f"
+          "sha256": "fb2a821211c8d0022e3e630a126783b23b58c6dc21c1855154fc77c9c6452166"
         },
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wireguard_windows/VERSION.txt",
           "size": 43,
-          "sha256": "2b3890a7ded24586dd231137411202c0fe8e397891cf374ddd039423cabf0150"
+          "sha256": "dedeeb5ad66f66f92c8a60abe6d322b95acb3a9f64e8e9724c62abb6b1327bbb"
         },
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/LICENSE",
@@ -346,7 +366,7 @@
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/VERSION.txt",
           "size": 54,
-          "sha256": "0552d8e194f99424273af17c830e9c2fc6d1524240b2ca9bcfd7b284ab46cea9"
+          "sha256": "f3af743662e6cc7c9ecd8c62a5907568f2905688222ab88df4ba808cd58778b5"
         },
         {
           "path": "licenses/kc-voip/tailscale.com/LICENSE",
@@ -361,7 +381,7 @@
         {
           "path": "licenses/kc-voip/tailscale.com/VERSION.txt",
           "size": 58,
-          "sha256": "269eca6c5910a01682ed6cac368c87b7ee920c6c41583a4065919c852ed07a02"
+          "sha256": "98404e885ff3d1c1e1078a197d4057d5d8ec5a34a061632cfabe0c0496e21f4e"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -386,21 +406,31 @@
       ]
     },
     "stable": {
-      "version": "0.16.0",
-      "published": "2026-11-24T07:46:18Z",
-      "notes": "## What's Changed\n* Game API: let your own games use Portside, with P2P multiplayer over UDP/TCP (0.16.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/5\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.15.0...v0.16.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.16.0",
+      "version": "0.17.0",
+      "published": "2026-12-04T03:55:45Z",
+      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.16.0/KittyConnect-windows-x64.zip",
-        "size": 16113086,
-        "sha256": "e9facc235ee047feb4f0609c59a39aa2cc29e7563c977f70e3defdf578dcf2c9"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-windows-x64.zip",
+        "size": 16954479,
+        "sha256": "41b8554f6c0006aa1122c00e6f5dc6780cad6d0803ef0ef282d91db52af1c5ee"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 39739392,
-          "sha256": "3df0c1ab2b1adc7fd9bdb93ef0c11f3ec0e9ea1f86d23a9a1fda85e73f0330c7"
+          "size": 41964032,
+          "sha256": "ca07d1df07a5357326bfa493ae84644518393c38f637eb3f86ce01e0b3a634c7"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",
+          "size": 1479,
+          "sha256": "dd26a7abddd02e2d0aba97805b31f248ef7835d9e10da289b22e3b8ab78b324d"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_alexbrainman_sspi/VERSION.txt",
+          "size": 65,
+          "sha256": "4ed6da2b4e7a3a07730d35cbabeca206ebed1b2511d9ce2f2656294acc4a4152"
         },
         {
           "path": "licenses/kc-voip/github.com_anmitsu_go-shlex/LICENSE",
@@ -413,6 +443,16 @@
           "sha256": "e8458ccbf6c61c7a78fbde864c46a441651d1d6c1d3708f20a1ebde930acacb8"
         },
         {
+          "path": "licenses/kc-voip/github.com_coder_websocket/LICENSE.txt",
+          "size": 720,
+          "sha256": "cc0975a5f6305145bdd7b41ce9479632fdac3870e6ac4281f28017f18c767c4e"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_coder_websocket/VERSION.txt",
+          "size": 36,
+          "sha256": "45e251ec1964e1f5c141194fa0d738157b8912181336a86c7a6042583c9ac6d4"
+        },
+        {
           "path": "licenses/kc-voip/github.com_dblohm7_wingoes/LICENSE",
           "size": 1522,
           "sha256": "d92e8b4d5e41d2effe12a1df45143765c2256bb915553a4515a16ffd9603c06a"
@@ -420,7 +460,7 @@
         {
           "path": "licenses/kc-voip/github.com_dblohm7_wingoes/VERSION.txt",
           "size": 63,
-          "sha256": "56439e23544266c63df7cf7c9b4277b2cd755bde6517c8e859bf0a5f4cc25c6d"
+          "sha256": "06819f237af11bd85c23af98692e5393b265a0ec4ae36ca626fa6caccbbe660f"
         },
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/LICENSE",
@@ -430,17 +470,17 @@
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 37,
-          "sha256": "cdaf46ac8be86437eb6ce15b06cbe9fd2639a391d911b790869646e36cff6488"
+          "sha256": "3b2bc8a762c9c77152b3739d5d60dd01b309290910c699925f6f4e7f44e0728f"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/VERSION.txt",
           "size": 34,
-          "sha256": "c8bb2c37f2792dfceb6ef835db3fe26c1dd2b46126f2b9b4ef973fdcbb136c88"
+          "sha256": "d61213645a0f65da39c472b33607c3a2695449e7e0b1b3a3c825db88c2ce4e03"
         },
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/LICENSE",
@@ -450,7 +490,7 @@
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/VERSION.txt",
           "size": 71,
-          "sha256": "0f5436fccb75e52c32b6f5b263a6909ac8ff0f5aa38c90be89f84acb51822caf"
+          "sha256": "2bfc33e5ee6dfcfcbc0c70d318ddb65aeb106f472e8ac6d8fdf0b5e33c062391"
         },
         {
           "path": "licenses/kc-voip/github.com_golang_groupcache/LICENSE",
@@ -480,7 +520,7 @@
         {
           "path": "licenses/kc-voip/github.com_klauspost_compress/VERSION.txt",
           "size": 39,
-          "sha256": "e58a8d4318841984c4dd731d81316ba05e8a801c6e6c9e32d5c4bbaf44c4a538"
+          "sha256": "c5dab342c040bea63ce6d52f81ffb3f294a995cd1f404a412899cd0b9dbcf995"
         },
         {
           "path": "licenses/kc-voip/github.com_kr_fs/LICENSE",
@@ -499,8 +539,8 @@
         },
         {
           "path": "licenses/kc-voip/github.com_pkg_sftp/VERSION.txt",
-          "size": 29,
-          "sha256": "d81c6071553aa0b0fb261302b9ba648c48add40b756c60d00259680340949745"
+          "size": 30,
+          "sha256": "f6766ac79f54d88bd4eb3812d85abb412562ffc96e27c15899728c3902abe21d"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_certstore/LICENSE.md",
@@ -520,7 +560,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 69,
-          "sha256": "fe94cd7d8b14ae7f22a7381e8965ca2cabf49708fa125b32f177472037434b8d"
+          "sha256": "22a35e53e17c7f15fe1956cfb557f99ca11151cda3babe07ed548aec577dfd55"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_go-winio/LICENSE",
@@ -540,7 +580,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/VERSION.txt",
           "size": 37,
-          "sha256": "61206e9d30be34cee2f4c17cca6332031a5e28d4fb8911763cccc15e9fa4eaaa"
+          "sha256": "7d4e8b392cda2ca79acb212fb244ba983dcf0759ce2818a8e98fb92225b7af9b"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/LICENSE",
@@ -550,7 +590,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 70,
-          "sha256": "3fb5f94cde73100d0d9df7e302fa0d3d589373fdc9b5241bd3e1d4a5d65bec28"
+          "sha256": "73c9fe767ead01758b90a0ec74177c02a95244db0abc5a292427c2d65a07220e"
         },
         {
           "path": "licenses/kc-voip/github.com_x448_float16/LICENSE",
@@ -575,7 +615,7 @@
         {
           "path": "licenses/kc-voip/go/VERSION.txt",
           "size": 13,
-          "sha256": "0ea04aedba3e0540ac6a1fef1c6521c8c0149d414b7d22e9122f8bc7c8445e69"
+          "sha256": "3637f7693762a4b16109110c3810b9f6229c643ddbe0c128dedc32e119f69cf3"
         },
         {
           "path": "licenses/kc-voip/go4.org_mem/LICENSE",
@@ -610,7 +650,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_crypto/VERSION.txt",
           "size": 29,
-          "sha256": "fc67dcf4ad91157265e375f6c3505d421de389c2a64af28666e8527a82eefb91"
+          "sha256": "ae4959e1ab16a600064c5bb772ad439a9d42ca7d204c4858edfcf1638aa418ed"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_exp/LICENSE",
@@ -625,7 +665,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_exp/VERSION.txt",
           "size": 53,
-          "sha256": "d978a538b93718859cf4f35fa569efafe39a69da3bde74b6fed5840e87dc2801"
+          "sha256": "3d4706d57fbd44b849f937f05807bba7af7c285d36fdd58c145fb57c130a93fb"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_net/LICENSE",
@@ -640,7 +680,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_net/VERSION.txt",
           "size": 26,
-          "sha256": "c9da3dc592f921ffa695bbef3f215de46ab267f54a18b56eed591363d9a2e2dc"
+          "sha256": "e37bfbf8d4e0eb911f4a3bec01ac1f9dbbcd87d78db9d5f9e1c2104cf0c90816"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_sys/LICENSE",
@@ -655,7 +695,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_sys/VERSION.txt",
           "size": 26,
-          "sha256": "863ee955f94b0f70fabad2e38d8710218b8a50e14ae881db4b236551ca12650f"
+          "sha256": "e7d6d8a2d210778b8eae99e3f94a5e8d0f67ba9f6bce0a25ecde474d9c9da2f3"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_term/LICENSE",
@@ -670,7 +710,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_term/VERSION.txt",
           "size": 27,
-          "sha256": "be8a87308165a52671580447bad1116d49877644470f0b8e4422df94bfa12dfe"
+          "sha256": "95d053500caa09d1a97360d2c1320b2ef1748a7fe4309fd506c392920961eb26"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_text/LICENSE",
@@ -685,7 +725,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_text/VERSION.txt",
           "size": 27,
-          "sha256": "3b16e0f16309e5f36fa6aebb51189551343988557dfc78284856a539ea244455"
+          "sha256": "ff9e59547fa9df70843d748598d18945beb9f7cc69f17b1b50ab12dffdeddb5e"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_time/LICENSE",
@@ -700,7 +740,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_time/VERSION.txt",
           "size": 27,
-          "sha256": "078cb5bb564c12f0dc7d36c227283aca26cd7f60c0157865fce543ebe9a2049c"
+          "sha256": "89328f99bc41a75da1857f01398b98c5fca86977c6b20c09791fd2ae07e1de31"
         },
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wintun/LICENSE",
@@ -715,12 +755,12 @@
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wireguard_windows/COPYING",
           "size": 1084,
-          "sha256": "76ab82fe34e6ad03d064b0fdf4ba892e28fc20f740aeda49b5ac8d58c727a20f"
+          "sha256": "fb2a821211c8d0022e3e630a126783b23b58c6dc21c1855154fc77c9c6452166"
         },
         {
           "path": "licenses/kc-voip/golang.zx2c4.com_wireguard_windows/VERSION.txt",
           "size": 43,
-          "sha256": "2b3890a7ded24586dd231137411202c0fe8e397891cf374ddd039423cabf0150"
+          "sha256": "dedeeb5ad66f66f92c8a60abe6d322b95acb3a9f64e8e9724c62abb6b1327bbb"
         },
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/LICENSE",
@@ -730,7 +770,7 @@
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/VERSION.txt",
           "size": 54,
-          "sha256": "0552d8e194f99424273af17c830e9c2fc6d1524240b2ca9bcfd7b284ab46cea9"
+          "sha256": "f3af743662e6cc7c9ecd8c62a5907568f2905688222ab88df4ba808cd58778b5"
         },
         {
           "path": "licenses/kc-voip/tailscale.com/LICENSE",
@@ -745,7 +785,7 @@
         {
           "path": "licenses/kc-voip/tailscale.com/VERSION.txt",
           "size": 58,
-          "sha256": "269eca6c5910a01682ed6cac368c87b7ee920c6c41583a4065919c852ed07a02"
+          "sha256": "98404e885ff3d1c1e1078a197d4057d5d8ec5a34a061632cfabe0c0496e21f4e"
         },
         {
           "path": "licenses/LICENSE-APACHE",

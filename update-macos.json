@@ -2,26 +2,26 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.16.0",
-      "published": "2026-11-24T07:46:18Z",
-      "notes": "## What's Changed\n* Game API: let your own games use Portside, with P2P multiplayer over UDP/TCP (0.16.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/5\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.15.0...v0.16.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.16.0",
+      "version": "0.17.0",
+      "published": "2026-12-04T03:55:45Z",
+      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.16.0/KittyConnect-macos.zip",
-        "size": 56829292,
-        "sha256": "0638f01188ef7cfda779f5606c5ca138fd6cc040082b3326f3ef0d12c35382cd"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-macos.zip",
+        "size": 59690603,
+        "sha256": "c32fe55b61a4a5870c3889bb1c3c09ff8f944cf59e51404affb8e08eb0474d48"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "a5508a033a382562509125e7b153109585b8554adc29dfa1d238476b6031b4ed"
+          "sha256": "ecaa1161b1dd7212edbde53201a631831e646838a3d5d5f9df5dc3be981997a4"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 143510304,
-          "sha256": "342c0a79a903dd8328dd6d0fbace06d85ce0c7b9ebe31207a650e245a5d1f24f"
+          "size": 151283872,
+          "sha256": "36391f491d1119a21d7c8b144a1f4bbe2fd7993e2470d69b9ab2aa901004e4cc"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -64,6 +64,16 @@
           "sha256": "c0ee1472cace0e02b85440206f9a693b41bab2270968f5708613b310d4025a11"
         },
         {
+          "path": "licenses/kc-voip/github.com_coder_websocket/LICENSE.txt",
+          "size": 720,
+          "sha256": "cc0975a5f6305145bdd7b41ce9479632fdac3870e6ac4281f28017f18c767c4e"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_coder_websocket/VERSION.txt",
+          "size": 35,
+          "sha256": "653cebbcf6a0fd76eb5db1cae2fda25923b55be30d2ece5b338cee98afe1f2cf"
+        },
+        {
           "path": "licenses/kc-voip/github.com_creack_pty/LICENSE",
           "size": 1056,
           "sha256": "a2a1cea59d9c2d71908082f516f86bb560abf857646ecf69d70c121ead14aef4"
@@ -81,17 +91,17 @@
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 36,
-          "sha256": "ba92050672ebe0286eca742f824ac4e32207fb121c00f638675ecc85e23d0119"
+          "sha256": "ce323eff7e665556a02f9737459956ddc741497c7a8144b22e04a58bf83c571a"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/VERSION.txt",
           "size": 33,
-          "sha256": "911bc6b5a69033e546c87240f4035b7dc64a383268059bbd17db4d86aa8256e8"
+          "sha256": "2bea2579f024efea5e1249e31e3cb3e80d18919f0793aecaa607d723b7b4e56d"
         },
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/LICENSE",
@@ -101,7 +111,7 @@
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/VERSION.txt",
           "size": 70,
-          "sha256": "6ec3aba3c86a18229cda8caf2a78a58f608d534a18a3b86b04753bcefabd8ab1"
+          "sha256": "79888ff2a8352d0cfaaa11fb89bdbbed0a44b37c9752512de85a72b48e0e31b5"
         },
         {
           "path": "licenses/kc-voip/github.com_golang_groupcache/LICENSE",
@@ -131,7 +141,7 @@
         {
           "path": "licenses/kc-voip/github.com_klauspost_compress/VERSION.txt",
           "size": 38,
-          "sha256": "d6ddf08cac104e81164f6976de11b2bb3e2fc943df900de5a73e21845e96be09"
+          "sha256": "361b57598890cf7ec674a8b7bb5c206e7b1119f1d456fd63db9daffb696364e5"
         },
         {
           "path": "licenses/kc-voip/github.com_kr_fs/LICENSE",
@@ -150,8 +160,8 @@
         },
         {
           "path": "licenses/kc-voip/github.com_pkg_sftp/VERSION.txt",
-          "size": 28,
-          "sha256": "6b0e15613cc253656d9c1a26803a9e5083651263968c43148916ea7ec1c97939"
+          "size": 29,
+          "sha256": "feba5ac22e53fcc72b6c0342e6fe8ead7b0a795d019845ca6720d3690a7e790b"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_certstore/LICENSE.md",
@@ -171,7 +181,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 68,
-          "sha256": "f6601596652278e700d6f4aa9ca24eb832cdabb1f8d7f29796b29e15133bd09c"
+          "sha256": "d9b64d642db8fba6f43a2da0e1fcf278d86021d63157ce425781d133f8fa36a9"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/LICENSE",
@@ -181,7 +191,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/VERSION.txt",
           "size": 36,
-          "sha256": "9a9e205905b819524bd6d273bbdb716596b2e7387fa85e974924a6c049ea40ef"
+          "sha256": "4921d43aa37ec1ff6c412e92af53c6085dfac6cafbccb5ee078071450287b6f6"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/LICENSE",
@@ -191,7 +201,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 69,
-          "sha256": "c4f5189e24dcd5c73f3dc576bf02ff001ba2bc82bc6b13e158d97b9948e237ff"
+          "sha256": "42f407986d70740100b2d7feac07ca351b1b9000b857328df1c21d555804547a"
         },
         {
           "path": "licenses/kc-voip/github.com_u-root_u-root/LICENSE",
@@ -201,7 +211,7 @@
         {
           "path": "licenses/kc-voip/github.com_u-root_u-root/VERSION.txt",
           "size": 33,
-          "sha256": "c830ec08df317cac1fdb47357c08f8597d27311d2a14ff6e0649b52411dfd6e7"
+          "sha256": "b4142de6afc467105f5ae1913c95e08b82045682e5ccc9d58a0f7152eadc13ea"
         },
         {
           "path": "licenses/kc-voip/github.com_x448_float16/LICENSE",
@@ -226,7 +236,7 @@
         {
           "path": "licenses/kc-voip/go/VERSION.txt",
           "size": 12,
-          "sha256": "c646c17b04727fa1379704a3dd974ae4a04f5d929d8131852fc9707bf3702a11"
+          "sha256": "bffef861c4f9c0811d1884035ea6d0590a8e8bff8fc985c3a056b57cfc63c958"
         },
         {
           "path": "licenses/kc-voip/go4.org_mem/LICENSE",
@@ -261,7 +271,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_crypto/VERSION.txt",
           "size": 28,
-          "sha256": "1e3ad7a7e196b4841327b894e50b057c509af38761ea5ab58e212c9cab944e22"
+          "sha256": "d548826ad1e4106b66781bed29a946a545852d566eb6ba2f8f886f1544dffd02"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_exp/LICENSE",
@@ -276,7 +286,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_exp/VERSION.txt",
           "size": 52,
-          "sha256": "d082ebc9f2c3fdbd57f6daa0b18d3b1c3672071d282d01e9dda838654ddd84d1"
+          "sha256": "ee4c6e7206cb2d12aa79826f088910395ccc427686a7cba2732104646d3938d5"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_net/LICENSE",
@@ -291,7 +301,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_net/VERSION.txt",
           "size": 25,
-          "sha256": "06f36e3747c8264c2f3b36f5d1ebb622eba3707737093c11c2806ec3726030fd"
+          "sha256": "1ffe9bff60a335855618aed5f2c379917cd29464c5e1d34902274cc7daf6e46f"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_sys/LICENSE",
@@ -306,7 +316,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_sys/VERSION.txt",
           "size": 25,
-          "sha256": "7abcbcd4d7d33b82b045db1ea3cf2be7975dbd8a2f40f364ebd85922b7714f10"
+          "sha256": "d727e12e2e72083c93a568f259499c2855bee0e02ebaf03f77e4f7aa449db61c"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_term/LICENSE",
@@ -321,7 +331,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_term/VERSION.txt",
           "size": 26,
-          "sha256": "1747173172fff8aa667317c673233ee5368d9dec213f124733330c148cf0cad8"
+          "sha256": "5c8cbaea13f39097363cfc963dc82438175b45082c482f29eb2fd82ae22a1220"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_text/LICENSE",
@@ -336,7 +346,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_text/VERSION.txt",
           "size": 26,
-          "sha256": "550ae8756ad341b51e281a358891739dc7e74b732e8e774a354b743a068e15a4"
+          "sha256": "3befe657d0837f51904b2c21517c5c05c5c7b0ba0904a989cf8c6aa5a37b4fe2"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_time/LICENSE",
@@ -351,7 +361,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_time/VERSION.txt",
           "size": 26,
-          "sha256": "077e67240649de9e98d5f2f840adad13034bb842469d7dee6a83681c0cf27692"
+          "sha256": "ff87c242e1e0897a2709519c059f7cf00b6bfdb1b2fda304e144a780fd4b1148"
         },
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/LICENSE",
@@ -361,7 +371,7 @@
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/VERSION.txt",
           "size": 53,
-          "sha256": "dbe926974085ca56b63b4b32d1a26e0177154add88d8d2b167fdeea91c33ff10"
+          "sha256": "d89e252ea1d2ffef04fe286b789b1180746e428c4bcf120aa5d8ee210de22627"
         },
         {
           "path": "licenses/kc-voip/tailscale.com/LICENSE",
@@ -376,7 +386,7 @@
         {
           "path": "licenses/kc-voip/tailscale.com/VERSION.txt",
           "size": 57,
-          "sha256": "1e2c875259d3eca12f1d6f7936c4ceab21302b3e1629ded57d479825621070b9"
+          "sha256": "c4e84c7113dc13efc391111a356998376ac0f4bd8a77979b7af7bd7bc64a5b0a"
         },
         {
           "path": "licenses/tailcat/github.com_anmitsu_go-shlex/LICENSE",
@@ -395,8 +405,8 @@
         },
         {
           "path": "licenses/tailcat/github.com_axiomhq_hyperloglog/VERSION.txt",
-          "size": 66,
-          "sha256": "53b835e9b38d44b46881503fc1c496e016f2e381274936856d39b301b6175b1a"
+          "size": 38,
+          "sha256": "31180a976df4d16b566cb1991e52dc0d5969db5d1ae2abef30777e52663294b7"
         },
         {
           "path": "licenses/tailcat/github.com_coder_websocket/LICENSE.txt",
@@ -406,7 +416,7 @@
         {
           "path": "licenses/tailcat/github.com_coder_websocket/VERSION.txt",
           "size": 35,
-          "sha256": "6a02b14aaf0978f3cddfb9c810d1d7aefcbdadc865841e227f88031b8e12bc56"
+          "sha256": "653cebbcf6a0fd76eb5db1cae2fda25923b55be30d2ece5b338cee98afe1f2cf"
         },
         {
           "path": "licenses/tailcat/github.com_creack_pty/LICENSE",
@@ -426,7 +436,7 @@
         {
           "path": "licenses/tailcat/github.com_dgryski_go-metro/VERSION.txt",
           "size": 63,
-          "sha256": "64a9e2a352de6df14cc7d62d2af764de8548bf28eff738fa2158655acce70f25"
+          "sha256": "e6977c457a73c40d6f042cc5ab2be83a620b5206321436c7232a947b4d8d51b5"
         },
         {
           "path": "licenses/tailcat/github.com_fxamacker_cbor_v2/LICENSE",
@@ -436,17 +446,17 @@
         {
           "path": "licenses/tailcat/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 36,
-          "sha256": "ba92050672ebe0286eca742f824ac4e32207fb121c00f638675ecc85e23d0119"
+          "sha256": "ce323eff7e665556a02f9737459956ddc741497c7a8144b22e04a58bf83c571a"
         },
         {
           "path": "licenses/tailcat/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/tailcat/github.com_gaissmai_bart/VERSION.txt",
           "size": 33,
-          "sha256": "911bc6b5a69033e546c87240f4035b7dc64a383268059bbd17db4d86aa8256e8"
+          "sha256": "2bea2579f024efea5e1249e31e3cb3e80d18919f0793aecaa607d723b7b4e56d"
         },
         {
           "path": "licenses/tailcat/github.com_go-json-experiment_json/LICENSE",
@@ -456,7 +466,7 @@
         {
           "path": "licenses/tailcat/github.com_go-json-experiment_json/VERSION.txt",
           "size": 70,
-          "sha256": "6ec3aba3c86a18229cda8caf2a78a58f608d534a18a3b86b04753bcefabd8ab1"
+          "sha256": "79888ff2a8352d0cfaaa11fb89bdbbed0a44b37c9752512de85a72b48e0e31b5"
         },
         {
           "path": "licenses/tailcat/github.com_go4org_hashtriemap/LICENSE",
@@ -466,7 +476,7 @@
         {
           "path": "licenses/tailcat/github.com_go4org_hashtriemap/VERSION.txt",
           "size": 65,
-          "sha256": "4e25ef3b37add853818b5e8bcf96394b3f943b078dd88a6d2084a144307c285d"
+          "sha256": "a493eefe111acfca97adef6a0b5b0cd4d288371f1bd496d297ccf8e1f53e3705"
         },
         {
           "path": "licenses/tailcat/github.com_golang_groupcache/LICENSE",
@@ -489,6 +499,16 @@
           "sha256": "e567ad5ed95fe41c26a376e38b3556cc936e36fa615283dc47a92b5322f4a3f5"
         },
         {
+          "path": "licenses/tailcat/github.com_kamstrup_intmap/LICENSE",
+          "size": 1314,
+          "sha256": "656136c00f9d31aa4f9f9876e7180d3f090b93733cfabc3c78b46fce4f6ebfa9"
+        },
+        {
+          "path": "licenses/tailcat/github.com_kamstrup_intmap/VERSION.txt",
+          "size": 34,
+          "sha256": "6a1aa71a23277d81b44a78eb0adcdfa3b74fff611ca7c1c9785568e1f9f0bc91"
+        },
+        {
           "path": "licenses/tailcat/github.com_klauspost_compress/LICENSE",
           "size": 16733,
           "sha256": "0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf"
@@ -496,7 +516,7 @@
         {
           "path": "licenses/tailcat/github.com_klauspost_compress/VERSION.txt",
           "size": 38,
-          "sha256": "d6ddf08cac104e81164f6976de11b2bb3e2fc943df900de5a73e21845e96be09"
+          "sha256": "361b57598890cf7ec674a8b7bb5c206e7b1119f1d456fd63db9daffb696364e5"
         },
         {
           "path": "licenses/tailcat/github.com_kr_fs/LICENSE",
@@ -525,8 +545,18 @@
         },
         {
           "path": "licenses/tailcat/github.com_pkg_sftp/VERSION.txt",
-          "size": 28,
-          "sha256": "6b0e15613cc253656d9c1a26803a9e5083651263968c43148916ea7ec1c97939"
+          "size": 29,
+          "sha256": "feba5ac22e53fcc72b6c0342e6fe8ead7b0a795d019845ca6720d3690a7e790b"
+        },
+        {
+          "path": "licenses/tailcat/github.com_skip2_go-qrcode/LICENSE",
+          "size": 1055,
+          "sha256": "4cdab772de606bdf53e174b2f5d6a2c398156380ca1f763122198cece531d02c"
+        },
+        {
+          "path": "licenses/tailcat/github.com_skip2_go-qrcode/VERSION.txt",
+          "size": 62,
+          "sha256": "73d4630c47a37d45fb1ea28701fbfa72f6ebadd184d69669e4855c502ad8990c"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_certstore/LICENSE.md",
@@ -546,7 +576,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 68,
-          "sha256": "f6601596652278e700d6f4aa9ca24eb832cdabb1f8d7f29796b29e15133bd09c"
+          "sha256": "d9b64d642db8fba6f43a2da0e1fcf278d86021d63157ce425781d133f8fa36a9"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_tailcat/LICENSE",
@@ -556,7 +586,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_tailcat/VERSION.txt",
           "size": 36,
-          "sha256": "9a9e205905b819524bd6d273bbdb716596b2e7387fa85e974924a6c049ea40ef"
+          "sha256": "4921d43aa37ec1ff6c412e92af53c6085dfac6cafbccb5ee078071450287b6f6"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_wireguard-go/LICENSE",
@@ -566,7 +596,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 69,
-          "sha256": "c4f5189e24dcd5c73f3dc576bf02ff001ba2bc82bc6b13e158d97b9948e237ff"
+          "sha256": "42f407986d70740100b2d7feac07ca351b1b9000b857328df1c21d555804547a"
         },
         {
           "path": "licenses/tailcat/github.com_toqueteos_webbrowser/LICENSE.md",
@@ -586,7 +616,7 @@
         {
           "path": "licenses/tailcat/github.com_u-root_u-root/VERSION.txt",
           "size": 33,
-          "sha256": "c830ec08df317cac1fdb47357c08f8597d27311d2a14ff6e0649b52411dfd6e7"
+          "sha256": "b4142de6afc467105f5ae1913c95e08b82045682e5ccc9d58a0f7152eadc13ea"
         },
         {
           "path": "licenses/tailcat/github.com_x448_float16/LICENSE",
@@ -611,7 +641,7 @@
         {
           "path": "licenses/tailcat/go/VERSION.txt",
           "size": 12,
-          "sha256": "c646c17b04727fa1379704a3dd974ae4a04f5d929d8131852fc9707bf3702a11"
+          "sha256": "bffef861c4f9c0811d1884035ea6d0590a8e8bff8fc985c3a056b57cfc63c958"
         },
         {
           "path": "licenses/tailcat/go4.org_mem/LICENSE",
@@ -646,7 +676,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_crypto/VERSION.txt",
           "size": 28,
-          "sha256": "1e3ad7a7e196b4841327b894e50b057c509af38761ea5ab58e212c9cab944e22"
+          "sha256": "d548826ad1e4106b66781bed29a946a545852d566eb6ba2f8f886f1544dffd02"
         },
         {
           "path": "licenses/tailcat/golang.org_x_exp/LICENSE",
@@ -661,7 +691,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_exp/VERSION.txt",
           "size": 52,
-          "sha256": "d082ebc9f2c3fdbd57f6daa0b18d3b1c3672071d282d01e9dda838654ddd84d1"
+          "sha256": "ee4c6e7206cb2d12aa79826f088910395ccc427686a7cba2732104646d3938d5"
         },
         {
           "path": "licenses/tailcat/golang.org_x_net/LICENSE",
@@ -676,22 +706,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_net/VERSION.txt",
           "size": 25,
-          "sha256": "06f36e3747c8264c2f3b36f5d1ebb622eba3707737093c11c2806ec3726030fd"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/LICENSE",
-          "size": 1453,
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/PATENTS",
-          "size": 1303,
-          "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/VERSION.txt",
-          "size": 26,
-          "sha256": "2b2be8e66e99873aa2f795ed9d5c4b909fcb3a3f42ee05f1dd1786123f0d1109"
+          "sha256": "1ffe9bff60a335855618aed5f2c379917cd29464c5e1d34902274cc7daf6e46f"
         },
         {
           "path": "licenses/tailcat/golang.org_x_sys/LICENSE",
@@ -706,7 +721,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_sys/VERSION.txt",
           "size": 25,
-          "sha256": "7abcbcd4d7d33b82b045db1ea3cf2be7975dbd8a2f40f364ebd85922b7714f10"
+          "sha256": "d727e12e2e72083c93a568f259499c2855bee0e02ebaf03f77e4f7aa449db61c"
         },
         {
           "path": "licenses/tailcat/golang.org_x_term/LICENSE",
@@ -721,7 +736,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_term/VERSION.txt",
           "size": 26,
-          "sha256": "1747173172fff8aa667317c673233ee5368d9dec213f124733330c148cf0cad8"
+          "sha256": "5c8cbaea13f39097363cfc963dc82438175b45082c482f29eb2fd82ae22a1220"
         },
         {
           "path": "licenses/tailcat/golang.org_x_text/LICENSE",
@@ -736,7 +751,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_text/VERSION.txt",
           "size": 26,
-          "sha256": "550ae8756ad341b51e281a358891739dc7e74b732e8e774a354b743a068e15a4"
+          "sha256": "3befe657d0837f51904b2c21517c5c05c5c7b0ba0904a989cf8c6aa5a37b4fe2"
         },
         {
           "path": "licenses/tailcat/golang.org_x_time/LICENSE",
@@ -751,7 +766,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_time/VERSION.txt",
           "size": 26,
-          "sha256": "077e67240649de9e98d5f2f840adad13034bb842469d7dee6a83681c0cf27692"
+          "sha256": "ff87c242e1e0897a2709519c059f7cf00b6bfdb1b2fda304e144a780fd4b1148"
         },
         {
           "path": "licenses/tailcat/gvisor.dev_gvisor/LICENSE",
@@ -761,7 +776,7 @@
         {
           "path": "licenses/tailcat/gvisor.dev_gvisor/VERSION.txt",
           "size": 53,
-          "sha256": "dbe926974085ca56b63b4b32d1a26e0177154add88d8d2b167fdeea91c33ff10"
+          "sha256": "d89e252ea1d2ffef04fe286b789b1180746e428c4bcf120aa5d8ee210de22627"
         },
         {
           "path": "licenses/tailcat/tailscale.com/LICENSE",
@@ -776,31 +791,31 @@
         {
           "path": "licenses/tailcat/tailscale.com/VERSION.txt",
           "size": 57,
-          "sha256": "1e2c875259d3eca12f1d6f7936c4ceab21302b3e1629ded57d479825621070b9"
+          "sha256": "c4e84c7113dc13efc391111a356998376ac0f4bd8a77979b7af7bd7bc64a5b0a"
         }
       ]
     },
     "stable": {
-      "version": "0.16.0",
-      "published": "2026-11-24T07:46:18Z",
-      "notes": "## What's Changed\n* Game API: let your own games use Portside, with P2P multiplayer over UDP/TCP (0.16.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/5\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.15.0...v0.16.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.16.0",
+      "version": "0.17.0",
+      "published": "2026-12-04T03:55:45Z",
+      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.16.0/KittyConnect-macos.zip",
-        "size": 56829292,
-        "sha256": "0638f01188ef7cfda779f5606c5ca138fd6cc040082b3326f3ef0d12c35382cd"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-macos.zip",
+        "size": 59690603,
+        "sha256": "c32fe55b61a4a5870c3889bb1c3c09ff8f944cf59e51404affb8e08eb0474d48"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "a5508a033a382562509125e7b153109585b8554adc29dfa1d238476b6031b4ed"
+          "sha256": "ecaa1161b1dd7212edbde53201a631831e646838a3d5d5f9df5dc3be981997a4"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 143510304,
-          "sha256": "342c0a79a903dd8328dd6d0fbace06d85ce0c7b9ebe31207a650e245a5d1f24f"
+          "size": 151283872,
+          "sha256": "36391f491d1119a21d7c8b144a1f4bbe2fd7993e2470d69b9ab2aa901004e4cc"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -843,6 +858,16 @@
           "sha256": "c0ee1472cace0e02b85440206f9a693b41bab2270968f5708613b310d4025a11"
         },
         {
+          "path": "licenses/kc-voip/github.com_coder_websocket/LICENSE.txt",
+          "size": 720,
+          "sha256": "cc0975a5f6305145bdd7b41ce9479632fdac3870e6ac4281f28017f18c767c4e"
+        },
+        {
+          "path": "licenses/kc-voip/github.com_coder_websocket/VERSION.txt",
+          "size": 35,
+          "sha256": "653cebbcf6a0fd76eb5db1cae2fda25923b55be30d2ece5b338cee98afe1f2cf"
+        },
+        {
           "path": "licenses/kc-voip/github.com_creack_pty/LICENSE",
           "size": 1056,
           "sha256": "a2a1cea59d9c2d71908082f516f86bb560abf857646ecf69d70c121ead14aef4"
@@ -860,17 +885,17 @@
         {
           "path": "licenses/kc-voip/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 36,
-          "sha256": "ba92050672ebe0286eca742f824ac4e32207fb121c00f638675ecc85e23d0119"
+          "sha256": "ce323eff7e665556a02f9737459956ddc741497c7a8144b22e04a58bf83c571a"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/kc-voip/github.com_gaissmai_bart/VERSION.txt",
           "size": 33,
-          "sha256": "911bc6b5a69033e546c87240f4035b7dc64a383268059bbd17db4d86aa8256e8"
+          "sha256": "2bea2579f024efea5e1249e31e3cb3e80d18919f0793aecaa607d723b7b4e56d"
         },
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/LICENSE",
@@ -880,7 +905,7 @@
         {
           "path": "licenses/kc-voip/github.com_go-json-experiment_json/VERSION.txt",
           "size": 70,
-          "sha256": "6ec3aba3c86a18229cda8caf2a78a58f608d534a18a3b86b04753bcefabd8ab1"
+          "sha256": "79888ff2a8352d0cfaaa11fb89bdbbed0a44b37c9752512de85a72b48e0e31b5"
         },
         {
           "path": "licenses/kc-voip/github.com_golang_groupcache/LICENSE",
@@ -910,7 +935,7 @@
         {
           "path": "licenses/kc-voip/github.com_klauspost_compress/VERSION.txt",
           "size": 38,
-          "sha256": "d6ddf08cac104e81164f6976de11b2bb3e2fc943df900de5a73e21845e96be09"
+          "sha256": "361b57598890cf7ec674a8b7bb5c206e7b1119f1d456fd63db9daffb696364e5"
         },
         {
           "path": "licenses/kc-voip/github.com_kr_fs/LICENSE",
@@ -929,8 +954,8 @@
         },
         {
           "path": "licenses/kc-voip/github.com_pkg_sftp/VERSION.txt",
-          "size": 28,
-          "sha256": "6b0e15613cc253656d9c1a26803a9e5083651263968c43148916ea7ec1c97939"
+          "size": 29,
+          "sha256": "feba5ac22e53fcc72b6c0342e6fe8ead7b0a795d019845ca6720d3690a7e790b"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_certstore/LICENSE.md",
@@ -950,7 +975,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 68,
-          "sha256": "f6601596652278e700d6f4aa9ca24eb832cdabb1f8d7f29796b29e15133bd09c"
+          "sha256": "d9b64d642db8fba6f43a2da0e1fcf278d86021d63157ce425781d133f8fa36a9"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/LICENSE",
@@ -960,7 +985,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_tailcat/VERSION.txt",
           "size": 36,
-          "sha256": "9a9e205905b819524bd6d273bbdb716596b2e7387fa85e974924a6c049ea40ef"
+          "sha256": "4921d43aa37ec1ff6c412e92af53c6085dfac6cafbccb5ee078071450287b6f6"
         },
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/LICENSE",
@@ -970,7 +995,7 @@
         {
           "path": "licenses/kc-voip/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 69,
-          "sha256": "c4f5189e24dcd5c73f3dc576bf02ff001ba2bc82bc6b13e158d97b9948e237ff"
+          "sha256": "42f407986d70740100b2d7feac07ca351b1b9000b857328df1c21d555804547a"
         },
         {
           "path": "licenses/kc-voip/github.com_u-root_u-root/LICENSE",
@@ -980,7 +1005,7 @@
         {
           "path": "licenses/kc-voip/github.com_u-root_u-root/VERSION.txt",
           "size": 33,
-          "sha256": "c830ec08df317cac1fdb47357c08f8597d27311d2a14ff6e0649b52411dfd6e7"
+          "sha256": "b4142de6afc467105f5ae1913c95e08b82045682e5ccc9d58a0f7152eadc13ea"
         },
         {
           "path": "licenses/kc-voip/github.com_x448_float16/LICENSE",
@@ -1005,7 +1030,7 @@
         {
           "path": "licenses/kc-voip/go/VERSION.txt",
           "size": 12,
-          "sha256": "c646c17b04727fa1379704a3dd974ae4a04f5d929d8131852fc9707bf3702a11"
+          "sha256": "bffef861c4f9c0811d1884035ea6d0590a8e8bff8fc985c3a056b57cfc63c958"
         },
         {
           "path": "licenses/kc-voip/go4.org_mem/LICENSE",
@@ -1040,7 +1065,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_crypto/VERSION.txt",
           "size": 28,
-          "sha256": "1e3ad7a7e196b4841327b894e50b057c509af38761ea5ab58e212c9cab944e22"
+          "sha256": "d548826ad1e4106b66781bed29a946a545852d566eb6ba2f8f886f1544dffd02"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_exp/LICENSE",
@@ -1055,7 +1080,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_exp/VERSION.txt",
           "size": 52,
-          "sha256": "d082ebc9f2c3fdbd57f6daa0b18d3b1c3672071d282d01e9dda838654ddd84d1"
+          "sha256": "ee4c6e7206cb2d12aa79826f088910395ccc427686a7cba2732104646d3938d5"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_net/LICENSE",
@@ -1070,7 +1095,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_net/VERSION.txt",
           "size": 25,
-          "sha256": "06f36e3747c8264c2f3b36f5d1ebb622eba3707737093c11c2806ec3726030fd"
+          "sha256": "1ffe9bff60a335855618aed5f2c379917cd29464c5e1d34902274cc7daf6e46f"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_sys/LICENSE",
@@ -1085,7 +1110,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_sys/VERSION.txt",
           "size": 25,
-          "sha256": "7abcbcd4d7d33b82b045db1ea3cf2be7975dbd8a2f40f364ebd85922b7714f10"
+          "sha256": "d727e12e2e72083c93a568f259499c2855bee0e02ebaf03f77e4f7aa449db61c"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_term/LICENSE",
@@ -1100,7 +1125,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_term/VERSION.txt",
           "size": 26,
-          "sha256": "1747173172fff8aa667317c673233ee5368d9dec213f124733330c148cf0cad8"
+          "sha256": "5c8cbaea13f39097363cfc963dc82438175b45082c482f29eb2fd82ae22a1220"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_text/LICENSE",
@@ -1115,7 +1140,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_text/VERSION.txt",
           "size": 26,
-          "sha256": "550ae8756ad341b51e281a358891739dc7e74b732e8e774a354b743a068e15a4"
+          "sha256": "3befe657d0837f51904b2c21517c5c05c5c7b0ba0904a989cf8c6aa5a37b4fe2"
         },
         {
           "path": "licenses/kc-voip/golang.org_x_time/LICENSE",
@@ -1130,7 +1155,7 @@
         {
           "path": "licenses/kc-voip/golang.org_x_time/VERSION.txt",
           "size": 26,
-          "sha256": "077e67240649de9e98d5f2f840adad13034bb842469d7dee6a83681c0cf27692"
+          "sha256": "ff87c242e1e0897a2709519c059f7cf00b6bfdb1b2fda304e144a780fd4b1148"
         },
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/LICENSE",
@@ -1140,7 +1165,7 @@
         {
           "path": "licenses/kc-voip/gvisor.dev_gvisor/VERSION.txt",
           "size": 53,
-          "sha256": "dbe926974085ca56b63b4b32d1a26e0177154add88d8d2b167fdeea91c33ff10"
+          "sha256": "d89e252ea1d2ffef04fe286b789b1180746e428c4bcf120aa5d8ee210de22627"
         },
         {
           "path": "licenses/kc-voip/tailscale.com/LICENSE",
@@ -1155,7 +1180,7 @@
         {
           "path": "licenses/kc-voip/tailscale.com/VERSION.txt",
           "size": 57,
-          "sha256": "1e2c875259d3eca12f1d6f7936c4ceab21302b3e1629ded57d479825621070b9"
+          "sha256": "c4e84c7113dc13efc391111a356998376ac0f4bd8a77979b7af7bd7bc64a5b0a"
         },
         {
           "path": "licenses/tailcat/github.com_anmitsu_go-shlex/LICENSE",
@@ -1174,8 +1199,8 @@
         },
         {
           "path": "licenses/tailcat/github.com_axiomhq_hyperloglog/VERSION.txt",
-          "size": 66,
-          "sha256": "53b835e9b38d44b46881503fc1c496e016f2e381274936856d39b301b6175b1a"
+          "size": 38,
+          "sha256": "31180a976df4d16b566cb1991e52dc0d5969db5d1ae2abef30777e52663294b7"
         },
         {
           "path": "licenses/tailcat/github.com_coder_websocket/LICENSE.txt",
@@ -1185,7 +1210,7 @@
         {
           "path": "licenses/tailcat/github.com_coder_websocket/VERSION.txt",
           "size": 35,
-          "sha256": "6a02b14aaf0978f3cddfb9c810d1d7aefcbdadc865841e227f88031b8e12bc56"
+          "sha256": "653cebbcf6a0fd76eb5db1cae2fda25923b55be30d2ece5b338cee98afe1f2cf"
         },
         {
           "path": "licenses/tailcat/github.com_creack_pty/LICENSE",
@@ -1205,7 +1230,7 @@
         {
           "path": "licenses/tailcat/github.com_dgryski_go-metro/VERSION.txt",
           "size": 63,
-          "sha256": "64a9e2a352de6df14cc7d62d2af764de8548bf28eff738fa2158655acce70f25"
+          "sha256": "e6977c457a73c40d6f042cc5ab2be83a620b5206321436c7232a947b4d8d51b5"
         },
         {
           "path": "licenses/tailcat/github.com_fxamacker_cbor_v2/LICENSE",
@@ -1215,17 +1240,17 @@
         {
           "path": "licenses/tailcat/github.com_fxamacker_cbor_v2/VERSION.txt",
           "size": 36,
-          "sha256": "ba92050672ebe0286eca742f824ac4e32207fb121c00f638675ecc85e23d0119"
+          "sha256": "ce323eff7e665556a02f9737459956ddc741497c7a8144b22e04a58bf83c571a"
         },
         {
           "path": "licenses/tailcat/github.com_gaissmai_bart/LICENSE",
           "size": 1072,
-          "sha256": "12d27746d111da33969df0ecaa9b799e22c42db7d0b6a5164f383ec934233a41"
+          "sha256": "8fc2dc86e3a004c34bf613d4f72365ca4c16a35d26fbc4ce1d8deac83c6eae15"
         },
         {
           "path": "licenses/tailcat/github.com_gaissmai_bart/VERSION.txt",
           "size": 33,
-          "sha256": "911bc6b5a69033e546c87240f4035b7dc64a383268059bbd17db4d86aa8256e8"
+          "sha256": "2bea2579f024efea5e1249e31e3cb3e80d18919f0793aecaa607d723b7b4e56d"
         },
         {
           "path": "licenses/tailcat/github.com_go-json-experiment_json/LICENSE",
@@ -1235,7 +1260,7 @@
         {
           "path": "licenses/tailcat/github.com_go-json-experiment_json/VERSION.txt",
           "size": 70,
-          "sha256": "6ec3aba3c86a18229cda8caf2a78a58f608d534a18a3b86b04753bcefabd8ab1"
+          "sha256": "79888ff2a8352d0cfaaa11fb89bdbbed0a44b37c9752512de85a72b48e0e31b5"
         },
         {
           "path": "licenses/tailcat/github.com_go4org_hashtriemap/LICENSE",
@@ -1245,7 +1270,7 @@
         {
           "path": "licenses/tailcat/github.com_go4org_hashtriemap/VERSION.txt",
           "size": 65,
-          "sha256": "4e25ef3b37add853818b5e8bcf96394b3f943b078dd88a6d2084a144307c285d"
+          "sha256": "a493eefe111acfca97adef6a0b5b0cd4d288371f1bd496d297ccf8e1f53e3705"
         },
         {
           "path": "licenses/tailcat/github.com_golang_groupcache/LICENSE",
@@ -1268,6 +1293,16 @@
           "sha256": "e567ad5ed95fe41c26a376e38b3556cc936e36fa615283dc47a92b5322f4a3f5"
         },
         {
+          "path": "licenses/tailcat/github.com_kamstrup_intmap/LICENSE",
+          "size": 1314,
+          "sha256": "656136c00f9d31aa4f9f9876e7180d3f090b93733cfabc3c78b46fce4f6ebfa9"
+        },
+        {
+          "path": "licenses/tailcat/github.com_kamstrup_intmap/VERSION.txt",
+          "size": 34,
+          "sha256": "6a1aa71a23277d81b44a78eb0adcdfa3b74fff611ca7c1c9785568e1f9f0bc91"
+        },
+        {
           "path": "licenses/tailcat/github.com_klauspost_compress/LICENSE",
           "size": 16733,
           "sha256": "0d9e582ee4bff57bf1189c9e514e6da7ce277f9cd3bc2d488b22fbb39a6d87cf"
@@ -1275,7 +1310,7 @@
         {
           "path": "licenses/tailcat/github.com_klauspost_compress/VERSION.txt",
           "size": 38,
-          "sha256": "d6ddf08cac104e81164f6976de11b2bb3e2fc943df900de5a73e21845e96be09"
+          "sha256": "361b57598890cf7ec674a8b7bb5c206e7b1119f1d456fd63db9daffb696364e5"
         },
         {
           "path": "licenses/tailcat/github.com_kr_fs/LICENSE",
@@ -1304,8 +1339,18 @@
         },
         {
           "path": "licenses/tailcat/github.com_pkg_sftp/VERSION.txt",
-          "size": 28,
-          "sha256": "6b0e15613cc253656d9c1a26803a9e5083651263968c43148916ea7ec1c97939"
+          "size": 29,
+          "sha256": "feba5ac22e53fcc72b6c0342e6fe8ead7b0a795d019845ca6720d3690a7e790b"
+        },
+        {
+          "path": "licenses/tailcat/github.com_skip2_go-qrcode/LICENSE",
+          "size": 1055,
+          "sha256": "4cdab772de606bdf53e174b2f5d6a2c398156380ca1f763122198cece531d02c"
+        },
+        {
+          "path": "licenses/tailcat/github.com_skip2_go-qrcode/VERSION.txt",
+          "size": 62,
+          "sha256": "73d4630c47a37d45fb1ea28701fbfa72f6ebadd184d69669e4855c502ad8990c"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_certstore/LICENSE.md",
@@ -1325,7 +1370,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_gliderssh/VERSION.txt",
           "size": 68,
-          "sha256": "f6601596652278e700d6f4aa9ca24eb832cdabb1f8d7f29796b29e15133bd09c"
+          "sha256": "d9b64d642db8fba6f43a2da0e1fcf278d86021d63157ce425781d133f8fa36a9"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_tailcat/LICENSE",
@@ -1335,7 +1380,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_tailcat/VERSION.txt",
           "size": 36,
-          "sha256": "9a9e205905b819524bd6d273bbdb716596b2e7387fa85e974924a6c049ea40ef"
+          "sha256": "4921d43aa37ec1ff6c412e92af53c6085dfac6cafbccb5ee078071450287b6f6"
         },
         {
           "path": "licenses/tailcat/github.com_tailscale_wireguard-go/LICENSE",
@@ -1345,7 +1390,7 @@
         {
           "path": "licenses/tailcat/github.com_tailscale_wireguard-go/VERSION.txt",
           "size": 69,
-          "sha256": "c4f5189e24dcd5c73f3dc576bf02ff001ba2bc82bc6b13e158d97b9948e237ff"
+          "sha256": "42f407986d70740100b2d7feac07ca351b1b9000b857328df1c21d555804547a"
         },
         {
           "path": "licenses/tailcat/github.com_toqueteos_webbrowser/LICENSE.md",
@@ -1365,7 +1410,7 @@
         {
           "path": "licenses/tailcat/github.com_u-root_u-root/VERSION.txt",
           "size": 33,
-          "sha256": "c830ec08df317cac1fdb47357c08f8597d27311d2a14ff6e0649b52411dfd6e7"
+          "sha256": "b4142de6afc467105f5ae1913c95e08b82045682e5ccc9d58a0f7152eadc13ea"
         },
         {
           "path": "licenses/tailcat/github.com_x448_float16/LICENSE",
@@ -1390,7 +1435,7 @@
         {
           "path": "licenses/tailcat/go/VERSION.txt",
           "size": 12,
-          "sha256": "c646c17b04727fa1379704a3dd974ae4a04f5d929d8131852fc9707bf3702a11"
+          "sha256": "bffef861c4f9c0811d1884035ea6d0590a8e8bff8fc985c3a056b57cfc63c958"
         },
         {
           "path": "licenses/tailcat/go4.org_mem/LICENSE",
@@ -1425,7 +1470,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_crypto/VERSION.txt",
           "size": 28,
-          "sha256": "1e3ad7a7e196b4841327b894e50b057c509af38761ea5ab58e212c9cab944e22"
+          "sha256": "d548826ad1e4106b66781bed29a946a545852d566eb6ba2f8f886f1544dffd02"
         },
         {
           "path": "licenses/tailcat/golang.org_x_exp/LICENSE",
@@ -1440,7 +1485,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_exp/VERSION.txt",
           "size": 52,
-          "sha256": "d082ebc9f2c3fdbd57f6daa0b18d3b1c3672071d282d01e9dda838654ddd84d1"
+          "sha256": "ee4c6e7206cb2d12aa79826f088910395ccc427686a7cba2732104646d3938d5"
         },
         {
           "path": "licenses/tailcat/golang.org_x_net/LICENSE",
@@ -1455,22 +1500,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_net/VERSION.txt",
           "size": 25,
-          "sha256": "06f36e3747c8264c2f3b36f5d1ebb622eba3707737093c11c2806ec3726030fd"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/LICENSE",
-          "size": 1453,
-          "sha256": "911f8f5782931320f5b8d1160a76365b83aea6447ee6c04fa6d5591467db9dad"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/PATENTS",
-          "size": 1303,
-          "sha256": "96f408bfae65bf137fc2525d3ecb030271c50c1e90799f87abf8846d8dd505cc"
-        },
-        {
-          "path": "licenses/tailcat/golang.org_x_sync/VERSION.txt",
-          "size": 26,
-          "sha256": "2b2be8e66e99873aa2f795ed9d5c4b909fcb3a3f42ee05f1dd1786123f0d1109"
+          "sha256": "1ffe9bff60a335855618aed5f2c379917cd29464c5e1d34902274cc7daf6e46f"
         },
         {
           "path": "licenses/tailcat/golang.org_x_sys/LICENSE",
@@ -1485,7 +1515,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_sys/VERSION.txt",
           "size": 25,
-          "sha256": "7abcbcd4d7d33b82b045db1ea3cf2be7975dbd8a2f40f364ebd85922b7714f10"
+          "sha256": "d727e12e2e72083c93a568f259499c2855bee0e02ebaf03f77e4f7aa449db61c"
         },
         {
           "path": "licenses/tailcat/golang.org_x_term/LICENSE",
@@ -1500,7 +1530,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_term/VERSION.txt",
           "size": 26,
-          "sha256": "1747173172fff8aa667317c673233ee5368d9dec213f124733330c148cf0cad8"
+          "sha256": "5c8cbaea13f39097363cfc963dc82438175b45082c482f29eb2fd82ae22a1220"
         },
         {
           "path": "licenses/tailcat/golang.org_x_text/LICENSE",
@@ -1515,7 +1545,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_text/VERSION.txt",
           "size": 26,
-          "sha256": "550ae8756ad341b51e281a358891739dc7e74b732e8e774a354b743a068e15a4"
+          "sha256": "3befe657d0837f51904b2c21517c5c05c5c7b0ba0904a989cf8c6aa5a37b4fe2"
         },
         {
           "path": "licenses/tailcat/golang.org_x_time/LICENSE",
@@ -1530,7 +1560,7 @@
         {
           "path": "licenses/tailcat/golang.org_x_time/VERSION.txt",
           "size": 26,
-          "sha256": "077e67240649de9e98d5f2f840adad13034bb842469d7dee6a83681c0cf27692"
+          "sha256": "ff87c242e1e0897a2709519c059f7cf00b6bfdb1b2fda304e144a780fd4b1148"
         },
         {
           "path": "licenses/tailcat/gvisor.dev_gvisor/LICENSE",
@@ -1540,7 +1570,7 @@
         {
           "path": "licenses/tailcat/gvisor.dev_gvisor/VERSION.txt",
           "size": 53,
-          "sha256": "dbe926974085ca56b63b4b32d1a26e0177154add88d8d2b167fdeea91c33ff10"
+          "sha256": "d89e252ea1d2ffef04fe286b789b1180746e428c4bcf120aa5d8ee210de22627"
         },
         {
           "path": "licenses/tailcat/tailscale.com/LICENSE",
@@ -1555,7 +1585,7 @@
         {
           "path": "licenses/tailcat/tailscale.com/VERSION.txt",
           "size": 57,
-          "sha256": "1e2c875259d3eca12f1d6f7936c4ceab21302b3e1629ded57d479825621070b9"
+          "sha256": "c4e84c7113dc13efc391111a356998376ac0f4bd8a77979b7af7bd7bc64a5b0a"
         }
       ]
     }
