@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.17.0",
-      "published": "2026-12-04T03:55:45Z",
-      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
+      "version": "0.18.0",
+      "published": "2026-12-04T08:19:46Z",
+      "notes": "## What's Changed\n* Release 0.18.0: hybrid handshake everywhere (replaces #7–#10) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/11\n* Version saved hubs and address book entries (opt-in cleanup of old ones) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/7\n* Voice rooms use TailCat's hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/8\n* Hubs: hybrid codes, saved hubs and address books migrated by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/9\n* Shares, ports and mounts use the hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/10\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.17.0...v0.18.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.18.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-windows-x64.zip",
-        "size": 16954479,
-        "sha256": "41b8554f6c0006aa1122c00e6f5dc6780cad6d0803ef0ef282d91db52af1c5ee"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.18.0/KittyConnect-windows-x64.zip",
+        "size": 16963214,
+        "sha256": "7e18379ced231ec81db98e4c948f9baebb25ac4019de8c99e4add71b597d6a3b"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 41964032,
-          "sha256": "ca07d1df07a5357326bfa493ae84644518393c38f637eb3f86ce01e0b3a634c7"
+          "size": 41977344,
+          "sha256": "529d60057429cb4c1a936ad7405ae1a14950b9ae0052bb3a6f1dd90e92a56d67"
         },
         {
           "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.17.0",
-      "published": "2026-12-04T03:55:45Z",
-      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
+      "version": "0.18.0",
+      "published": "2026-12-04T08:19:46Z",
+      "notes": "## What's Changed\n* Release 0.18.0: hybrid handshake everywhere (replaces #7–#10) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/11\n* Version saved hubs and address book entries (opt-in cleanup of old ones) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/7\n* Voice rooms use TailCat's hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/8\n* Hubs: hybrid codes, saved hubs and address books migrated by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/9\n* Shares, ports and mounts use the hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/10\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.17.0...v0.18.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.18.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-windows-x64.zip",
-        "size": 16954479,
-        "sha256": "41b8554f6c0006aa1122c00e6f5dc6780cad6d0803ef0ef282d91db52af1c5ee"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.18.0/KittyConnect-windows-x64.zip",
+        "size": 16963214,
+        "sha256": "7e18379ced231ec81db98e4c948f9baebb25ac4019de8c99e4add71b597d6a3b"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 41964032,
-          "sha256": "ca07d1df07a5357326bfa493ae84644518393c38f637eb3f86ce01e0b3a634c7"
+          "size": 41977344,
+          "sha256": "529d60057429cb4c1a936ad7405ae1a14950b9ae0052bb3a6f1dd90e92a56d67"
         },
         {
           "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",

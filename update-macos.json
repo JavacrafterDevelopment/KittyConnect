@@ -2,26 +2,26 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.17.0",
-      "published": "2026-12-04T03:55:45Z",
-      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
+      "version": "0.18.0",
+      "published": "2026-12-04T08:19:46Z",
+      "notes": "## What's Changed\n* Release 0.18.0: hybrid handshake everywhere (replaces #7–#10) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/11\n* Version saved hubs and address book entries (opt-in cleanup of old ones) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/7\n* Voice rooms use TailCat's hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/8\n* Hubs: hybrid codes, saved hubs and address books migrated by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/9\n* Shares, ports and mounts use the hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/10\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.17.0...v0.18.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.18.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-macos.zip",
-        "size": 59690603,
-        "sha256": "c32fe55b61a4a5870c3889bb1c3c09ff8f944cf59e51404affb8e08eb0474d48"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.18.0/KittyConnect-macos.zip",
+        "size": 59706853,
+        "sha256": "909b3ad6b9f1ae0d7a0e485f294d99129239650fd1212e0fde3d1b24bd577210"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "ecaa1161b1dd7212edbde53201a631831e646838a3d5d5f9df5dc3be981997a4"
+          "sha256": "5014ea53b67bc72e9586dd40b55fd0da21216ff54460bc07e57ca4cf8ed5e31e"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 151283872,
-          "sha256": "36391f491d1119a21d7c8b144a1f4bbe2fd7993e2470d69b9ab2aa901004e4cc"
+          "size": 151283888,
+          "sha256": "309aaea5df3c1e1c1e9826fa1c239b2b50b8a1c1f1284c7e728d20e0f03decf6"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -796,26 +796,26 @@
       ]
     },
     "stable": {
-      "version": "0.17.0",
-      "published": "2026-12-04T03:55:45Z",
-      "notes": "## What's Changed\n* 0.17.0: TailCat 0.8.0, the Hub stops jumping, every tunnel encrypted with a pre-shared key by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/6\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.16.0...v0.17.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.17.0",
+      "version": "0.18.0",
+      "published": "2026-12-04T08:19:46Z",
+      "notes": "## What's Changed\n* Release 0.18.0: hybrid handshake everywhere (replaces #7–#10) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/11\n* Version saved hubs and address book entries (opt-in cleanup of old ones) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/7\n* Voice rooms use TailCat's hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/8\n* Hubs: hybrid codes, saved hubs and address books migrated by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/9\n* Shares, ports and mounts use the hybrid post-quantum handshake by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/10\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.17.0...v0.18.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.18.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.17.0/KittyConnect-macos.zip",
-        "size": 59690603,
-        "sha256": "c32fe55b61a4a5870c3889bb1c3c09ff8f944cf59e51404affb8e08eb0474d48"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.18.0/KittyConnect-macos.zip",
+        "size": 59706853,
+        "sha256": "909b3ad6b9f1ae0d7a0e485f294d99129239650fd1212e0fde3d1b24bd577210"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "ecaa1161b1dd7212edbde53201a631831e646838a3d5d5f9df5dc3be981997a4"
+          "sha256": "5014ea53b67bc72e9586dd40b55fd0da21216ff54460bc07e57ca4cf8ed5e31e"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 151283872,
-          "sha256": "36391f491d1119a21d7c8b144a1f4bbe2fd7993e2470d69b9ab2aa901004e4cc"
+          "size": 151283888,
+          "sha256": "309aaea5df3c1e1c1e9826fa1c239b2b50b8a1c1f1284c7e728d20e0f03decf6"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
