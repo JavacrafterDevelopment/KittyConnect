@@ -4,7 +4,16 @@
 //! Each person who saves a hub has their own TailCat key for it, made with
 //! the official `tailcat genkey --fixed-region` (with TailCat's WireGuard
 //! pre-shared key, as always), so their code is the same every time they
-//! open it; and a fixed local port, which the code names. What everyone's
+//! open it; and a fixed local port, which the code names. It's served with
+//! `--hybrid` (TailCat's post-quantum handshake, 0.18.0 on), and the code is
+//! that hybrid address: [`crate::tailcat::to_hybrid`] works it out from the
+//! key's own address, so it's known before the hub is first opened.
+//!
+//! Hub codes saved before 0.18.0 aren't hybrid. Every hub code that's
+//! loaded or comes in is turned into its hybrid form ([`clean_code`]), which
+//! is exactly the code its owner's 0.18.0 serves with the same key: so saved
+//! hubs and address books move over by themselves, keys, names and times
+//! kept, on each PC, without anyone being online. What everyone's
 //! copies share is the hub's id, name and expiry, and its address book:
 //! each person's hub code, so anyone can scan for whoever has it open.
 //! What's shared *in* a hub (rooms, files, ports, folders) still gets new
@@ -153,7 +162,12 @@ impl Store {
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
             .filter(|s| s.id == name && s.expires > now && self.key_path(&s.id).is_some_and(|k| k.is_file()));
-        match saved {
+        match saved.and_then(|mut s| {
+            if migrate(&mut s)? {
+                let _ = self.store(&s);
+            }
+            Some(s)
+        }) {
             Some(s) => out.push(s),
             None => self.delete(&name),
         }
@@ -196,10 +210,30 @@ pub fn entry(name: &str, code_text: &str, at: u64) -> Option<Entry> {
     Some(Entry { name, code: clean_code(code_text)?, at: when(at) })
 }
 
-/// A hub code written out clean. None if it isn't one.
+/// A hub code written out clean, in its hybrid form (one from before
+/// 0.18.0 turns into the code the same key has now). None if it isn't one.
 pub fn clean_code(code_text: &str) -> Option<String> {
-    let c = code::parse(code_text).ok().filter(|c| c.kind == Kind::Hub)?;
+    let mut c = code::parse(code_text).ok().filter(|c| c.kind == Kind::Hub)?;
+    c.addr = crate::tailcat::to_hybrid(&c.addr)?;
     code::canonical(&c)
+}
+
+/// Moves a saved hub from before 0.18.0 to hybrid codes: our own code, and
+/// every code in its address book and deletions, each turned into its
+/// hybrid form (names and times kept, so everyone's copies still merge the
+/// same). Some(true) if anything changed; None if our own code can't be.
+pub fn migrate(s: &mut Saved) -> Option<bool> {
+    let before = (s.code.clone(), s.book.clone(), s.gone.clone());
+    s.code = clean_code(&s.code)?;
+    let (mut book, mut gone) = (Vec::new(), Vec::new());
+    let entries: Vec<Entry> = s.book.iter().filter_map(|e| Some(Entry { code: clean_code(&e.code)?, ..e.clone() })).collect();
+    let deletes: Vec<Gone> = s.gone.iter().filter_map(|g| Some(Gone { code: clean_code(&g.code)?, at: g.at })).collect();
+    merge(&mut book, &mut gone, &entries, &deletes);
+    // Merging from nothing keeps each entry's own time (from our copy, so
+    // no later than a day ahead anyway); the order stays as it was.
+    s.book = book;
+    s.gone = gone;
+    Some((s.code.clone(), s.book.clone(), s.gone.clone()) != before)
 }
 
 /// A time from someone else's copy: never more than a day ahead of ours, so a
@@ -283,11 +317,39 @@ pub fn pick_port() -> Result<u16, String> {
     Err("Couldn't find a free port for the hub.".into())
 }
 
+/// A made-up tailcat address with a pre-shared key, `n` in every byte of
+/// its keys, hybrid or not (as TailCat 0.8.0 lays one out), for tests.
+#[cfg(test)]
+pub fn test_addr(n: u8, hybrid: bool) -> String {
+    use base64::Engine as _;
+    let mut b = vec![if hybrid { 0xa5 } else { 0xa4 }];
+    for k in [b'p', b'k'] {
+        b.extend([0x61, k, 0x58, 0x20]);
+        b.extend([n; 32]);
+    }
+    if hybrid {
+        b.extend([0x61, b'q', 0x50]);
+        b.extend([n; 16]);
+        b.extend([0x61, b'y', 0xf5]);
+    } else {
+        b.extend([0x61, b'q', 0x58, 0x20]);
+        b.extend([n; 32]);
+    }
+    b.extend([0x61, b'i', 0x01]);
+    format!("tc{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    const A: &str = "tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEuXk2pL9qR7vW3yZ8aB4cD6eF1gH5iJ0kLmN";
-    const B: &str = "tcpGFwWCDOabwiILJFk5qR7vW3yZ8aB4cD6eF1gH5iJ0kLmNomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdn";
+
+    fn addr_a() -> String {
+        test_addr(1, true)
+    }
+
+    fn addr_b() -> String {
+        test_addr(2, true)
+    }
 
     #[test]
     fn ids_and_lives() {
@@ -311,13 +373,13 @@ mod tests {
 
     #[test]
     fn the_address_book_merges_and_remembers_deletions() {
-        let a = code::hub(21001, A);
-        let b = code::hub(21002, B);
+        let a = code::hub(21001, &addr_a());
+        let b = code::hub(21002, &addr_b());
         let (mut book, mut gone) = (Vec::new(), Vec::new());
         assert!(merge(&mut book, &mut gone, &[e("Kit", &format!("`{a}`"), 100)], &[]));
         assert_eq!(book, vec![e("Kit", &a, 100)]);
         // Not a hub code: left out.
-        assert!(!merge(&mut book, &mut gone, &[e("x", &code::voip(1, A), 100)], &[]));
+        assert!(!merge(&mut book, &mut gone, &[e("x", &code::voip(1, &addr_a()), 100)], &[]));
         // A newer name for the same code replaces it.
         assert!(merge(&mut book, &mut gone, &[e("Kitty", &a, 200)], &[]));
         assert_eq!(book.len(), 1);
@@ -331,7 +393,7 @@ mod tests {
     /// in, and the old book changes nothing that's newer.
     #[test]
     fn an_old_copy_catches_up_and_cant_undo_anything() {
-        let (kit, jo, sam, zed) = (code::hub(21001, A), code::hub(21002, B), code::hub(21003, A), code::hub(21004, B));
+        let (kit, jo, sam, zed) = (code::hub(21001, &addr_a()), code::hub(21002, &addr_b()), code::hub(21003, &addr_a()), code::hub(21004, &addr_b()));
         // The hub's book now: Jo renamed, Sam joined, Zed joined and later left.
         let mut hub = vec![e("Kit", &kit, 10), e("Jo (new name)", &jo, 500), e("Sam", &sam, 600)];
         let mut hub_gone = vec![g(&zed, 700)];
@@ -365,6 +427,58 @@ mod tests {
     }
 
     #[test]
+    fn hub_codes_from_before_hybrid_turn_into_hybrid_ones() {
+        let (old, new) = (code::hub(21001, &test_addr(1, false)), code::hub(21001, &addr_a()));
+        assert_eq!(clean_code(&format!("`{old}`")), Some(new.clone()));
+        assert_eq!(clean_code(&new), Some(new.clone()));
+        // Someone's old code and their new one are the same person in a book.
+        let (mut book, mut gone) = (Vec::new(), Vec::new());
+        merge(&mut book, &mut gone, &[e("Kit", &old, 100)], &[]);
+        assert!(!merge(&mut book, &mut gone, &[e("Kit", &new, 100)], &[]));
+        assert_eq!(book, vec![e("Kit", &new, 100)]);
+        // No pre-shared key: not a hub code we take.
+        assert_eq!(clean_code("kitty:hub:21001:tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu"), None);
+    }
+
+    /// A hub saved by 0.17.0: on load, our code, the book and the deletions
+    /// are hybrid codes, names and times as they were, saved that way, and
+    /// the key untouched.
+    #[test]
+    fn a_saved_hub_from_before_hybrid_moves_over_on_load() {
+        let st = Store::at(std::env::temp_dir().join(format!("kc-hubs-{}", new_id())));
+        let old = |n: u8| code::hub(21000 + n as u16, &test_addr(n, false));
+        let new = |n: u8| code::hub(21000 + n as u16, &test_addr(n, true));
+        let s = Saved {
+            id: new_id(),
+            name: "Minecraft Hub".into(),
+            expires: now() + 3600,
+            port: 21001,
+            code: old(1),
+            book: vec![e("Kit", &old(1), 10), e("Jo", &old(2), 20), e("Sam (already new)", &new(3), 30)],
+            gone: vec![g(&old(4), 40)],
+            updated: 5,
+        };
+        let key = st.prepare(&s.id).unwrap();
+        std::fs::write(&key, "the key").unwrap();
+        st.store(&s).unwrap();
+        let check = |x: &Saved| {
+            assert_eq!(x.code, new(1));
+            assert_eq!(x.book, vec![e("Kit", &new(1), 10), e("Jo", &new(2), 20), e("Sam (already new)", &new(3), 30)]);
+            assert_eq!(x.gone, vec![g(&new(4), 40)]);
+            assert_eq!((x.port, x.updated), (21001, 5));
+        };
+        let loaded = st.load_all();
+        check(&loaded[0]);
+        // Saved that way, and the next load changes nothing.
+        let on_disk: Saved = serde_json::from_slice(&std::fs::read(key.with_file_name("hub.json")).unwrap()).unwrap();
+        check(&on_disk);
+        let mut again = on_disk.clone();
+        assert_eq!(migrate(&mut again), Some(false));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "the key");
+        st.delete(&s.id);
+    }
+
+    #[test]
     fn saved_hubs_round_trip_and_expire() {
         let st = Store::at(std::env::temp_dir().join(format!("kc-hubs-{}", new_id())));
         let mut s = Saved {
@@ -372,7 +486,7 @@ mod tests {
             name: "Minecraft Hub".into(),
             expires: now() + 3600,
             port: pick_port().unwrap(),
-            code: code::hub(21001, A),
+            code: code::hub(21001, &addr_a()),
             book: Vec::new(),
             gone: Vec::new(),
             updated: 0,

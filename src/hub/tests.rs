@@ -52,7 +52,7 @@ fn saved(name: &str) -> (HubServer, String) {
 }
 
 fn hub_code(n: u8) -> String {
-    code::hub(21000 + n as u16, &format!("tc{}", (b'a' + n) as char).repeat(30))
+    code::hub(21000 + n as u16, &crate::hubstore::test_addr(n, true))
 }
 
 const VOIP: &str = "kitty:voip:50000:tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEuXk2pL9qR7vW3yZ8aB4cD6eF1gH5iJ0kLmN";
@@ -126,8 +126,13 @@ fn a_reconnect_replaces_the_old_entry_and_an_old_version_is_told() {
     b.wait("welcome");
     std::thread::sleep(Duration::from_millis(200));
     assert_eq!(hub.count(), 1);
-    let mut old = Raw::join(hub.port, json!({ "op": "hello", "v": 999, "name": "Old" }));
-    assert_eq!(old.next()["op"], "old");
+    // Older apps (protocol 2, before hybrid hub codes) and newer ones are
+    // told, with the version we speak.
+    for v in [2, 999] {
+        let mut old = Raw::join(hub.port, json!({ "op": "hello", "v": v, "name": "Old" }));
+        let said = old.next();
+        assert_eq!((said["op"].as_str(), said["v"].as_u64()), (Some("old"), Some(PROTOCOL)));
+    }
     // A line too long is the end of that connection.
     let mut big = Raw::join(hub.port, json!({ "op": "hello", "v": PROTOCOL, "name": "x".repeat(70_000) }));
     assert!(big.next().is_null());
@@ -177,7 +182,7 @@ fn the_app_client_end_to_end() {
                 HubEvent::Reconnecting => "reconnecting",
                 HubEvent::Kicked => "kicked",
                 HubEvent::Full => "full",
-                HubEvent::Old => "old",
+                HubEvent::Old { .. } => "old",
                 HubEvent::Book { .. } => "book",
                 HubEvent::Offers(_) => "offers",
                 HubEvent::Sessions(_) => "sessions",

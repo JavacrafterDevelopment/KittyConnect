@@ -393,6 +393,62 @@ impl Cbor<'_> {
     }
 }
 
+/// The address the same key has when served with `--hybrid`: TailCat keeps
+/// the first 16 bytes of the pre-shared key and adds `"y": true` after it
+/// (its `wire.go` writes the fields in order: p, k, q, y, r, i). An address
+/// that's already hybrid comes back as it is (so `to_hybrid(a) == a` says
+/// `a` is a hybrid address with a pre-shared key). None if it isn't an address
+/// with a pre-shared key.
+///
+/// So a saved hub's code (its key, made once by `genkey`) turns into its
+/// hybrid code without TailCat, on every PC that has it in an address book,
+/// and comes out the same as what its owner's TailCat prints.
+pub fn to_hybrid(addr: &str) -> Option<String> {
+    use base64::Engine as _;
+    if !has_psk(addr) {
+        return None;
+    }
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let b = e.decode(&addr[2..]).ok()?;
+    let mut c = Cbor { b: &b, i: 0 };
+    let (5, n) = c.head()? else { return None };
+    let mut fields = Vec::new();
+    for _ in 0..n {
+        let k = c.i;
+        let (3, len) = c.head()? else { return None };
+        let key = c.take(len)?.to_vec();
+        let v = c.i;
+        if !c.skip(0) {
+            return None;
+        }
+        fields.push((key, k, v, c.i));
+    }
+    if fields.iter().any(|(key, ..)| key == b"y") {
+        // has_psk checked the key is the right length for what "y" says.
+        return fields.iter().any(|(key, _, v, end)| key == b"y" && b[*v..*end] == [0xf5]).then(|| addr.to_string());
+    }
+    let n = n + 1;
+    if n > 23 {
+        return None;
+    }
+    let mut out = vec![0xa0 | n as u8];
+    for (key, k, v, end) in &fields {
+        if key == b"q" {
+            let mut q = Cbor { b: &b[*v..*end], i: 0 };
+            let (2, len) = q.head()? else { return None };
+            let psk = q.take(len)?;
+            out.extend_from_slice(&b[*k..*v]);
+            out.push(0x50); // 16 bytes
+            out.extend_from_slice(&psk[..16]);
+            out.extend_from_slice(&[0x61, b'y', 0xf5]);
+        } else {
+            out.extend_from_slice(&b[*k..*end]);
+        }
+    }
+    let hybrid = format!("tc{}", e.encode(&out));
+    has_psk(&hybrid).then_some(hybrid)
+}
+
 /// Forwards each output line to the event loop. stderr closing means the
 /// process has gone, which is reported as `Exited`.
 fn pump(stream: impl Read + Send + 'static, role: Role, id: u64, proxy: EventLoopProxy<UserEvent>, last: bool) {
@@ -859,6 +915,35 @@ mod tests {
         let at = b.windows(3).position(|w| w == [0x61, b'q', 0x58]).unwrap() + 4;
         b[at..at + 32].fill(0);
         assert!(!has_psk(&format!("tc{}", e.encode(&b))));
+    }
+
+    /// A saved key's address (from `genkey --fixed-region`) and what TailCat
+    /// 0.8.0 prints serving that key with `--hybrid`, from its own
+    /// ConnInfo.Addr: regions 1, 12 and 900.
+    const SAVED_TO_HYBRID: [(&str, &str); 3] = [
+        ("tcpGFwWCAbuzdZdWKVynEMQpaJQMEtU1cZJfKxHCGCbpYD6lFFQmFrWCDPV9oN4L5fneyvqkP8b7TFSRww8StYuUtoWUO99RKkFmFxWCBC7c2UDFmcfRKYw350kyJcIOUszM8dLqok2bEU8UDuCmFpAQ",
+         "tcpWFwWCAbuzdZdWKVynEMQpaJQMEtU1cZJfKxHCGCbpYD6lFFQmFrWCDPV9oN4L5fneyvqkP8b7TFSRww8StYuUtoWUO99RKkFmFxUELtzZQMWZx9EpjDfnSTIlxhefVhaQE"),
+        ("tcpGFwWCCQxEYV0g6HaXwddruYgM1bOgEie_hJR4A27FpOSbEMcGFrWCCoX8wGSBFGkTlQYSU8-NVV7-We4hl-dATXz9fN41qrHWFxWCBBhKLvmjATjT19GCWZVqH_vxKo6jW5aYL_aFjYbEmpcmFpDA",
+         "tcpWFwWCCQxEYV0g6HaXwddruYgM1bOgEie_hJR4A27FpOSbEMcGFrWCCoX8wGSBFGkTlQYSU8-NVV7-We4hl-dATXz9fN41qrHWFxUEGEou-aMBONPX0YJZlWof9hefVhaQw"),
+        ("tcpGFwWCDaM1GEOse4FLBWCt2G1WpPpj-P3xYzAfcJq1HcpcTZBmFrWCDMYrPvYBlllFewGx8qL9s-xqaRmumjuoP7BXAAAUmqbmFxWCCpUmcWEM5AX3cPSy7aNPpY3mlCXR9HIibWPU5SJ_xNRGFpGQOE",
+         "tcpWFwWCDaM1GEOse4FLBWCt2G1WpPpj-P3xYzAfcJq1HcpcTZBmFrWCDMYrPvYBlllFewGx8qL9s-xqaRmumjuoP7BXAAAUmqbmFxUKlSZxYQzkBfdw9LLto0-lhhefVhaRkDhA"),
+    ];
+
+    #[test]
+    fn a_saved_key_turns_into_the_hybrid_address_tailcat_serves() {
+        for (saved, hybrid) in SAVED_TO_HYBRID.into_iter().chain([(PSK_08, HYBRID_08)]) {
+            assert_eq!(to_hybrid(saved).as_deref(), Some(hybrid));
+            assert_ne!(to_hybrid(saved).as_deref(), Some(saved));
+            // Already hybrid: as it is.
+            assert_eq!(to_hybrid(hybrid).as_deref(), Some(hybrid));
+        }
+        // Relays written into the address come along.
+        let h = to_hybrid(EMBEDDED_07).unwrap();
+        assert!(to_hybrid(&h).as_ref() == Some(&h) && h.len() < EMBEDDED_07.len());
+        // No key, or not an address: nothing.
+        for a in [NO_PSK_07, HYBRID_NO_PSK_08, "tc", "hello"] {
+            assert_eq!(to_hybrid(a), None, "{a}");
+        }
     }
 
     #[test]
