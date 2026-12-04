@@ -314,6 +314,7 @@ impl Hub {
             book: Vec::new(),
             gone: Vec::new(),
             updated: 0,
+            v: hubstore::HUB_FORMAT,
         };
         self.make_key(saved, true, proxy, "create");
     }
@@ -339,6 +340,7 @@ impl Hub {
             book: self.book.clone(),
             gone: self.gone.clone(),
             updated: 0,
+            v: hubstore::HUB_FORMAT,
         };
         self.make_key(saved, false, proxy, "save");
     }
@@ -375,7 +377,7 @@ impl Hub {
         };
         saved.code = code::hub(saved.port, &addr);
         let me = clean(my_name, crate::peers::MAX_NAME);
-        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now() };
+        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now(), v: hubstore::HUB_FORMAT };
         hubstore::merge(&mut saved.book, &mut saved.gone, &[mine], &[]);
         if let Err(e) = self.store.store(&saved) {
             self.store.delete(&saved.id);
@@ -444,7 +446,7 @@ impl Hub {
     /// Our code and our copy of the address book, to the hub we're in.
     pub(super) fn share_address(&self) {
         let (Some(c), Some(s)) = (&self.conn, self.saved_id.as_ref().and_then(|id| self.saved.iter().find(|s| s.id == *id))) else { return };
-        c.send(json!({ "op": "address", "code": s.code }));
+        c.send(json!({ "op": "address", "code": s.code, "v": s.v }));
         c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone }));
     }
 

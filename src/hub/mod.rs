@@ -27,13 +27,14 @@
 //!   ← {"op":"welcome","v":2,"you":3,"hub":"Minecraft Hub","id":"<32 hex>","expiresIn":<secs>|null,"host":false}
 //!     (or {"op":"full"} / {"op":"old"}), then the members, address book and what's open:
 //!   ← {"op":"members","list":[{"id":1,"name":"Kit","host":true,"path":"host"},…]}
-//!   ← {"op":"book","book":[{"name":"Kit","code":"kitty:hub:…","at":<secs>}],"gone":["kitty:hub:…"],"goneAt":[{"code":…,"at":…}]}
+//!   ← {"op":"book","book":[{"name":"Kit","code":"kitty:hub:…","at":<secs>,"v":1}],"gone":["kitty:hub:…"],"goneAt":[{"code":…,"at":…}]}
 //!   ← {"op":"offers","list":[{"from":1,"name":"Kit","oid":"voip","kind":"voip","code":"kitty:voip:…","title":"Hangout"}]}
 //!   → {"op":"path","path":"relay","rtt":80}
 //!   → {"op":"invite","to":[3,4],"code":"kitty:voip:…","title":"Kit's room"}   ([] for everyone)
 //!   ← {"op":"invite","inv":7,"from":1,"name":"Kit","kind":"voip","code":"kitty:voip:…","title":"Kit's room"}
 //!   ← {"op":"invited","n":2}
-//!   → {"op":"address","code":"kitty:hub:…"}       (saved hubs: our own code for it)
+//!   → {"op":"address","code":"kitty:hub:…","v":1}  (saved hubs: our own code for it, and the
+//!                                                    format it was saved in, hubstore::HUB_FORMAT)
 //!   → {"op":"merge","book":[…],"gone":[…],"goneAt":[…]}   (saved hubs: our copy of the book;
 //!                                                    newest wins, code by code)
 //!   → {"op":"forget","code":"kitty:hub:…"}        (we deleted our copy)

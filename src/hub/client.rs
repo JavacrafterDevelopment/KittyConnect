@@ -232,7 +232,8 @@ pub(super) fn read_book(msg: &Value) -> (Vec<Entry>, Vec<Gone>) {
     let book = serde_json::from_value::<Vec<Entry>>(msg["book"].clone())
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|e| hubstore::entry(&e.name, &e.code, e.at))
+        .filter_map(|e| hubstore::entry(&e.name, &e.code, e.at, e.v))
+        .filter(|e| hubstore::keep_from().is_none_or(|min| e.v >= min))
         .take(hubstore::MAX_BOOK)
         .collect();
     let gone = hubstore::gone_from(msg)

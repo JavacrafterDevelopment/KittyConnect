@@ -240,7 +240,7 @@ impl Hub {
         members.sort_by_key(|m| m["id"].as_u64().unwrap_or(u64::MAX));
         let list = members
             .into_iter()
-            .filter_map(|m| hubstore::entry(m["name"].as_str().unwrap_or(""), m["code"].as_str()?, 0))
+            .filter_map(|m| hubstore::entry(m["name"].as_str().unwrap_or(""), m["code"].as_str()?, 0, 0))
             .collect();
         self.failover = Some((self.id.clone(), list));
     }
