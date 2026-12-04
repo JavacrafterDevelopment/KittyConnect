@@ -54,7 +54,10 @@ each thing.
   scroll the weeks, days and hours (like a clock's timer) for how long to
   keep it, up to 13 weeks. Send its code (`kitty:hub:…`) to your friends
   once, or paste a friend's hub code and *Join hub*. Everyone in it is listed
-  by name, each with **Direct** or **Relay** and their ping.
+  by name, each with **Direct** or **Relay** and their ping. Hubs use
+  TailCat's post-quantum (hybrid) handshake, so everyone in one needs
+  Portside 0.18 or later; an older app, or a hub code from one, is told to
+  update.
 - *Saved hubs* keep the same code until they expire, so friends join with one
   press whenever it's open. Joining one saves it on your PC too, by itself:
   your copy expires when the hub does, you get your own code for it, and it
@@ -337,7 +340,9 @@ runtime into a `WebView2\` folder beside the exe.
   else, at most 10 times in 20 seconds per code, so the code itself never says
   which ports it opened, and they can't be guessed through it.
 - **Hub**: the host runs a small server on `127.0.0.1` and `::1`, served with
-  the official `tailcat serve --key=new <port>` (one port, nothing else);
+  the official `tailcat serve --hybrid --key=new <port>` (one port, nothing
+  else; `--hybrid` is TailCat's hybrid post-quantum handshake, ML-KEM-768
+  alongside WireGuard's, and its addresses carry a 16-byte pre-shared key);
   members join with the official `tailcat forward`, and the host connects
   directly with a secret only its Portside has (32 bytes from the OS's
   secure random source), which is what makes it the host. One JSON line per
@@ -354,7 +359,16 @@ runtime into a `WebView2\` folder beside the exe.
   pre-shared key, and the relay region fixed into it, so the code is the same
   every time it's served) and kept, with the hub's name, id, expiry, a fixed
   local port (the code names it) and the address book, in
-  `hubs/<id>/` in the data folder. A friend's copy gets the time left, not a
+  `hubs/<id>/` in the data folder. It's served with `--hybrid` too, and its
+  code is that key's hybrid address, which KittyConnect works out from the
+  address `genkey` prints (the first 16 bytes of its pre-shared key, and
+  TailCat's hybrid flag), so it's known before the hub first opens; if
+  TailCat ever serves it at another, TailCat's wins and the book moves to
+  it. Every hub code that's loaded or comes in is turned into its hybrid
+  form the same way, which is exactly what its owner's 0.18 serves with
+  the same key, so hubs saved before 0.18 and their address books move
+  over by themselves on each PC, keys, names and times kept, with nobody
+  online. A friend's copy gets the time left, not a
   date, so a wrong clock can't stretch it. The address book (everyone's code)
   goes round inside the hub's tunnel. It's versioned: every entry (saved, or
   renamed) and every deletion has a time, and copies merge code by code,
@@ -376,7 +390,10 @@ runtime into a `WebView2\` folder beside the exe.
   look at a copy that isn't open adds nothing anywhere; roughly 10 to 20 KB
   each). Such a look says where it's open itself (`openAt`), so the copy it
   finds looks back at once (at most every 30 seconds), checking for itself.
-  Protocol version 2: everyone in a hub needs Portside 0.12 or newer.
+  Protocol version 3: everyone in a hub needs Portside 0.18 or newer (a
+  hub on another version answers `{"op":"old","v":…}`, and the app says
+  which side needs updating). Joining refuses a hub code that isn't
+  hybrid, saying it's from an older Portside.
 - **Files**: the sharer runs a small file server on `127.0.0.1` and exposes
   only that port with `tailcat serve`. The receiver forwards a local port to it
   and requests files by id. Only files you added can be fetched. Received names
