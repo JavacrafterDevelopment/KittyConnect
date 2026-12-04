@@ -461,7 +461,11 @@ runtime into a `WebView2\` folder beside the exe.
   serves (so a saved hub key without one stops it rather than quietly
   serving without), and KittyConnect and `kc-voip` refuse to join a code
   whose address has none, which TailCat itself would still accept from its
-  0.5.0 and earlier. TailCat relays only
+  0.5.0 and earlier. File shares, ports and mounts (like rooms and game
+  sessions) also use TailCat's hybrid post-quantum handshake (ML-KEM-768
+  beside X25519, the official TailCat's `--hybrid`), so traffic recorded
+  today stays private even from a future quantum computer; joining a code
+  without it is refused with a note to ask for a new one. TailCat relays only
   ever see ciphertext. Portside's own servers listen only on `127.0.0.1`
   (and `::1`, at the same port, since TailCat tries that first: no other
   program can sit there and get your friends' connections). The exceptions

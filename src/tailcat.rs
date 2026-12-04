@@ -118,6 +118,13 @@ impl Role {
             }
         }
     }
+
+    /// Whether this part of the app serves and joins only with TailCat's
+    /// hybrid (post-quantum) handshake on the official TailCat; see
+    /// [`hybrid_args`]. (`kc-voip` is always hybrid; see [`checked_args`].)
+    pub fn hybrid(self) -> bool {
+        matches!(self, Role::ShareHost | Role::RecvForward | Role::PortHost | Role::PortJoin)
+    }
 }
 
 pub enum TcEvent {
@@ -255,7 +262,10 @@ pub fn genkey(path: &std::path::Path) -> Result<String, String> {
 
 pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> Result<Proc, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let args = checked_args(role.binary(), args)?;
+    let mut args = checked_args(role.binary(), args)?;
+    if role.hybrid() {
+        args = hybrid_args(args)?;
+    }
     let mut cmd = command(role.binary())?;
     // --verbose (a root flag, so it goes first) is what makes TailCat log
     // "now using <ip:port>" when the tunnel goes direct; see [`Link`].
@@ -310,6 +320,25 @@ pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, Stri
 
 const HYBRID_MISSING: &str =
     "That code is from an older Portside without post-quantum encryption, so it won't be joined. Ask your friend to update Portside and send a new code.";
+
+/// Makes a tunnel on the official TailCat use its hybrid (post-quantum,
+/// ML-KEM-768) handshake at both ends, as `kc-voip` always does:
+///
+/// - `serve` gets `--hybrid` (still marked experimental in TailCat 0.8.0).
+///   The WireGuard handshake adds ML-KEM-768, so traffic recorded today
+///   stays private even from a future quantum computer that could break the
+///   X25519 part, whether or not the code itself ever leaks. The code is
+///   shorter, with a 16-byte pre-shared key.
+/// - `forward` only goes to a hybrid code. TailCat would join an older one
+///   too, without the post-quantum part; an older code is one to make again.
+pub fn hybrid_args(mut args: Vec<String>) -> Result<Vec<String>, String> {
+    match args.first().map(String::as_str) {
+        Some("serve") => args.insert(1, "--hybrid".into()),
+        Some("forward") if !args.get(1).is_some_and(|a| is_hybrid(a)) => return Err(HYBRID_MISSING.into()),
+        _ => {}
+    }
+    Ok(args)
+}
 
 /// True if a tailcat address carries a WireGuard pre-shared key: 32 bytes,
 /// or 16 in an address for TailCat's hybrid (post-quantum) handshake, and
@@ -910,6 +939,23 @@ mod tests {
         for a in [PSK_07, NO_PSK_07, EMBEDDED_07, PSK_08, HYBRID_NO_PSK_08, "tc", "hello"] {
             assert!(!is_hybrid(a), "{a}");
         }
+    }
+
+    #[test]
+    fn shares_and_ports_are_hybrid_at_both_ends() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin] {
+            assert!(r.hybrid() && r.binary() == Binary::Official, "{r:?}");
+        }
+        // Serving: --hybrid, beside the pre-shared key.
+        let a = checked_args(Binary::Official, &v(&["serve", "--key=new", "8080"])).unwrap();
+        assert_eq!(hybrid_args(a).unwrap(), v(&["serve", "--hybrid", "--psk=true", "--key=new", "8080"]));
+        // Joining: only a hybrid code.
+        assert!(hybrid_args(v(&["forward", HYBRID_08, "5000:80"])).is_ok());
+        for a in [PSK_07, EMBEDDED_07, PSK_08, NO_PSK_07, HYBRID_NO_PSK_08] {
+            assert_eq!(hybrid_args(v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+        }
+        assert!(hybrid_args(v(&["forward"])).is_err());
     }
 
     #[test]

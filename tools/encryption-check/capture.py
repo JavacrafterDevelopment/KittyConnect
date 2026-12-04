@@ -167,7 +167,11 @@ def udp_kind(p):
         if p[4:5] == b"\x02" and len(p) == 5:
             return "tailcat-meowed (ack)"
         return "OTHER"
-    if len(p) >= 4 and p[0] in (1, 2, 3, 4) and p[1:4] == b"\0\0\0":
+    # WireGuard: a type byte and three zero bytes, except that Tailscale's
+    # wireguard-go sets the top bit (0x80 in the fourth byte) on a handshake
+    # it's trying again. Hybrid (post-quantum) handshakes are the same types,
+    # just longer (1348 and 1196 bytes, with ML-KEM-768 inside).
+    if len(p) >= 4 and p[0] in (1, 2, 3, 4) and p[1:3] == b"\0\0" and (p[3] == 0 or (p[0] == 1 and p[3] == 0x80)):
         return {1: "wireguard-handshake-init", 2: "wireguard-handshake-reply", 3: "wireguard-cookie", 4: "wireguard-data"}[p[0]]
     if p.startswith(DISCO_MAGIC):
         return "disco"
