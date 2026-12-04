@@ -4,7 +4,16 @@
 //! Each person who saves a hub has their own TailCat key for it, made with
 //! the official `tailcat genkey --fixed-region` (with TailCat's WireGuard
 //! pre-shared key, as always), so their code is the same every time they
-//! open it; and a fixed local port, which the code names. What everyone's
+//! open it; and a fixed local port, which the code names. It's served with
+//! `--hybrid` (TailCat's post-quantum handshake, 0.18.0 on), and the code is
+//! that hybrid address: [`crate::tailcat::to_hybrid`] works it out from the
+//! key's own address, so it's known before the hub is first opened.
+//!
+//! Hub codes saved before 0.18.0 aren't hybrid. Every hub code that's
+//! loaded or comes in is turned into its hybrid form ([`clean_code`]), which
+//! is exactly the code its owner's 0.18.0 serves with the same key: so saved
+//! hubs and address books move over by themselves, keys, names and times
+//! kept, on each PC, without anyone being online. What everyone's
 //! copies share is the hub's id, name and expiry, and its address book:
 //! each person's hub code, so anyone can scan for whoever has it open.
 //! What's shared *in* a hub (rooms, files, ports, folders) still gets new
@@ -20,6 +29,14 @@
 //! On disk, in the data folder: `hubs/<id>/hub.json` and
 //! `hubs/<id>/key.private.json` (TailCat's own key file). An expired hub is
 //! deleted, key and all.
+//!
+//! Every saved hub and every address book entry also says which format it
+//! was made in (`v`; a file or message from before formats were numbered
+//! has none, which reads as 0, the oldest). That's so a release that breaks
+//! old saved hubs can drop them: raise [`HUB_FORMAT`], set
+//! [`MIN_HUB_FORMAT`] to the oldest format that still works, and turn on
+//! [`DROP_OUTDATED`]. With it off (the default) nothing is ever dropped for
+//! its format, whatever the numbers say.
 
 use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -37,6 +54,28 @@ pub const MAX_BOOK: usize = 64;
 /// Codes deleted from a hub, remembered so an old copy can't bring them back.
 pub const MAX_GONE: usize = 128;
 
+/// The format this version saves hubs and address book entries in. Raise it
+/// whenever saved hubs or codes change in a way older ones can't follow.
+/// (0: from before formats were numbered, up to 0.17.0; 1: 0.18.0 on, with
+/// hybrid hub codes.)
+pub const HUB_FORMAT: u32 = 1;
+/// The oldest format still kept, when [`DROP_OUTDATED`] is on.
+pub const MIN_HUB_FORMAT: u32 = 0;
+/// Off by default. Turn it on in a release that breaks old saved hubs: then
+/// at startup every saved hub older than [`MIN_HUB_FORMAT`] is deleted, key
+/// and all, and address book entries older than it are dropped (from our
+/// own books, and from whatever books arrive).
+pub const DROP_OUTDATED: bool = false;
+
+/// The oldest format kept right now: None if nothing is dropped.
+pub fn keep_from() -> Option<u32> {
+    DROP_OUTDATED.then_some(MIN_HUB_FORMAT)
+}
+
+fn outdated(v: u32, keep_from: Option<u32>) -> bool {
+    keep_from.is_some_and(|min| v < min)
+}
+
 /// One person's code for the hub.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
@@ -46,6 +85,9 @@ pub struct Entry {
     /// 0 from KittyConnect 0.12.0, which didn't say).
     #[serde(default)]
     pub at: u64,
+    /// The format the code was made in ([`HUB_FORMAT`]; 0 if it didn't say).
+    #[serde(default)]
+    pub v: u32,
 }
 
 /// A code deleted from the hub, and when.
@@ -89,6 +131,9 @@ pub struct Saved {
     /// When the address book last changed (0: not since it was saved).
     #[serde(default)]
     pub updated: u64,
+    /// The format it was saved in ([`HUB_FORMAT`]; 0 if it didn't say).
+    #[serde(default)]
+    pub v: u32,
 }
 
 pub fn now() -> u64 {
@@ -114,11 +159,13 @@ pub fn clamp_life(secs: u64) -> u64 {
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
+    /// The oldest format kept ([`keep_from`]).
+    keep_from: Option<u32>,
 }
 
 impl Default for Store {
     fn default() -> Store {
-        Store { root: crate::portable::data_dir().join("hubs") }
+        Store { root: crate::portable::data_dir().join("hubs"), keep_from: keep_from() }
     }
 }
 
@@ -126,7 +173,14 @@ impl Store {
     /// Somewhere else (the end-to-end check runs two apps on one PC).
     #[cfg(test)]
     pub fn at(root: PathBuf) -> Store {
-        Store { root }
+        Store { root, keep_from: keep_from() }
+    }
+
+    /// As if [`DROP_OUTDATED`] were on, keeping `min` and newer.
+    #[cfg(test)]
+    pub fn keeping_from(mut self, min: u32) -> Store {
+        self.keep_from = Some(min);
+        self
     }
 
     fn dir(&self, id: &str) -> Option<PathBuf> {
@@ -139,7 +193,9 @@ impl Store {
     }
 
     /// Every saved hub that hasn't expired, soonest to expire first. Expired
-    /// or broken ones are deleted.
+    /// or broken ones are deleted, and so are outdated ones when
+    /// [`DROP_OUTDATED`] is on (and their outdated address book entries
+    /// dropped).
     pub fn load_all(&self) -> Vec<Saved> {
     let mut out = Vec::new();
     let Ok(entries) = std::fs::read_dir(&self.root) else { return out };
@@ -152,8 +208,15 @@ impl Store {
         let saved = std::fs::read(e.path().join("hub.json"))
             .ok()
             .and_then(|b| serde_json::from_slice::<Saved>(&b).ok())
-            .filter(|s| s.id == name && s.expires > now && self.key_path(&s.id).is_some_and(|k| k.is_file()));
-        match saved {
+            .filter(|s| s.id == name && s.expires > now && self.key_path(&s.id).is_some_and(|k| k.is_file()))
+            .filter(|s| !outdated(s.v, self.keep_from));
+        match saved.and_then(|mut s| {
+            let migrated = migrate(&mut s)?;
+            if drop_outdated(&mut s.book, self.keep_from) || migrated {
+                let _ = self.store(&s);
+            }
+            Some(s)
+        }) {
             Some(s) => out.push(s),
             None => self.delete(&name),
         }
@@ -187,19 +250,54 @@ impl Store {
 }
 
 /// An address book entry as it arrives: a hub code (written out clean), a
-/// name and when. None if it isn't one.
-pub fn entry(name: &str, code_text: &str, at: u64) -> Option<Entry> {
+/// name, when, and the format the code was made in. None if it isn't one.
+pub fn entry(name: &str, code_text: &str, at: u64, v: u32) -> Option<Entry> {
     let mut name = crate::hub::clean(name, crate::peers::MAX_NAME);
     if name.is_empty() {
         name = "Someone".into();
     }
-    Some(Entry { name, code: clean_code(code_text)?, at: when(at) })
+    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v })
 }
 
-/// A hub code written out clean. None if it isn't one.
+/// A format number from a message (`"v"`): 0 if it doesn't say.
+pub fn format_from(msg: &serde_json::Value) -> u32 {
+    msg["v"].as_u64().and_then(|v| u32::try_from(v).ok()).unwrap_or(0)
+}
+
+/// Drops address book entries older than `keep_from`. True if any went.
+fn drop_outdated(book: &mut Vec<Entry>, keep_from: Option<u32>) -> bool {
+    let before = book.len();
+    book.retain(|e| !outdated(e.v, keep_from));
+    book.len() != before
+}
+
+/// A hub code written out clean, in its hybrid form (one from before
+/// 0.18.0 turns into the code the same key has now). None if it isn't one.
 pub fn clean_code(code_text: &str) -> Option<String> {
-    let c = code::parse(code_text).ok().filter(|c| c.kind == Kind::Hub)?;
+    let mut c = code::parse(code_text).ok().filter(|c| c.kind == Kind::Hub)?;
+    c.addr = crate::tailcat::to_hybrid(&c.addr)?;
     code::canonical(&c)
+}
+
+/// Moves a saved hub from before 0.18.0 to hybrid codes: our own code, and
+/// every code in its address book and deletions, each turned into its
+/// hybrid form (names and times kept, so everyone's copies still merge the
+/// same), and the hub marked as this version's format ([`HUB_FORMAT`]),
+/// since it's now just what this version saves. Some(true) if anything
+/// changed; None if our own code can't be.
+pub fn migrate(s: &mut Saved) -> Option<bool> {
+    let before = (s.code.clone(), s.book.clone(), s.gone.clone(), s.v);
+    s.code = clean_code(&s.code)?;
+    let (mut book, mut gone) = (Vec::new(), Vec::new());
+    let entries: Vec<Entry> = s.book.iter().filter_map(|e| Some(Entry { code: clean_code(&e.code)?, ..e.clone() })).collect();
+    let deletes: Vec<Gone> = s.gone.iter().filter_map(|g| Some(Gone { code: clean_code(&g.code)?, at: g.at })).collect();
+    merge(&mut book, &mut gone, &entries, &deletes);
+    // Merging from nothing keeps each entry's own time (from our copy, so
+    // no later than a day ahead anyway); the order stays as it was.
+    s.book = book;
+    s.gone = gone;
+    s.v = s.v.max(HUB_FORMAT);
+    Some((s.code.clone(), s.book.clone(), s.gone.clone(), s.v) != before)
 }
 
 /// A time from someone else's copy: never more than a day ahead of ours, so a
@@ -211,9 +309,16 @@ fn when(at: u64) -> u64 {
 /// Merges another copy's book into ours, code by code, newest wins: an entry
 /// (someone saved it, or renamed) against our entry for that code, or
 /// against a deletion. A deletion wins a tie. Keeps the book within
-/// [`MAX_BOOK`] and the deletions within [`MAX_GONE`]. True if anything changed.
+/// [`MAX_BOOK`] and the deletions within [`MAX_GONE`]. With
+/// [`DROP_OUTDATED`] on, outdated entries are dropped, ours and theirs. True
+/// if anything changed.
 pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], deletes: &[Gone]) -> bool {
+    merge_keeping(book, gone, entries, deletes, keep_from())
+}
+
+fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], deletes: &[Gone], keep_from: Option<u32>) -> bool {
     let (book_before, gone_before) = (book.clone(), gone.clone());
+    drop_outdated(book, keep_from);
     for d in deletes {
         let Some(code) = clean_code(&d.code) else { continue };
         let at = when(d.at);
@@ -225,7 +330,10 @@ pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], del
         book.retain(|e| !(e.code == code && e.at <= at));
     }
     for e in entries {
-        let Some(e) = entry(&e.name, &e.code, e.at) else { continue };
+        if outdated(e.v, keep_from) {
+            continue;
+        }
+        let Some(e) = entry(&e.name, &e.code, e.at, e.v) else { continue };
         if let Some(g) = gone.iter().find(|g| g.code == e.code) {
             if g.at >= e.at {
                 continue;
@@ -234,9 +342,13 @@ pub fn merge(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry], del
             gone.retain(|g| g.code != e.code);
         }
         if let Some(b) = book.iter_mut().find(|b| b.code == e.code) {
+            // The same code is the same format, whoever says so; an old copy
+            // that doesn't say can't make it look older.
+            let v = b.v.max(e.v);
             if e.at > b.at {
                 *b = e;
             }
+            b.v = v;
         } else if book.len() < MAX_BOOK {
             book.push(e);
         }
@@ -283,11 +395,39 @@ pub fn pick_port() -> Result<u16, String> {
     Err("Couldn't find a free port for the hub.".into())
 }
 
+/// A made-up tailcat address with a pre-shared key, `n` in every byte of
+/// its keys, hybrid or not (as TailCat 0.8.0 lays one out), for tests.
+#[cfg(test)]
+pub fn test_addr(n: u8, hybrid: bool) -> String {
+    use base64::Engine as _;
+    let mut b = vec![if hybrid { 0xa5 } else { 0xa4 }];
+    for k in [b'p', b'k'] {
+        b.extend([0x61, k, 0x58, 0x20]);
+        b.extend([n; 32]);
+    }
+    if hybrid {
+        b.extend([0x61, b'q', 0x50]);
+        b.extend([n; 16]);
+        b.extend([0x61, b'y', 0xf5]);
+    } else {
+        b.extend([0x61, b'q', 0x58, 0x20]);
+        b.extend([n; 32]);
+    }
+    b.extend([0x61, b'i', 0x01]);
+    format!("tc{}", base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    const A: &str = "tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEuXk2pL9qR7vW3yZ8aB4cD6eF1gH5iJ0kLmN";
-    const B: &str = "tcpGFwWCDOabwiILJFk5qR7vW3yZ8aB4cD6eF1gH5iJ0kLmNomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdn";
+
+    fn addr_a() -> String {
+        test_addr(1, true)
+    }
+
+    fn addr_b() -> String {
+        test_addr(2, true)
+    }
 
     #[test]
     fn ids_and_lives() {
@@ -302,7 +442,7 @@ mod tests {
     }
 
     fn e(name: &str, code: &str, at: u64) -> Entry {
-        Entry { name: name.into(), code: code.into(), at }
+        Entry { name: name.into(), code: code.into(), at, v: 0 }
     }
 
     fn g(code: &str, at: u64) -> Gone {
@@ -311,13 +451,13 @@ mod tests {
 
     #[test]
     fn the_address_book_merges_and_remembers_deletions() {
-        let a = code::hub(21001, A);
-        let b = code::hub(21002, B);
+        let a = code::hub(21001, &addr_a());
+        let b = code::hub(21002, &addr_b());
         let (mut book, mut gone) = (Vec::new(), Vec::new());
         assert!(merge(&mut book, &mut gone, &[e("Kit", &format!("`{a}`"), 100)], &[]));
         assert_eq!(book, vec![e("Kit", &a, 100)]);
         // Not a hub code: left out.
-        assert!(!merge(&mut book, &mut gone, &[e("x", &code::voip(1, A), 100)], &[]));
+        assert!(!merge(&mut book, &mut gone, &[e("x", &code::voip(1, &addr_a()), 100)], &[]));
         // A newer name for the same code replaces it.
         assert!(merge(&mut book, &mut gone, &[e("Kitty", &a, 200)], &[]));
         assert_eq!(book.len(), 1);
@@ -331,7 +471,7 @@ mod tests {
     /// in, and the old book changes nothing that's newer.
     #[test]
     fn an_old_copy_catches_up_and_cant_undo_anything() {
-        let (kit, jo, sam, zed) = (code::hub(21001, A), code::hub(21002, B), code::hub(21003, A), code::hub(21004, B));
+        let (kit, jo, sam, zed) = (code::hub(21001, &addr_a()), code::hub(21002, &addr_b()), code::hub(21003, &addr_a()), code::hub(21004, &addr_b()));
         // The hub's book now: Jo renamed, Sam joined, Zed joined and later left.
         let mut hub = vec![e("Kit", &kit, 10), e("Jo (new name)", &jo, 500), e("Sam", &sam, 600)];
         let mut hub_gone = vec![g(&zed, 700)];
@@ -365,6 +505,59 @@ mod tests {
     }
 
     #[test]
+    fn hub_codes_from_before_hybrid_turn_into_hybrid_ones() {
+        let (old, new) = (code::hub(21001, &test_addr(1, false)), code::hub(21001, &addr_a()));
+        assert_eq!(clean_code(&format!("`{old}`")), Some(new.clone()));
+        assert_eq!(clean_code(&new), Some(new.clone()));
+        // Someone's old code and their new one are the same person in a book.
+        let (mut book, mut gone) = (Vec::new(), Vec::new());
+        merge(&mut book, &mut gone, &[e("Kit", &old, 100)], &[]);
+        assert!(!merge(&mut book, &mut gone, &[e("Kit", &new, 100)], &[]));
+        assert_eq!(book, vec![e("Kit", &new, 100)]);
+        // No pre-shared key: not a hub code we take.
+        assert_eq!(clean_code("kitty:hub:21001:tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEu"), None);
+    }
+
+    /// A hub saved by 0.17.0: on load, our code, the book and the deletions
+    /// are hybrid codes, names and times as they were, saved that way, and
+    /// the key untouched.
+    #[test]
+    fn a_saved_hub_from_before_hybrid_moves_over_on_load() {
+        let st = Store::at(std::env::temp_dir().join(format!("kc-hubs-{}", new_id())));
+        let old = |n: u8| code::hub(21000 + n as u16, &test_addr(n, false));
+        let new = |n: u8| code::hub(21000 + n as u16, &test_addr(n, true));
+        let s = Saved {
+            id: new_id(),
+            name: "Minecraft Hub".into(),
+            expires: now() + 3600,
+            port: 21001,
+            code: old(1),
+            book: vec![e("Kit", &old(1), 10), e("Jo", &old(2), 20), e("Sam (already new)", &new(3), 30)],
+            gone: vec![g(&old(4), 40)],
+            updated: 5,
+            v: 0,
+        };
+        let key = st.prepare(&s.id).unwrap();
+        std::fs::write(&key, "the key").unwrap();
+        st.store(&s).unwrap();
+        let check = |x: &Saved| {
+            assert_eq!(x.code, new(1));
+            assert_eq!(x.book, vec![e("Kit", &new(1), 10), e("Jo", &new(2), 20), e("Sam (already new)", &new(3), 30)]);
+            assert_eq!(x.gone, vec![g(&new(4), 40)]);
+            assert_eq!((x.port, x.updated, x.v), (21001, 5, HUB_FORMAT));
+        };
+        let loaded = st.load_all();
+        check(&loaded[0]);
+        // Saved that way, and the next load changes nothing.
+        let on_disk: Saved = serde_json::from_slice(&std::fs::read(key.with_file_name("hub.json")).unwrap()).unwrap();
+        check(&on_disk);
+        let mut again = on_disk.clone();
+        assert_eq!(migrate(&mut again), Some(false));
+        assert_eq!(std::fs::read_to_string(&key).unwrap(), "the key");
+        st.delete(&s.id);
+    }
+
+    #[test]
     fn saved_hubs_round_trip_and_expire() {
         let st = Store::at(std::env::temp_dir().join(format!("kc-hubs-{}", new_id())));
         let mut s = Saved {
@@ -372,10 +565,11 @@ mod tests {
             name: "Minecraft Hub".into(),
             expires: now() + 3600,
             port: pick_port().unwrap(),
-            code: code::hub(21001, A),
+            code: code::hub(21001, &addr_a()),
             book: Vec::new(),
             gone: Vec::new(),
             updated: 0,
+            v: HUB_FORMAT,
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "{}").unwrap();
@@ -385,5 +579,54 @@ mod tests {
         st.store(&s).unwrap();
         assert!(!st.load_all().iter().any(|x| x.id == s.id), "an expired hub is gone");
         assert!(!key.exists(), "key and all");
+    }
+
+    #[test]
+    fn nothing_is_dropped_for_its_format_unless_turned_on() {
+        assert!(!DROP_OUTDATED, "only a release that breaks old saved hubs turns this on");
+        let old = r#"{"id":"00000000000000000000000000000000","name":"x","expires":1,"port":21000,"code":"c","book":[{"name":"Kit","code":"c"}]}"#;
+        let s: Saved = serde_json::from_str(old).unwrap();
+        assert_eq!((s.v, s.book[0].v), (0, 0), "no format: the oldest");
+        assert_eq!(format_from(&serde_json::json!({ "op": "address" })), 0);
+        assert_eq!(format_from(&serde_json::json!({ "v": 3 })), 3);
+        // Off: an old entry merges like any other.
+        let (mut book, mut gone) = (Vec::new(), Vec::new());
+        assert!(merge(&mut book, &mut gone, &[e("Kit", &code::hub(21001, &addr_a()), 100)], &[]));
+    }
+
+    #[test]
+    fn outdated_entries_are_dropped_when_turned_on() {
+        let (kit, jo) = (code::hub(21001, &addr_a()), code::hub(21002, &addr_b()));
+        let new = |name: &str, code: &str, at| Entry { v: 2, ..e(name, code, at) };
+        let (mut book, mut gone) = (vec![e("Kit", &kit, 10), new("Jo", &jo, 20)], Vec::new());
+        // Ours: Kit's entry is too old and goes; theirs: an old one doesn't come in.
+        assert!(merge_keeping(&mut book, &mut gone, &[e("Sam", &code::hub(21003, &addr_a()), 30)], &[], Some(2)));
+        assert_eq!(book, vec![new("Jo", &jo, 20)]);
+        // A newer name from a copy that doesn't say its format: still format 2.
+        let mut b2 = vec![new("Jo", &jo, 20)];
+        merge(&mut b2, &mut Vec::new(), &[e("Joanna", &jo, 40)], &[]);
+        assert_eq!(b2, vec![new("Joanna", &jo, 40)]);
+    }
+
+    #[test]
+    fn outdated_saved_hubs_are_deleted_when_turned_on() {
+        let root = std::env::temp_dir().join(format!("kc-hubs-{}", new_id()));
+        let st = Store::at(root.clone());
+        let save = |v: u32, book: Vec<Entry>| {
+            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, &addr_a()), book, gone: Vec::new(), updated: 0, v };
+            std::fs::write(st.prepare(&s.id).unwrap(), "{}").unwrap();
+            st.store(&s).unwrap();
+            s
+        };
+        let old = save(0, Vec::new());
+        let new = save(2, vec![e("Kit", &code::hub(21001, &addr_a()), 10), Entry { v: 2, ..e("Jo", &code::hub(21002, &addr_b()), 20) }]);
+        // Off: both kept, as they are.
+        assert_eq!(st.load_all().len(), 2);
+        // On: the old hub is deleted, key and all; the new one keeps only its new entries.
+        let loaded = Store::at(root).keeping_from(2).load_all();
+        assert_eq!(loaded.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), [new.id.as_str()]);
+        assert_eq!(loaded[0].book.iter().map(|e| e.name.as_str()).collect::<Vec<_>>(), ["Jo"]);
+        assert!(!st.key_path(&old.id).unwrap().exists());
+        assert_eq!(st.load_all()[0].book.len(), 1, "and that's kept");
     }
 }

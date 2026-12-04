@@ -19,6 +19,10 @@ pub(super) struct Invite {
     pub(super) at: Instant,
 }
 
+/// A hub code from before hubs were served with `--hybrid`.
+pub(super) const OLD_CODE: &str =
+    "That hub code is from an older Portside (0.17 or before). Everyone in the hub needs Portside 0.18 or later: update, then ask for the hub code again.";
+
 /// The most invites kept; older ones go.
 pub(super) const MAX_INVITES: usize = 20;
 
@@ -267,7 +271,9 @@ impl Hub {
     }
 
     /// The hub's server, served with the official TailCat (its one port and
-    /// nothing else): a new key, or a saved hub's own.
+    /// nothing else): a new key, or a saved hub's own. Always with
+    /// `--hybrid`, TailCat's post-quantum handshake: the hub code is a hybrid
+    /// address, which only TailCat 0.8.0 on (Portside 0.18.0 on) joins.
     pub(super) fn start(&mut self, meta: Meta, port: Option<u16>, key: Option<std::path::PathBuf>, me: &str, proxy: &EventLoopProxy<UserEvent>) -> bool {
         let server = match HubServer::start(meta.clone(), port) {
             Ok(s) => s,
@@ -277,7 +283,7 @@ impl Hub {
             }
         };
         let key = key.map(|k| format!("--key={}", k.display())).unwrap_or_else(|| "--key=new".into());
-        let args = vec!["serve".into(), key, server.port.to_string()];
+        let args = vec!["serve".into(), "--hybrid".into(), key, server.port.to_string()];
         match tailcat::spawn(Role::HubHost, &args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => {
@@ -314,6 +320,7 @@ impl Hub {
             book: Vec::new(),
             gone: Vec::new(),
             updated: 0,
+            v: hubstore::HUB_FORMAT,
         };
         self.make_key(saved, true, proxy, "create");
     }
@@ -339,6 +346,7 @@ impl Hub {
             book: self.book.clone(),
             gone: self.gone.clone(),
             updated: 0,
+            v: hubstore::HUB_FORMAT,
         };
         self.make_key(saved, false, proxy, "save");
     }
@@ -373,9 +381,16 @@ impl Hub {
                 return None;
             }
         };
+        // genkey prints the key's plain address; the hub is served with
+        // --hybrid, so its code is that key's hybrid address.
+        let Some(addr) = tailcat::to_hybrid(&addr) else {
+            self.store.delete(&saved.id);
+            self.error = "Couldn't make the hub's key: TailCat gave an address KittyConnect can't read.".into();
+            return None;
+        };
         saved.code = code::hub(saved.port, &addr);
         let me = clean(my_name, crate::peers::MAX_NAME);
-        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now() };
+        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now(), v: hubstore::HUB_FORMAT };
         hubstore::merge(&mut saved.book, &mut saved.gone, &[mine], &[]);
         if let Err(e) = self.store.store(&saved) {
             self.store.delete(&saved.id);
@@ -423,6 +438,9 @@ impl Hub {
             Ok(_) => return self.error = "That isn't a hub code. Ask for the code from the Hub tab (it starts with kitty:hub:).".into(),
             Err(e) => return self.error = e,
         };
+        if tailcat::to_hybrid(&c.addr).as_deref() != Some(c.addr.as_str()) {
+            return self.error = OLD_CODE.into();
+        }
         let local = match crate::free_port() {
             Ok(p) => p,
             Err(e) => return self.error = e,
@@ -444,7 +462,7 @@ impl Hub {
     /// Our code and our copy of the address book, to the hub we're in.
     pub(super) fn share_address(&self) {
         let (Some(c), Some(s)) = (&self.conn, self.saved_id.as_ref().and_then(|id| self.saved.iter().find(|s| s.id == *id))) else { return };
-        c.send(json!({ "op": "address", "code": s.code }));
+        c.send(json!({ "op": "address", "code": s.code, "v": s.v }));
         c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone }));
     }
 

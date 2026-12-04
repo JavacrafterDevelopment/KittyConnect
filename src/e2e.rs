@@ -786,11 +786,11 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     // A real code (the official genkey) whose copy is never open: a look at
     // it keeps its TailCat running for the whole wait, nobody answering.
     let zed_addr = tailcat::genkey(&work.join("zed.key.json"))?;
-    let zed = code::hub(21999, &zed_addr);
+    let zed = code::hub(21999, &tailcat::to_hybrid(&zed_addr).ok_or("genkey's address has no pre-shared key")?);
     let (i2, z) = (id.clone(), zed.clone());
     d.on(move |a| {
         let s = a.friend.hub.saved.iter_mut().find(|s| s.id == i2).unwrap();
-        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now() });
+        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now(), v: hubstore::HUB_FORMAT });
         let s = s.clone();
         a.friend.hub.store.store(&s).unwrap();
     });

@@ -12,7 +12,9 @@ impl Hub {
             TcEvent::Line(line) => {
                 if role == Role::HubHost && !tailcat::is_verbose(&line) {
                     if let (Some(addr), Some(srv)) = (tailcat::find_addr(&line), &self.server) {
-                        self.code = Some(code::hub(srv.port, &addr));
+                        let served = code::hub(srv.port, &addr);
+                        self.adopt_code(&served);
+                        self.code = Some(served);
                         // Our own connection to it is already in (it's on this PC).
                         if self.me != 0 {
                             self.st = "live";
@@ -30,6 +32,29 @@ impl Hub {
             }
         }
         true
+    }
+
+    /// The code TailCat serves our saved hub at. It's the code we worked out
+    /// for it (see [`hubstore::clean_code`]); if it ever isn't, TailCat's
+    /// word wins: our copy and the hub's address book move to it, and the
+    /// old one goes, so a scan still finds us.
+    pub(super) fn adopt_code(&mut self, served: &str) {
+        let Some(id) = self.saved_id.clone().filter(|_| self.mode == Mode::Hosting) else { return };
+        let fallback = self.me_name.clone();
+        let Some(s) = self.saved.iter_mut().find(|s| s.id == id) else { return };
+        if s.code == served {
+            return;
+        }
+        let old = std::mem::replace(&mut s.code, served.to_string());
+        let name = s.book.iter().find(|e| e.code == old).map_or(fallback, |e| e.name.clone());
+        let now = hubstore::now();
+        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT }], &[Gone { code: old.clone(), at: now }]);
+        let _ = self.store.store(s);
+        self.log.push("This hub's code changed to what TailCat serves it at; the old one is gone from its address book.");
+        if let Some(c) = &self.conn {
+            c.send(json!({ "op": "forget", "code": old }));
+        }
+        self.share_address();
     }
 
     /// Takes in what the hub said. Returns a line for the status bar, if any.
@@ -201,7 +226,10 @@ impl Hub {
                 return Some(("Removed from the hub.".into(), "bad"));
             }
             HubEvent::Full => self.end("That hub is full."),
-            HubEvent::Old => self.end("That hub runs a different version of Portside. Update both to the latest."),
+            HubEvent::Old { newer: true } => self.end("That hub runs a newer Portside. Update Portside to the latest to join it."),
+            HubEvent::Old { newer: false } => {
+                self.end("That hub runs an older Portside. Ask whoever opened it to update to the latest, then send you its code again.")
+            }
         }
         None
     }
@@ -240,7 +268,7 @@ impl Hub {
         members.sort_by_key(|m| m["id"].as_u64().unwrap_or(u64::MAX));
         let list = members
             .into_iter()
-            .filter_map(|m| hubstore::entry(m["name"].as_str().unwrap_or(""), m["code"].as_str()?, 0))
+            .filter_map(|m| hubstore::entry(m["name"].as_str().unwrap_or(""), m["code"].as_str()?, 0, 0))
             .collect();
         self.failover = Some((self.id.clone(), list));
     }

@@ -2,7 +2,8 @@
 //!
 //! Whoever hosts the hub runs a small server on this PC (127.0.0.1 and ::1
 //! only) and serves its one port through the official TailCat, with a new key
-//! and pre-shared key each time: `tailcat serve --key=new <port>`. Friends join
+//! and pre-shared key each time and TailCat's hybrid (post-quantum)
+//! handshake: `tailcat serve --hybrid --key=new <port>`. Friends join
 //! with the hub code, `kitty:hub:<port>:<address>`, through the official
 //! TailCat too (`tailcat forward`), and each keeps one connection to the hub
 //! inside that encrypted tunnel. The host's own KittyConnect connects to its
@@ -23,17 +24,18 @@
 //!
 //! One JSON object per line, each way:
 //!
-//!   → {"op":"hello","v":2,"peer":<random>,"name":"Sam","path":"direct","rtt":20[,"host":<secret>]}
-//!   ← {"op":"welcome","v":2,"you":3,"hub":"Minecraft Hub","id":"<32 hex>","expiresIn":<secs>|null,"host":false}
-//!     (or {"op":"full"} / {"op":"old"}), then the members, address book and what's open:
+//!   → {"op":"hello","v":3,"peer":<random>,"name":"Sam","path":"direct","rtt":20[,"host":<secret>]}
+//!   ← {"op":"welcome","v":3,"you":3,"hub":"Minecraft Hub","id":"<32 hex>","expiresIn":<secs>|null,"host":false}
+//!     (or {"op":"full"} / {"op":"old","v":3}), then the members, address book and what's open:
 //!   ← {"op":"members","list":[{"id":1,"name":"Kit","host":true,"path":"host"},…]}
-//!   ← {"op":"book","book":[{"name":"Kit","code":"kitty:hub:…","at":<secs>}],"gone":["kitty:hub:…"],"goneAt":[{"code":…,"at":…}]}
+//!   ← {"op":"book","book":[{"name":"Kit","code":"kitty:hub:…","at":<secs>,"v":1}],"gone":["kitty:hub:…"],"goneAt":[{"code":…,"at":…}]}
 //!   ← {"op":"offers","list":[{"from":1,"name":"Kit","oid":"voip","kind":"voip","code":"kitty:voip:…","title":"Hangout"}]}
 //!   → {"op":"path","path":"relay","rtt":80}
 //!   → {"op":"invite","to":[3,4],"code":"kitty:voip:…","title":"Kit's room"}   ([] for everyone)
 //!   ← {"op":"invite","inv":7,"from":1,"name":"Kit","kind":"voip","code":"kitty:voip:…","title":"Kit's room"}
 //!   ← {"op":"invited","n":2}
-//!   → {"op":"address","code":"kitty:hub:…"}       (saved hubs: our own code for it)
+//!   → {"op":"address","code":"kitty:hub:…","v":1}  (saved hubs: our own code for it, and the
+//!                                                    format it was saved in, hubstore::HUB_FORMAT)
 //!   → {"op":"merge","book":[…],"gone":[…],"goneAt":[…]}   (saved hubs: our copy of the book;
 //!                                                    newest wins, code by code)
 //!   → {"op":"forget","code":"kitty:hub:…"}        (we deleted our copy)
@@ -61,7 +63,7 @@
 //!
 //! Scan sends one line instead of a hello, and gets one back:
 //!
-//!   → {"op":"peek","v":2}  ← {"op":"peeked","v":2,"id":…,"hub":…,"host":"Kit","members":3,"expiresIn":…,
+//!   → {"op":"peek","v":3}  ← {"op":"peeked","v":3,"id":…,"hub":…,"host":"Kit","members":3,"expiresIn":…,
 //!                             "book":[…],"gone":[…],"goneAt":[…]}   (a saved hub's book, so a scan catches up)
 
 use std::collections::{HashMap, VecDeque};
@@ -93,7 +95,10 @@ pub use client::*;
 pub use scan::*;
 pub use server::*;
 
-pub const PROTOCOL: u64 = 2;
+/// 3 from 0.18.0: hubs are served with `--hybrid`, and hub codes are
+/// hybrid addresses. An app on 2 is told "old" (it says to update), and so
+/// are we by a hub on 2.
+pub const PROTOCOL: u64 = 3;
 /// The most people in one hub.
 pub const MAX_MEMBERS: usize = 32;
 /// The longest line either side takes (an address book fits).

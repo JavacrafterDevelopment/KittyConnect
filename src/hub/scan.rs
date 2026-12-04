@@ -176,7 +176,7 @@ impl Hub {
         }
         // Whose it is, if they're in our book; the look finds out anyway.
         let name = s.book.iter().find(|e| e.code == code).map(|e| e.name.clone()).unwrap_or_else(|| "Someone".into());
-        let target = Entry { name, code: code.to_string(), at: 0 };
+        let target = Entry { name, code: code.to_string(), at: 0, v: 0 };
         self.start_scan(&id, vec![target], false, true, &proxy);
     }
 

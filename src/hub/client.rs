@@ -31,8 +31,9 @@ pub enum HubEvent {
     /// The host removed us.
     Kicked,
     Full,
-    /// The hub runs a different version of KittyConnect.
-    Old,
+    /// The hub runs a different version of KittyConnect: a newer one
+    /// (its protocol is past ours), or an older one.
+    Old { newer: bool },
 }
 
 /// Our connection to a hub (ours or a friend's), kept up until dropped.
@@ -139,7 +140,7 @@ pub(super) fn session(stream: TcpStream, hello: &Value, rx: &Arc<Mutex<Receiver<
             games: welcome["games"].as_u64().unwrap_or(0) >= 1,
         }),
         Some("full") => return End::Final(HubEvent::Full),
-        Some("old") => return End::Final(HubEvent::Old),
+        Some("old") => return End::Final(HubEvent::Old { newer: welcome["v"].as_u64().is_some_and(|v| v > PROTOCOL) }),
         _ => return End::Lost,
     }
     stream.set_read_timeout(Some(SILENT_FOR)).ok();
@@ -232,7 +233,8 @@ pub(super) fn read_book(msg: &Value) -> (Vec<Entry>, Vec<Gone>) {
     let book = serde_json::from_value::<Vec<Entry>>(msg["book"].clone())
         .unwrap_or_default()
         .into_iter()
-        .filter_map(|e| hubstore::entry(&e.name, &e.code, e.at))
+        .filter_map(|e| hubstore::entry(&e.name, &e.code, e.at, e.v))
+        .filter(|e| hubstore::keep_from().is_none_or(|min| e.v >= min))
         .take(hubstore::MAX_BOOK)
         .collect();
     let gone = hubstore::gone_from(msg)

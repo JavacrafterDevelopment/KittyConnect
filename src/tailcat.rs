@@ -118,6 +118,13 @@ impl Role {
             }
         }
     }
+
+    /// Whether this part of the app serves and joins only with TailCat's
+    /// hybrid (post-quantum) handshake on the official TailCat; see
+    /// [`hybrid_args`]. (`kc-voip` is always hybrid; see [`checked_args`].)
+    pub fn hybrid(self) -> bool {
+        matches!(self, Role::ShareHost | Role::RecvForward | Role::PortHost | Role::PortJoin)
+    }
 }
 
 pub enum TcEvent {
@@ -255,7 +262,10 @@ pub fn genkey(path: &std::path::Path) -> Result<String, String> {
 
 pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> Result<Proc, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let args = checked_args(role.binary(), args)?;
+    let mut args = checked_args(role.binary(), args)?;
+    if role.hybrid() {
+        args = hybrid_args(args)?;
+    }
     let mut cmd = command(role.binary())?;
     // --verbose (a root flag, so it goes first) is what makes TailCat log
     // "now using <ip:port>" when the tunnel goes direct; see [`Link`].
@@ -292,14 +302,42 @@ const PSK_MISSING: &str =
 ///   leaves only the server's public key, something every relay sees,
 ///   between a stranger and the tunnel. KittyConnect has never made such a
 ///   code, so one is either very old or made to look like ours.
+/// - `forward` on `kc-voip` (rooms and game sessions) only goes to an
+///   address for TailCat's hybrid post-quantum handshake, which `kc-voip`
+///   always serves. One without is from an older KittyConnect.
 pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, String> {
     let mut out = args.to_vec();
     match args.first().map(String::as_str) {
         Some("serve") if binary == Binary::Official => out.insert(1, "--psk=true".into()),
         Some("forward") if !args.get(1).is_some_and(|a| has_psk(a)) => return Err(PSK_MISSING.into()),
+        Some("forward") if binary == Binary::Voip && !args.get(1).is_some_and(|a| is_hybrid(a)) => {
+            return Err(HYBRID_MISSING.into())
+        }
         _ => {}
     }
     Ok(out)
+}
+
+const HYBRID_MISSING: &str =
+    "That code is from an older Portside without post-quantum encryption, so it won't be joined. Ask your friend to update Portside and send a new code.";
+
+/// Makes a tunnel on the official TailCat use its hybrid (post-quantum,
+/// ML-KEM-768) handshake at both ends, as `kc-voip` always does:
+///
+/// - `serve` gets `--hybrid` (still marked experimental in TailCat 0.8.0).
+///   The WireGuard handshake adds ML-KEM-768, so traffic recorded today
+///   stays private even from a future quantum computer that could break the
+///   X25519 part, whether or not the code itself ever leaks. The code is
+///   shorter, with a 16-byte pre-shared key.
+/// - `forward` only goes to a hybrid code. TailCat would join an older one
+///   too, without the post-quantum part; an older code is one to make again.
+pub fn hybrid_args(mut args: Vec<String>) -> Result<Vec<String>, String> {
+    match args.first().map(String::as_str) {
+        Some("serve") => args.insert(1, "--hybrid".into()),
+        Some("forward") if !args.get(1).is_some_and(|a| is_hybrid(a)) => return Err(HYBRID_MISSING.into()),
+        _ => {}
+    }
+    Ok(args)
 }
 
 /// True if a tailcat address carries a WireGuard pre-shared key: 32 bytes,
@@ -310,11 +348,23 @@ pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, Stri
 /// `"q"` is the pre-shared key and `"y"` says hybrid. This reads just enough
 /// CBOR to find them, and calls anything it can't read "no key".
 pub fn has_psk(addr: &str) -> bool {
+    psk_hybrid(addr).is_some()
+}
+
+/// True if a tailcat address is for TailCat's hybrid (post-quantum,
+/// ML-KEM-768) handshake and carries a pre-shared key (see [`has_psk`]).
+pub fn is_hybrid(addr: &str) -> bool {
+    psk_hybrid(addr) == Some(true)
+}
+
+/// For an address with a valid pre-shared key, whether it says hybrid.
+/// None for one without a key, or anything that can't be read.
+fn psk_hybrid(addr: &str) -> Option<bool> {
     use base64::Engine as _;
-    let Some(rest) = addr.strip_prefix("tc") else { return false };
-    let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest) else { return false };
+    let rest = addr.strip_prefix("tc")?;
+    let b = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest).ok()?;
     let mut c = Cbor { b: &b, i: 0 };
-    let Some((5, n)) = c.head() else { return false };
+    let Some((5, n)) = c.head() else { return None };
     let (mut psk, mut hybrid) = (None, false);
     for _ in 0..n {
         let key = match c.head() {
@@ -337,14 +387,15 @@ pub fn has_psk(addr: &str) -> bool {
             None => false,
         };
         if !ok {
-            return false;
+            return None;
         }
     }
     let want = if hybrid { 16 } else { 32 };
-    c.i == b.len() && psk.is_some_and(|k| k.len() == want && k.iter().any(|&x| x != 0))
+    let valid = c.i == b.len() && psk.is_some_and(|k| k.len() == want && k.iter().any(|&x| x != 0));
+    valid.then_some(hybrid)
 }
 
-/// Just enough of a CBOR reader for [`has_psk`]: definite lengths only, as
+/// Just enough of a CBOR reader for [`psk_hybrid`]: definite lengths only, as
 /// TailCat writes them.
 struct Cbor<'a> {
     b: &'a [u8],
@@ -391,6 +442,62 @@ impl Cbor<'_> {
             _ => false,
         }
     }
+}
+
+/// The address the same key has when served with `--hybrid`: TailCat keeps
+/// the first 16 bytes of the pre-shared key and adds `"y": true` after it
+/// (its `wire.go` writes the fields in order: p, k, q, y, r, i). An address
+/// that's already hybrid comes back as it is (so `to_hybrid(a) == a` says
+/// `a` is a hybrid address with a pre-shared key). None if it isn't an address
+/// with a pre-shared key.
+///
+/// So a saved hub's code (its key, made once by `genkey`) turns into its
+/// hybrid code without TailCat, on every PC that has it in an address book,
+/// and comes out the same as what its owner's TailCat prints.
+pub fn to_hybrid(addr: &str) -> Option<String> {
+    use base64::Engine as _;
+    if !has_psk(addr) {
+        return None;
+    }
+    let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let b = e.decode(&addr[2..]).ok()?;
+    let mut c = Cbor { b: &b, i: 0 };
+    let (5, n) = c.head()? else { return None };
+    let mut fields = Vec::new();
+    for _ in 0..n {
+        let k = c.i;
+        let (3, len) = c.head()? else { return None };
+        let key = c.take(len)?.to_vec();
+        let v = c.i;
+        if !c.skip(0) {
+            return None;
+        }
+        fields.push((key, k, v, c.i));
+    }
+    if fields.iter().any(|(key, ..)| key == b"y") {
+        // has_psk checked the key is the right length for what "y" says.
+        return fields.iter().any(|(key, _, v, end)| key == b"y" && b[*v..*end] == [0xf5]).then(|| addr.to_string());
+    }
+    let n = n + 1;
+    if n > 23 {
+        return None;
+    }
+    let mut out = vec![0xa0 | n as u8];
+    for (key, k, v, end) in &fields {
+        if key == b"q" {
+            let mut q = Cbor { b: &b[*v..*end], i: 0 };
+            let (2, len) = q.head()? else { return None };
+            let psk = q.take(len)?;
+            out.extend_from_slice(&b[*k..*v]);
+            out.push(0x50); // 16 bytes
+            out.extend_from_slice(&psk[..16]);
+            out.extend_from_slice(&[0x61, b'y', 0xf5]);
+        } else {
+            out.extend_from_slice(&b[*k..*end]);
+        }
+    }
+    let hybrid = format!("tc{}", e.encode(&out));
+    has_psk(&hybrid).then_some(hybrid)
 }
 
 /// Forwards each output line to the event loop. stderr closing means the
@@ -861,6 +968,35 @@ mod tests {
         assert!(!has_psk(&format!("tc{}", e.encode(&b))));
     }
 
+    /// A saved key's address (from `genkey --fixed-region`) and what TailCat
+    /// 0.8.0 prints serving that key with `--hybrid`, from its own
+    /// ConnInfo.Addr: regions 1, 12 and 900.
+    const SAVED_TO_HYBRID: [(&str, &str); 3] = [
+        ("tcpGFwWCAbuzdZdWKVynEMQpaJQMEtU1cZJfKxHCGCbpYD6lFFQmFrWCDPV9oN4L5fneyvqkP8b7TFSRww8StYuUtoWUO99RKkFmFxWCBC7c2UDFmcfRKYw350kyJcIOUszM8dLqok2bEU8UDuCmFpAQ",
+         "tcpWFwWCAbuzdZdWKVynEMQpaJQMEtU1cZJfKxHCGCbpYD6lFFQmFrWCDPV9oN4L5fneyvqkP8b7TFSRww8StYuUtoWUO99RKkFmFxUELtzZQMWZx9EpjDfnSTIlxhefVhaQE"),
+        ("tcpGFwWCCQxEYV0g6HaXwddruYgM1bOgEie_hJR4A27FpOSbEMcGFrWCCoX8wGSBFGkTlQYSU8-NVV7-We4hl-dATXz9fN41qrHWFxWCBBhKLvmjATjT19GCWZVqH_vxKo6jW5aYL_aFjYbEmpcmFpDA",
+         "tcpWFwWCCQxEYV0g6HaXwddruYgM1bOgEie_hJR4A27FpOSbEMcGFrWCCoX8wGSBFGkTlQYSU8-NVV7-We4hl-dATXz9fN41qrHWFxUEGEou-aMBONPX0YJZlWof9hefVhaQw"),
+        ("tcpGFwWCDaM1GEOse4FLBWCt2G1WpPpj-P3xYzAfcJq1HcpcTZBmFrWCDMYrPvYBlllFewGx8qL9s-xqaRmumjuoP7BXAAAUmqbmFxWCCpUmcWEM5AX3cPSy7aNPpY3mlCXR9HIibWPU5SJ_xNRGFpGQOE",
+         "tcpWFwWCDaM1GEOse4FLBWCt2G1WpPpj-P3xYzAfcJq1HcpcTZBmFrWCDMYrPvYBlllFewGx8qL9s-xqaRmumjuoP7BXAAAUmqbmFxUKlSZxYQzkBfdw9LLto0-lhhefVhaRkDhA"),
+    ];
+
+    #[test]
+    fn a_saved_key_turns_into_the_hybrid_address_tailcat_serves() {
+        for (saved, hybrid) in SAVED_TO_HYBRID.into_iter().chain([(PSK_08, HYBRID_08)]) {
+            assert_eq!(to_hybrid(saved).as_deref(), Some(hybrid));
+            assert_ne!(to_hybrid(saved).as_deref(), Some(saved));
+            // Already hybrid: as it is.
+            assert_eq!(to_hybrid(hybrid).as_deref(), Some(hybrid));
+        }
+        // Relays written into the address come along.
+        let h = to_hybrid(EMBEDDED_07).unwrap();
+        assert!(to_hybrid(&h).as_ref() == Some(&h) && h.len() < EMBEDDED_07.len());
+        // No key, or not an address: nothing.
+        for a in [NO_PSK_07, HYBRID_NO_PSK_08, "tc", "hello"] {
+            assert_eq!(to_hybrid(a), None, "{a}");
+        }
+    }
+
     #[test]
     fn tunnels_always_have_a_pre_shared_key() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
@@ -871,11 +1007,40 @@ mod tests {
         assert_eq!(checked_args(Binary::Voip, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--key=new", "8080"]));
         // Joining: only addresses with one, on either program.
         for b in [Binary::Official, Binary::Voip] {
-            assert!(checked_args(b, &v(&["forward", PSK_07, "5000:80"])).is_ok());
             assert!(checked_args(b, &v(&["forward", HYBRID_08, "5000:80"])).is_ok());
             assert_eq!(checked_args(b, &v(&["forward", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
+            assert_eq!(checked_args(b, &v(&["forward", HYBRID_NO_PSK_08, "5000:80"])).unwrap_err(), PSK_MISSING);
             assert!(checked_args(b, &v(&["forward"])).is_err());
         }
+        // Rooms and game sessions (kc-voip) join hybrid addresses only.
+        for a in [PSK_07, PSK_08, EMBEDDED_07] {
+            assert_eq!(checked_args(Binary::Voip, &v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+        }
+    }
+
+    #[test]
+    fn sees_the_hybrid_handshake_in_an_address() {
+        assert!(is_hybrid(HYBRID_08));
+        for a in [PSK_07, NO_PSK_07, EMBEDDED_07, PSK_08, HYBRID_NO_PSK_08, "tc", "hello"] {
+            assert!(!is_hybrid(a), "{a}");
+        }
+    }
+
+    #[test]
+    fn shares_and_ports_are_hybrid_at_both_ends() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin] {
+            assert!(r.hybrid() && r.binary() == Binary::Official, "{r:?}");
+        }
+        // Serving: --hybrid, beside the pre-shared key.
+        let a = checked_args(Binary::Official, &v(&["serve", "--key=new", "8080"])).unwrap();
+        assert_eq!(hybrid_args(a).unwrap(), v(&["serve", "--hybrid", "--psk=true", "--key=new", "8080"]));
+        // Joining: only a hybrid code.
+        assert!(hybrid_args(v(&["forward", HYBRID_08, "5000:80"])).is_ok());
+        for a in [PSK_07, EMBEDDED_07, PSK_08, NO_PSK_07, HYBRID_NO_PSK_08] {
+            assert_eq!(hybrid_args(v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+        }
+        assert!(hybrid_args(v(&["forward"])).is_err());
     }
 
     #[test]
