@@ -194,6 +194,19 @@ pub fn ask(beacon: u16, addr: &str) -> Result<Vec<World>, String> {
 
 static ADVERTS: Mutex<Vec<(u16, String)>> = Mutex::new(Vec::new());
 
+/// The joiner's socket for announcements, on 127.0.0.1, and whether it may
+/// multicast too (for a Minecraft that only hears the group): only if the
+/// system lets us pin that to loopback and to this PC (TTL 0). Otherwise the
+/// group message would go out on the real network, telling the LAN about the
+/// host's world.
+fn announcer() -> std::io::Result<(UdpSocket, bool)> {
+    let sock = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+    let pinned = socket2::SockRef::from(&sock).set_multicast_if_v4(&Ipv4Addr::LOCALHOST).is_ok()
+        && sock.set_multicast_ttl_v4(0).is_ok()
+        && sock.set_multicast_loop_v4(true).is_ok();
+    Ok((sock, pinned))
+}
+
 /// Shows these worlds in this PC's Minecraft, at 127.0.0.1 and the given
 /// local ports (the near ends of tunnels). An empty list stops.
 pub fn advertise(worlds: Vec<(u16, String)>) {
@@ -201,10 +214,7 @@ pub fn advertise(worlds: Vec<(u16, String)>) {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         std::thread::spawn(|| {
-            let Ok(sock) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else { return };
-            // Multicast out of loopback too, for a Minecraft that only hears the group.
-            let _ = socket2::SockRef::from(&sock).set_multicast_if_v4(&Ipv4Addr::LOCALHOST);
-            let _ = sock.set_multicast_loop_v4(true);
+            let Ok((sock, pinned)) = announcer() else { return };
             loop {
                 let worlds = ADVERTS.lock().unwrap().clone();
                 for (port, motd) in worlds {
@@ -212,7 +222,9 @@ pub fn advertise(worlds: Vec<(u16, String)>) {
                     // Minecraft's socket is on 0.0.0.0:4445, so a plain datagram
                     // to loopback reaches it, from 127.0.0.1: exactly where the tunnel is.
                     let _ = sock.send_to(msg.as_bytes(), (Ipv4Addr::LOCALHOST, PORT));
-                    let _ = sock.send_to(msg.as_bytes(), (GROUP, PORT));
+                    if pinned {
+                        let _ = sock.send_to(msg.as_bytes(), (GROUP, PORT));
+                    }
                 }
                 std::thread::sleep(EVERY);
             }
@@ -263,6 +275,31 @@ mod tests {
         let r: serde_json::Value = serde_json::from_str(&reply("tcC")).unwrap();
         assert_eq!(r["lan"][0]["motd"], "Sam's server");
         unserve("tcC");
+    }
+
+    /// The group message stays on this PC (TTL 0, out of loopback) and still
+    /// reaches a socket set up like Minecraft's.
+    #[test]
+    fn group_announcements_stay_on_this_pc() {
+        let (sock, pinned) = announcer().unwrap();
+        assert!(pinned, "this system wouldn't pin multicast to loopback");
+        let s = socket2::SockRef::from(&sock);
+        assert_eq!(s.multicast_if_v4().unwrap(), Ipv4Addr::LOCALHOST);
+        assert_eq!(sock.multicast_ttl_v4().unwrap(), 0);
+        let Ok(mc) = shared_socket() else { return }; // 4445 busy on this machine
+        mc.set_read_timeout(Some(Duration::from_millis(500))).unwrap();
+        let msg = announcement("Group only", 41235);
+        let mut buf = [0u8; 512];
+        for _ in 0..10 {
+            sock.send_to(msg.as_bytes(), (GROUP, PORT)).unwrap();
+            while let Ok((n, from)) = mc.recv_from(&mut buf) {
+                if parse(&String::from_utf8_lossy(&buf[..n])).is_some_and(|w| w.port == 41235) {
+                    assert!(from.ip().is_loopback());
+                    return;
+                }
+            }
+        }
+        panic!("the group announcement never arrived");
     }
 
     /// The joiner's announcement really reaches a socket set up like

@@ -49,7 +49,7 @@ function nameHtml(name) {
    odd click, and the row jumped as the text changed. */
 const lastHtml = new Map();
 const AGO_RE = / data-at="(-?\d+)">[^<]*</g;
-function setHtml(el, html) {
+function setHtml(el, html, patch = false) {
   const key = html.replace(AGO_RE, '><');
   if (lastHtml.get(el) === key) {
     const ats = [...html.matchAll(AGO_RE)].map((m) => m[1]);
@@ -62,7 +62,51 @@ function setHtml(el, html) {
     return;
   }
   lastHtml.set(el, key);
-  el.innerHTML = html;
+  if (!patch) { el.innerHTML = html; return; }
+  const t = document.createElement('template');
+  t.innerHTML = html;
+  morphChildren(el, t.content);
+}
+
+/* setHtml(el, html, true): change only what differs, keeping the nodes.
+   Cards (.sess) play their fade-in when they're added, so rebuilding a list
+   with innerHTML replayed it on every card each time any ping or count in it
+   changed: the whole Hub page blinked and slid a few times a minute, hover
+   dropped and a click landing mid-rebuild was lost. Children with a data-key
+   are matched by it, so a card that's really new still fades in; the rest
+   by position and tag. The result is the same DOM as innerHTML gives. */
+function morphChildren(from, to) {
+  const keyed = new Map();
+  for (const n of from.childNodes) if (n.nodeType === 1 && n.hasAttribute('data-key')) keyed.set(n.getAttribute('data-key'), n);
+  let cur = from.firstChild;
+  for (const nu of [...to.childNodes]) {
+    const key = nu.nodeType === 1 ? nu.getAttribute('data-key') : null;
+    let old = null;
+    if (key != null) {
+      old = keyed.get(key) || null;
+      if (old && old.nodeName !== nu.nodeName) old = null;
+      if (old) keyed.delete(key);
+    } else if (cur && cur.nodeType === nu.nodeType && cur.nodeName === nu.nodeName
+      && !(cur.nodeType === 1 && cur.hasAttribute('data-key'))) {
+      old = cur;
+    }
+    if (!old) { from.insertBefore(nu, cur); continue; }
+    if (old === cur) cur = cur.nextSibling; else from.insertBefore(old, cur);
+    morphNode(old, nu);
+  }
+  while (cur) { const next = cur.nextSibling; from.removeChild(cur); cur = next; }
+}
+
+function morphNode(old, nu) {
+  if (old.nodeType !== 1) {
+    if (old.nodeValue !== nu.nodeValue) old.nodeValue = nu.nodeValue;
+    return;
+  }
+  for (const a of [...old.attributes]) if (!nu.hasAttribute(a.name)) old.removeAttribute(a.name);
+  for (const a of nu.attributes) if (old.getAttribute(a.name) !== a.value) old.setAttribute(a.name, a.value);
+  // A rebuilt checkbox shows what the markup says, whatever was clicked.
+  if (old.nodeName === 'INPUT' && old.checked !== nu.hasAttribute('checked')) old.checked = nu.hasAttribute('checked');
+  morphChildren(old, nu);
 }
 
 function speed(bps) {
@@ -416,7 +460,7 @@ function hubMembersHtml(h) {
       ? `<button class="btn small ghost" data-hub-kick="${m.id}" title="Disconnect ${esc(m.name)} from the hub. They could join again with the code.">Remove</button>`
       : '';
     return `
-      <div class="person">
+      <div class="person" data-key="${m.id}">
         <span class="avatar" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
         <span class="api-text">
           <span class="person-name">${esc(m.name)}${me ? ' <span class="meta">(you)</span>' : ''}${m.host ? ' <span class="meta">· host</span>' : ''}</span>
@@ -459,7 +503,7 @@ function hubInvitablesHtml(h, items) {
 /* What others have open ("Open to hub"), to join with one press. */
 function offersHtml(list) {
   return list.map((o) => `
-    <div class="sess invite">
+    <div class="sess invite" data-key="${o.from}:${esc(o.oid)}">
       <div class="sess-head">
         <span class="avatar small" style="--h:${hue(o.name)}">${esc(initials(o.name))}</span>
         <span class="kind kind-${o.kind}">${esc(KIND_LABEL[o.kind] || o.kind)}</span>
@@ -477,7 +521,7 @@ function inviteText(inv) {
 function invitesHtml(list) {
   if (!list.length) return '<div class="empty">No invites. When someone in your hub invites you, it shows up here (and pops up on any tab).</div>';
   return list.map((inv) => `
-    <div class="sess invite">
+    <div class="sess invite" data-key="${inv.id}">
       <div class="sess-head">
         <span class="avatar small" style="--h:${hue(inv.from)}">${esc(initials(inv.from))}</span>
         <span class="sess-title">${inviteText(inv)}</span>
@@ -569,7 +613,7 @@ function savedTile(s, h) {
       body += `<p class="okline">Its address book caught up: ${sc.learned} new ${sc.learned === 1 ? 'person' : 'people'}.</p>`;
     }
   }
-  return `<div class="sess saved-tile${here ? ' live' : ''}"><div class="sess-head">${head}</div>${body}</div>`;
+  return `<div class="sess saved-tile${here ? ' live' : ''}" data-key="${esc(s.id)}"><div class="sess-head">${head}</div>${body}</div>`;
 }
 
 function savedHtml(h) {
@@ -579,7 +623,7 @@ function savedHtml(h) {
 document.addEventListener('click', (e) => {
   if (tileMenu && !e.target.closest('.tile-more')) {
     tileMenu = null;
-    setHtml($('hub-saved'), savedHtml(hubState));
+    setHtml($('hub-saved'), savedHtml(hubState), true);
   }
 });
 
@@ -617,16 +661,16 @@ function renderHub(h, items) {
     $('hub-pill').className = `pill ${cls}`;
     $('hub-pill').querySelector('.pill-text').textContent = text;
     $('hub-kind-badge').textContent = 'Temporary';
-    setHtml($('hub-link'), h.mode === 'join' && h.st === 'live' ? linkPill(h.link, 'the hub host') : '');
+    setHtml($('hub-link'), h.mode === 'join' && h.st === 'live' ? linkPill(h.link, 'the hub host') : '', true);
     $('hub-leave').textContent = host ? 'Delete hub' : 'Leave hub';
     $('hub-room-code').textContent = h.code || '';
     $('hub-codebox').classList.toggle('on', !!h.code && host);
-    setHtml($('hub-members'), hubMembersHtml(h));
+    setHtml($('hub-members'), hubMembersHtml(h), true);
     $('hub-count').textContent = h.members.length ? `${h.members.length} in it` : '';
   }
   if (live) {
-    setHtml($('hub-picks'), hubPicksHtml(h));
-    setHtml($('hub-invitables'), hubInvitablesHtml(h, items));
+    setHtml($('hub-picks'), hubPicksHtml(h), true);
+    setHtml($('hub-invitables'), hubInvitablesHtml(h, items), true);
     $('hub-sent').textContent = h.sent;
     $('hub-open-to-hub').checked = h.openToHub;
   }
@@ -634,13 +678,13 @@ function renderHub(h, items) {
   const offers = on ? h.offers : [];
   hide($('hub-offers-section'), !offers.length);
   $('hub-offer-count').textContent = offers.length ? String(offers.length) : '';
-  setHtml($('hub-offers'), offersHtml(offers));
+  setHtml($('hub-offers'), offersHtml(offers), true);
   $('hub-invite-count').textContent = h.invites.length ? String(h.invites.length) : '';
-  setHtml($('hub-invites'), invitesHtml(h.invites));
+  setHtml($('hub-invites'), invitesHtml(h.invites), true);
   if (tileMenu && !h.saved.some((s) => s.id === tileMenu)) tileMenu = null;
   hide($('hub-saved-section'), !h.saved.length);
   $('hub-saved-count').textContent = h.saved.length ? String(h.saved.length) : '';
-  setHtml($('hub-saved'), savedHtml(h));
+  setHtml($('hub-saved'), savedHtml(h), true);
   renderLog('hub', h.log);
 
   // The oldest invite not answered yet waits in the corner until it is.
@@ -683,24 +727,26 @@ $('toast-dismiss').addEventListener('click', () => {
 });
 
 $('hub-room').addEventListener('click', (e) => {
-  const inv = e.target.closest('[data-hub-invite]');
-  if (inv) {
-    const to = hubState.members.filter((m) => m.id !== hubState.me && hubPicked.has(m.id)).map((m) => m.id);
-    return post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
-  }
   const kick = e.target.closest('[data-hub-kick]');
   if (kick) {
     const m = hubState.members.find((x) => x.id === Number(kick.dataset.hubKick));
     if (m && confirm(`Remove ${m.name} from the hub?`)) post({ cmd: 'hub.kick', id: m.id });
   }
 });
-$('hub-room').addEventListener('change', (e) => {
+// The Invite card sits outside the temporary hub's bar (a saved hub uses it too).
+$('hub-share').addEventListener('click', (e) => {
+  const inv = e.target.closest('[data-hub-invite]');
+  if (!inv) return;
+  const to = hubState.members.filter((m) => m.id !== hubState.me && hubPicked.has(m.id)).map((m) => m.id);
+  post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
+});
+$('hub-share').addEventListener('change', (e) => {
   const pick = e.target.closest('[data-hub-pick]');
   if (!pick) return;
   const id = Number(pick.dataset.hubPick);
   if (pick.checked) hubPicked.add(id); else hubPicked.delete(id);
-  setHtml($('hub-picks'), hubPicksHtml(hubState));
-  setHtml($('hub-invitables'), hubInvitablesHtml(hubState, lastInvitables));
+  setHtml($('hub-picks'), hubPicksHtml(hubState), true);
+  setHtml($('hub-invitables'), hubInvitablesHtml(hubState, lastInvitables), true);
 });
 $('hub-invites').addEventListener('click', (e) => {
   const j = e.target.closest('[data-inv-join]');
@@ -717,7 +763,7 @@ $('hub-saved').addEventListener('click', (e) => {
   const more = t.closest('[data-saved-more]');
   if (more) {
     tileMenu = tileMenu === more.dataset.savedMore ? null : more.dataset.savedMore;
-    return setHtml($('hub-saved'), savedHtml(hubState));
+    return setHtml($('hub-saved'), savedHtml(hubState), true);
   }
   const close = t.closest('[data-tile-close]');
   if (close) {
@@ -774,7 +820,7 @@ function connHtml(c) {
   const host = c.host ? `<span class="hostname">${c.section === 'File Share' ? 'From' : 'Host'} <b>${esc(c.host)}</b></span>` : '';
   const empty = c.role === 'Hosting' ? '<div class="peers-empty">Nobody connected yet.</div>' : '';
   return `
-    <div class="sess conn">
+    <div class="sess conn" data-key="${esc(c.id)}">
       <div class="sess-head">
         <span class="kind">${esc(c.section)}</span>
         <span class="sess-title">${esc(c.title)}</span>
@@ -791,7 +837,7 @@ function connHtml(c) {
 function renderConnections(rows) {
   $('conn-count').textContent = rows.length ? `${rows.length} open` : '';
   setHtml($('conn-list'), rows.length ? rows.map(connHtml).join('')
-    : '<div class="empty">Nothing connected. Whatever you open or join in any tab shows up here.</div>');
+    : '<div class="empty">Nothing connected. Whatever you open or join in any tab shows up here.</div>', true);
 }
 
 $('conn-list').addEventListener('click', (e) => {

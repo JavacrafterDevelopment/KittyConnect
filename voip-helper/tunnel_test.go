@@ -59,9 +59,14 @@ func localRelay(t *testing.T) *tailcfg.DERPRegion {
 		RegionID:   1,
 		RegionCode: "D",
 		Nodes: []*tailcfg.DERPNode{{
-			Name:             "t1",
-			RegionID:         1,
-			HostName:         "T",
+			Name:     "t1",
+			RegionID: 1,
+			// Named by its loopback address: since TailCat 0.8.0, relay
+			// connections go through HTTPS_PROXY (or ALL_PROXY) when one
+			// is set, except to localhost and loopback addresses. Under
+			// any other name, a machine with a proxy would send this
+			// relay's connections there, and the proxy can't reach it.
+			HostName:         "127.0.0.1",
 			IPv4:             "127.0.0.1",
 			IPv6:             "none",
 			STUNPort:         uln.LocalAddr().(*net.UDPAddr).Port,
@@ -242,6 +247,26 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	udpEcho(t, b, []byte("second member"))
 	if n := room.sources(); n != 2 {
 		t.Fatalf("room saw %d UDP sources, want 2 (one per member)", n)
+	}
+}
+
+func TestForwardNeedsAPresharedKey(t *testing.T) {
+	priv := key.NewNode()
+	ci := tailcat.ConnInfo{
+		ServerPublic:      tailcat.NodePublic{NodePublic: priv.Public()},
+		ServerDiscoPublic: tailcat.DiscoPublicForNode(priv),
+		RegionID:          1,
+	}
+	local := freePort(t)
+	if f, err := forward(context.Background(), t.Logf, ci.Addr(), local, 5000); err == nil {
+		f.Close()
+		t.Fatal("forward took an address without a pre-shared key")
+	}
+	// Nothing was left listening.
+	if l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(local))); err != nil {
+		t.Fatalf("the local port is still taken: %v", err)
+	} else {
+		l.Close()
 	}
 }
 

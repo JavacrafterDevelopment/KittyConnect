@@ -19,7 +19,8 @@
 // Rules this file keeps, and tunnel_test.go checks:
 //   - Everything local is on 127.0.0.1. There is no --bind and no way to
 //     listen anywhere else.
-//   - The WireGuard pre-shared key is always on. There is no --psk option.
+//   - The WireGuard pre-shared key is always on. There is no --psk option,
+//     and forward refuses an address without one.
 //   - Every room gets a new ephemeral key (--key=new is the only key mode).
 package main
 

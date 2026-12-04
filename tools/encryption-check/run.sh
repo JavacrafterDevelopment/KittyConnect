@@ -3,8 +3,8 @@
 #
 # Two KittyConnects (src/e2e.rs) connect to each other through real tunnels,
 # using the app's own code for the Hub, a VOIP room (chat, voice, screen
-# video, an attachment), File Share, Port Forward (and a wrong port) and
-# Mounts, while every packet on the machine is captured (capture.py). Then it
+# video and its sound, an attachment), File Share, Port Forward (a wrong
+# port, a Minecraft LAN world), Mounts and a game API session, while every packet on the machine is captured (capture.py). Then it
 # checks that no marker the test sent, and no code, ever appeared in traffic
 # between the TailCat programs or through the relay: only between
 # KittyConnect and its own TailCat on this PC, which never leaves a real PC.

@@ -30,7 +30,7 @@ use crate::UserEvent;
 
 /// The TailCat version of both programs. The VOIP helper's `go.mod` must name
 /// the same one (the build checks).
-pub const VERSION: &str = "0.7.0";
+pub const VERSION: &str = "0.8.0";
 #[cfg(windows)]
 static OFFICIAL: &[u8] = include_bytes!("../vendor/tailcat.exe");
 #[cfg(windows)]
@@ -240,6 +240,10 @@ pub fn genkey(path: &std::path::Path) -> Result<String, String> {
     let out = cmd.output().map_err(|e| format!("Couldn't start TailCat: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match stdout.lines().find_map(find_addr) {
+        Some(addr) if !has_psk(&addr) => {
+            let _ = std::fs::remove_file(path);
+            Err(PSK_MISSING.into())
+        }
         Some(addr) if out.status.success() && path.is_file() => Ok(addr),
         _ => {
             let err = String::from_utf8_lossy(&out.stderr);
@@ -251,10 +255,11 @@ pub fn genkey(path: &std::path::Path) -> Result<String, String> {
 
 pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> Result<Proc, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
+    let args = checked_args(role.binary(), args)?;
     let mut cmd = command(role.binary())?;
     // --verbose (a root flag, so it goes first) is what makes TailCat log
     // "now using <ip:port>" when the tunnel goes direct; see [`Link`].
-    cmd.arg("--verbose").args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    cmd.arg("--verbose").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
     let mut child = cmd.spawn().map_err(|e| format!("Couldn't start TailCat: {e}"))?;
     #[cfg(windows)]
@@ -270,6 +275,122 @@ pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> 
         pump(err, role, id, proxy.clone(), true);
     }
     Ok(Proc { id, child })
+}
+
+const PSK_MISSING: &str =
+    "That code has no WireGuard pre-shared key (an old or changed TailCat made it), so KittyConnect won't use it.";
+
+/// The arguments a TailCat program gets, with the pre-shared key made
+/// certain at both ends of every tunnel:
+///
+/// - `serve` on the official TailCat gets `--psk=true`. It's TailCat's
+///   default anyway, but said out loud TailCat refuses to start from a saved
+///   key that has none, instead of quietly serving without one. (`kc-voip`
+///   has no way to serve without one at all.)
+/// - `forward` only goes to an address with a pre-shared key. TailCat itself
+///   would connect to one without (for its versions 0.5.0 and earlier), which
+///   leaves only the server's public key, something every relay sees,
+///   between a stranger and the tunnel. KittyConnect has never made such a
+///   code, so one is either very old or made to look like ours.
+pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, String> {
+    let mut out = args.to_vec();
+    match args.first().map(String::as_str) {
+        Some("serve") if binary == Binary::Official => out.insert(1, "--psk=true".into()),
+        Some("forward") if !args.get(1).is_some_and(|a| has_psk(a)) => return Err(PSK_MISSING.into()),
+        _ => {}
+    }
+    Ok(out)
+}
+
+/// True if a tailcat address carries a WireGuard pre-shared key: 32 bytes,
+/// or 16 in an address for TailCat's hybrid (post-quantum) handshake, and
+/// not all zeros.
+///
+/// An address is `tc` + base64url of a small CBOR map (TailCat's `wire.go`):
+/// `"q"` is the pre-shared key and `"y"` says hybrid. This reads just enough
+/// CBOR to find them, and calls anything it can't read "no key".
+pub fn has_psk(addr: &str) -> bool {
+    use base64::Engine as _;
+    let Some(rest) = addr.strip_prefix("tc") else { return false };
+    let Ok(b) = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(rest) else { return false };
+    let mut c = Cbor { b: &b, i: 0 };
+    let Some((5, n)) = c.head() else { return false };
+    let (mut psk, mut hybrid) = (None, false);
+    for _ in 0..n {
+        let key = match c.head() {
+            Some((3, len)) => c.take(len).map(|k| k.to_vec()),
+            _ => None,
+        };
+        let ok = match key.as_deref() {
+            Some(b"q") => match c.head() {
+                Some((2, len)) => c.take(len).map(|k| psk = Some(k.to_vec())).is_some(),
+                _ => false,
+            },
+            Some(b"y") => match c.head() {
+                Some((7, v @ (20 | 21))) => {
+                    hybrid = v == 21;
+                    true
+                }
+                _ => false,
+            },
+            Some(_) => c.skip(0),
+            None => false,
+        };
+        if !ok {
+            return false;
+        }
+    }
+    let want = if hybrid { 16 } else { 32 };
+    c.i == b.len() && psk.is_some_and(|k| k.len() == want && k.iter().any(|&x| x != 0))
+}
+
+/// Just enough of a CBOR reader for [`has_psk`]: definite lengths only, as
+/// TailCat writes them.
+struct Cbor<'a> {
+    b: &'a [u8],
+    i: usize,
+}
+
+impl Cbor<'_> {
+    /// The next item's major type and its argument (a length, a count, a
+    /// number, or for type 7 the simple value).
+    fn head(&mut self) -> Option<(u8, u64)> {
+        let first = *self.b.get(self.i)?;
+        self.i += 1;
+        let (major, info) = (first >> 5, first & 0x1f);
+        let arg = match info {
+            0..=23 => info as u64,
+            24..=27 => {
+                let n = 1usize << (info - 24);
+                let bytes = self.take(n as u64)?;
+                bytes.iter().fold(0u64, |a, &x| (a << 8) | x as u64)
+            }
+            _ => return None,
+        };
+        Some((major, arg))
+    }
+
+    fn take(&mut self, n: u64) -> Option<&[u8]> {
+        let end = self.i.checked_add(usize::try_from(n).ok()?)?;
+        let s = self.b.get(self.i..end)?;
+        self.i = end;
+        Some(s)
+    }
+
+    /// Skips one whole item.
+    fn skip(&mut self, depth: u32) -> bool {
+        if depth > 16 {
+            return false;
+        }
+        match self.head() {
+            Some((0 | 1 | 7, _)) => true,
+            Some((2 | 3, len)) => self.take(len).is_some(),
+            Some((4, n)) => (0..n).all(|_| self.skip(depth + 1)),
+            Some((5, n)) => (0..n).all(|_| self.skip(depth + 1) && self.skip(depth + 1)),
+            Some((6, _)) => self.skip(depth + 1),
+            _ => false,
+        }
+    }
 }
 
 /// Forwards each output line to the event loop. stderr closing means the
@@ -701,6 +822,60 @@ mod tests {
         let name = Binary::Official.file_name();
         assert_eq!(name.ends_with(".exe"), cfg!(windows), "{name}");
         assert!(name.starts_with("tailcat-") && Binary::Voip.file_name().starts_with("kc-voip-"));
+    }
+
+    // Real addresses, from TailCat 0.7.0's and 0.8.0's own ConnInfo.Addr.
+    const PSK_07: &str = "tcpGFwWCAz0aZY64Vd_QUuvZIyGmZcwYFD8I1cMq7UVjhuDm_IaGFrWCDH6UbZdSUuEn2qZgERXfVil-k7154GZzF80fexXH34WWFxWCAwOEd2MkDBle8eXKUo6thhTvyZOOOg_ZEGes8jYHQb6mFpAg";
+    const NO_PSK_07: &str = "tco2FwWCAz0aZY64Vd_QUuvZIyGmZcwYFD8I1cMq7UVjhuDm_IaGFrWCDH6UbZdSUuEn2qZgERXfVil-k7154GZzF80fexXH34WWFpAg";
+    const EMBEDDED_07: &str = "tcpGFwWCAz0aZY64Vd_QUuvZIyGmZcwYFD8I1cMq7UVjhuDm_IaGFrWCDH6UbZdSUuEn2qZgERXfVil-k7154GZzF80fexXH34WWFxWCAwOEd2MkDBle8eXKUo6thhTvyZOOOg_ZEGes8jYHQb6mFygaFhToGlYWhpMTI3LjAuMC4xYTRpMTI3LjAuMC4xYXMgYWQZhwdhePU";
+    const PSK_08: &str = "tcpGFwWCBXaTdeuuTF9h6ZTpTT1xuZ4VmuTt4LMvfxIphhvkhFfGFrWCAo5ZU_9vbSLzKya857qzUQp4w8w-YkGbhipp4ckKY4LGFxWCDXAz7zNkgs9mOAT-HvIPpM3cZvWmOe4HLYbtyfWIWnUmFpAg";
+    const HYBRID_08: &str = "tcpWFwWCBXaTdeuuTF9h6ZTpTT1xuZ4VmuTt4LMvfxIphhvkhFfGFrWCAo5ZU_9vbSLzKya857qzUQp4w8w-YkGbhipp4ckKY4LGFxUNcDPvM2SCz2Y4BP4e8g-kxhefVhaQI";
+    const HYBRID_NO_PSK_08: &str = "tcpGFwWCBXaTdeuuTF9h6ZTpTT1xuZ4VmuTt4LMvfxIphhvkhFfGFrWCAo5ZU_9vbSLzKya857qzUQp4w8w-YkGbhipp4ckKY4LGF59WFpAg";
+
+    #[test]
+    fn sees_the_pre_shared_key_in_an_address() {
+        for a in [PSK_07, EMBEDDED_07, PSK_08, HYBRID_08] {
+            assert!(is_addr(a) && has_psk(a), "{a}");
+        }
+        for a in [NO_PSK_07, HYBRID_NO_PSK_08] {
+            assert!(is_addr(a) && !has_psk(a), "{a}");
+        }
+        // Cut short, a byte changed into nonsense, not an address at all.
+        assert!(!has_psk(&PSK_07[..PSK_07.len() - 4]));
+        assert!(!has_psk(&format!("{PSK_07}AA")));
+        assert!(!has_psk("tc"));
+        assert!(!has_psk("hello"));
+        // A 32-byte key in an address that says hybrid (or the other way
+        // round) isn't one TailCat would accept either.
+        use base64::Engine as _;
+        let e = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let mut b = e.decode(&PSK_07[2..]).unwrap();
+        // The map gains "y": true at the end.
+        b[0] += 1;
+        b.extend([0x61, b'y', 0xf5]);
+        assert!(!has_psk(&format!("tc{}", e.encode(&b))));
+        // An all-zero key is no key.
+        let mut b = e.decode(&PSK_07[2..]).unwrap();
+        let at = b.windows(3).position(|w| w == [0x61, b'q', 0x58]).unwrap() + 4;
+        b[at..at + 32].fill(0);
+        assert!(!has_psk(&format!("tc{}", e.encode(&b))));
+    }
+
+    #[test]
+    fn tunnels_always_have_a_pre_shared_key() {
+        let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // The official TailCat is told to serve with one, even from a saved key.
+        assert_eq!(checked_args(Binary::Official, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--psk=true", "--key=new", "8080"]));
+        assert_eq!(checked_args(Binary::Official, &v(&["serve", "--key=/k.json", "1"])).unwrap()[1], "--psk=true");
+        // kc-voip takes nothing else (and can't serve without one).
+        assert_eq!(checked_args(Binary::Voip, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--key=new", "8080"]));
+        // Joining: only addresses with one, on either program.
+        for b in [Binary::Official, Binary::Voip] {
+            assert!(checked_args(b, &v(&["forward", PSK_07, "5000:80"])).is_ok());
+            assert!(checked_args(b, &v(&["forward", HYBRID_08, "5000:80"])).is_ok());
+            assert_eq!(checked_args(b, &v(&["forward", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
+            assert!(checked_args(b, &v(&["forward"])).is_err());
+        }
     }
 
     #[test]

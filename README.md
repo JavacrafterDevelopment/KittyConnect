@@ -283,14 +283,14 @@ share kills its code for good, and the next start gets a new one.
 
 - Two TailCat programs are embedded in the exe and unpacked to `data\bin\` on
   first use:
-  - **TailCat 0.7.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
+  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
     TailCat's security updates by bumping one version. On Windows it's **the
     official build** (hash-pinned). TailCat publishes no macOS build, so on a
     Mac it's built from TailCat's source at the same version, with the official
     build tags and flags, the way Homebrew builds it
     (`tools/build-tailcat-macos.sh`).
   - **`kc-voip`**, for VOIP rooms only. It's built from `voip-helper\` on the
-    TailCat *library*, the same version 0.7.0, and takes the same `serve` and
+    TailCat *library*, the same version 0.8.0, and takes the same `serve` and
     `forward` commands. The difference is that it carries UDP as well as TCP
     on the room's port, which voice and screen share need; the official
     command line only forwards TCP. It's built with the same Go build tags as
@@ -298,6 +298,10 @@ share kills its code for good, and the next start gets a new one.
     and the WireGuard pre-shared key, and has no other options. When the
     official tailcat can serve UDP itself, rooms can go back to it and
     `voip-helper\` can be deleted.
+- Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
+  or `ALL_PROXY`, or Windows' own proxy settings), as TailCat does since 0.8.0,
+  so they work behind a proxy too. The proxy only sees the relay connection,
+  and everything in it is WireGuard-encrypted.
 - Each has its own home and config folder, `data\tailcat-home\` and
   `data\voip-home\`, so no keys or settings go into your user profile, and the
   two never share any.
@@ -429,8 +433,9 @@ runtime into a `WebView2\` folder beside the exe.
   this PC's own addresses only. Joiners ask the host's beacon every 3 seconds,
   through the tunnel, which worlds are open on the port they joined, and send
   the same message to their own Minecraft on `127.0.0.1:4445`, pointing at the
-  local end of the tunnel. Nothing about it leaves either PC except through
-  the tunnel.
+  local end of the tunnel (and to the LAN group, but only out of loopback with
+  a TTL of 0, so it can't leave the PC; if the system won't allow that, only
+  `127.0.0.1`). Nothing about it leaves either PC except through the tunnel.
 - **Mounts**: the host runs a WebDAV server (the `dav-server` crate) on
   `127.0.0.1` for the shared folder, and `tailcat serve`s that port beside the
   beacon. WebDAV is what Windows ("Map network drive", `net use`) and macOS
@@ -448,7 +453,12 @@ runtime into a `WebView2\` folder beside the exe.
   from inside the app.
 - **Every byte between peers goes through the WireGuard-encrypted TailCat
   tunnel** (Noise IK, ChaCha20-Poly1305), with a new key and a WireGuard
-  pre-shared key for every share, port, room and hub. TailCat relays only
+  pre-shared key for every share, port, room and hub. Both ends insist on
+  the pre-shared key: the official TailCat is told `--psk=true` when it
+  serves (so a saved hub key without one stops it rather than quietly
+  serving without), and KittyConnect and `kc-voip` refuse to join a code
+  whose address has none, which TailCat itself would still accept from its
+  0.5.0 and earlier. TailCat relays only
   ever see ciphertext. Portside's own servers listen only on `127.0.0.1`
   (and `::1`, at the same port, since TailCat tries that first: no other
   program can sit there and get your friends' connections). The exceptions
@@ -505,11 +515,15 @@ To move to a newer TailCat, change the version and hash in
 `tools/encryption-check/run.sh` (Linux, as root) runs two copies of the app, a
 host and a friend, through real tunnels: the official TailCat for the Hub,
 File Share, Port Forward (and a wrong port) and Mounts, and the VOIP helper
-for a room (chat, an attachment, voice and screen video). It uses the app's
-own code for each (`src/e2e.rs`) and sends random markers through all of it,
-while every packet on the machine is captured. It passes only if no marker
-and no code ever appears in traffic between the TailCat programs or through
-the relay; if every packet there is WireGuard, TailCat's encrypted path
+for a room (chat, an attachment, voice, screen video and its sound) and a
+game API session (UDP, TCP, a message and an activity through the hub). It
+also opens a Minecraft port, announces a LAN world on the host and waits for
+it to reach the friend's Minecraft. It uses the app's own code for each
+(`src/e2e.rs`) and sends random markers through all of it, while every
+packet on the machine is captured. It passes only if no marker and no code
+ever appears in traffic between the TailCat programs or through the relay,
+or in any other packet that isn't between two loopback addresses (or
+multicast held to this PC: loopback interface, TTL 0); if every packet there is WireGuard, TailCat's encrypted path
 finding, STUN or TailCat's public-key introduction ("meow"); and if the
 WireGuard payload is indistinguishable from random. It runs once going
 direct and once forced through the relay. The relay is a local one

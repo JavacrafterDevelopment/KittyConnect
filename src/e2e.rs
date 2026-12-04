@@ -2,8 +2,9 @@
 //!
 //! Two KittyConnects in one process, a host and a friend, connect to each
 //! other through real tunnels: the official TailCat for the Hub, File Share,
-//! Port Forward and Mounts, and the VOIP helper for a room (voice and video
-//! over UDP, chat and attachments over TCP). Everything goes through the
+//! Port Forward (and a Minecraft LAN world) and Mounts, and the VOIP helper
+//! for a room (voice, video and its sound over UDP, chat and attachments over
+//! TCP) and a game API session. Everything goes through the
 //! app's own code for each tab, the same calls the page's buttons make, and
 //! carries random markers. `tools/encryption-check/run.sh` captures every
 //! packet on the machine meanwhile, and checks that no marker (and no code)
@@ -333,6 +334,8 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let (chat_f, chat_h) = (m("ChatFriend"), m("ChatHost"));
     let (voice_f, voice_h) = (m("VoiceFriend"), m("VoiceHost"));
     let video = m("Video");
+    let share_sound = m("ShareAudio");
+    let world = m("World");
     let attach = m("Attach");
     let (share_name, share_body) = (m("ShareName"), m("ShareBody"));
     let port_data = m("Port");
@@ -456,6 +459,14 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let frames = d.on(|a| a.friend_page.len());
     results.insert("video".into(), json!(format!("friend received {frames} frames over UDP")));
 
+    // The share's sound, to the friend watching it.
+    for seq in 0..50u32 {
+        let ss = share_sound.clone();
+        d.on(move |a| a.host.voip.test_share_audio(seq, ss.as_bytes()));
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    results.insert("share_audio".into(), json!("50 packets of the share's sound over UDP (checked in the capture)"));
+
     // An attachment in chat, from the friend.
     let attach_file = work.join(format!("{attach}.txt"));
     std::fs::write(&attach_file, attach.repeat(4000)).map_err(|e| e.to_string())?;
@@ -549,6 +560,36 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
         return Err("something still listens for the wrong port".into());
     }
     results.insert("wrong_port".into(), json!(format!("port {wrong}: refused by the host's check, nothing left listening")));
+
+    // ------------------------------------------------- Minecraft LAN world
+    // The host opens a Minecraft port; "Minecraft" on the host announces a
+    // LAN world on UDP 4445, from 127.0.0.1; the friend joins with the game
+    // code, asks the host's beacon through the tunnel, and announces the
+    // world to its own Minecraft on 127.0.0.1.
+    let mc_port = free_port()?;
+    d.on(move |a| a.host.start_port_host(&mc_port.to_string(), Some("minecraft".into())));
+    d.wait("the Minecraft port to open", 60, move |a| a.host.hosts.iter().any(|h| h.ports == [mc_port] && h.addr.is_some()))?;
+    let mc_code = d.on(move |a| {
+        a.host.hosts.iter().find(|h| h.ports == [mc_port]).and_then(|h| h.addr.clone()).map(|ad| code::game("minecraft", mc_port, &ad)).unwrap_or_default()
+    });
+    codes.insert("minecraft".into(), json!(mc_code.clone()));
+    let announcing = Arc::new(AtomicBool::new(true));
+    let (on, msg) = (announcing.clone(), lan::announcement(&world, mc_port));
+    std::thread::spawn(move || {
+        let Ok(u) = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)) else { return };
+        while on.load(Ordering::Relaxed) {
+            let _ = u.send_to(msg.as_bytes(), (Ipv4Addr::LOCALHOST, lan::PORT));
+            std::thread::sleep(Duration::from_millis(1500));
+        }
+    });
+    d.on(move |a| a.friend.start_port_join(&mc_code, "", &[], false, JoinFrom::Game));
+    let wm = world.clone();
+    let shown = d.wait("the host's LAN world announced on the friend's PC", 90, move |a| {
+        a.friend.adverts.iter().any(|(_, motd)| motd.contains(&wm))
+    });
+    announcing.store(false, Ordering::Relaxed);
+    shown?;
+    results.insert("minecraft_lan".into(), json!("the host's LAN world reached the friend's Minecraft (127.0.0.1:4445) through the tunnel"));
 
     // -------------------------------------------------------------- mounts
     let mount_dir = work.join(&mount_name);
