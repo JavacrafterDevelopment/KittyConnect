@@ -6,6 +6,7 @@
 mod api;
 mod app;
 mod beacon;
+mod bridge;
 // Native screen share; only built for Windows and macOS.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod capture;

@@ -13,10 +13,10 @@
 
 use std::path::{Path, PathBuf};
 
-/// The TailCat programs KittyConnect unpacks into `data\bin`: the official
-/// `tailcat-<version>.exe` and the unsigned helper `kc-voip-<version>.exe`
-/// (every version still there, so rules left by older ones go too). Nothing
-/// else in that folder counts.
+/// The TailCat programs Portside unpacks into `data\bin`: the official
+/// `tailcat-<version>.exe`, and `kc-voip-<version>.exe`, the helper versions
+/// before 0.19 ran (every version still there, so rules left by older ones go
+/// too; 0.19 deletes old helpers at start). Nothing else in that folder counts.
 pub fn is_ours(file_name: &str) -> bool {
     let n = file_name.to_ascii_lowercase();
     n.ends_with(".exe") && (n.starts_with("tailcat-") || n.starts_with("kc-voip-"))
@@ -89,7 +89,7 @@ pub fn command(programs: &[PathBuf]) -> String {
 /// UI thread. Err if the UAC prompt was declined or it couldn't run.
 #[cfg(windows)]
 pub fn reset() -> Result<usize, String> {
-    // Both TailCat programs unpacked, even if this is pressed the moment the app opens.
+    // TailCat unpacked, even if this is pressed the moment the app opens.
     let _ = crate::tailcat::prepare();
     let programs = programs();
     let command = command(&programs);

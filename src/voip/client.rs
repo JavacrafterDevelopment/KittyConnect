@@ -1,6 +1,6 @@
 //! A member's connection to a room. The host connects over loopback; everyone
-//! else connects to the local end of their `kc-voip forward`, so everything
-//! crosses the tunnel.
+//! else connects to the local end of their `tailcat forward` (and sends UDP to
+//! the bridge on the same port), so everything crosses the tunnel.
 //!
 //! Two TCP connections per member: the main one (names, chat, control) and one
 //! for attachments, so a download never queues in front of chat. Voice and
@@ -726,6 +726,26 @@ mod tests {
             s.write_all_frame(&json!({ "t": "hello", "v": v, "name": "Old" })).unwrap();
             let bye = next_json(&mut s, "closed");
             assert!(bye["reason"].as_str().unwrap().contains("0.6 or newer"));
+        }
+    }
+
+    /// A member from before 0.19 (voice through the old kc-voip helper)
+    /// still gets in for chat, and is told why voice won't work; one on
+    /// this version isn't told anything. The welcome says which this is.
+    #[test]
+    fn a_member_from_before_the_bridge_is_told_about_voice() {
+        use super::super::server::{OLDEST, OLD_VOICE_NOTE};
+        let room = RoomServer::start("Test", std::env::temp_dir().join(format!("kc-room-bridge-{}", std::process::id()))).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut old, w) = try_join(addr, &json!({ "t": "hello", "v": OLDEST, "name": "Old" })).unwrap();
+        assert_eq!(w["v"], PROTOCOL);
+        assert_eq!(next_json(&mut old, "notice")["text"], OLD_VOICE_NOTE);
+        let (mut new, w) = try_join(addr, &hello("New", None)).unwrap();
+        assert_eq!(w["v"], PROTOCOL);
+        new.set_read_timeout(Some(Duration::from_millis(600))).unwrap();
+        while let Ok((wire::JSON, body)) = wire::read(&mut new) {
+            let v: Value = serde_json::from_slice(&body).unwrap();
+            assert_ne!(v["t"], "notice", "{v}");
         }
     }
 

@@ -117,8 +117,8 @@ impl App {
 
     /// Every connection open anywhere in the app, for the Hub tab: what it
     /// is, who's on it, and how each is connected (direct or relay). Every
-    /// one goes through a TailCat tunnel: the official TailCat, or for voice
-    /// rooms the VOIP helper (TailCat's own library, for UDP).
+    /// one goes through the official TailCat (voice rooms' UDP too, inside
+    /// it: see [`crate::bridge`]).
     pub(crate) fn connections(&self) -> Value {
         let mut rows = Vec::new();
         let person = |m: &Value, drop: Option<String>| json!({ "name": m["name"], "path": m["path"], "rtt": m["rtt"], "drop": drop });
@@ -189,7 +189,7 @@ impl App {
             let room = v["room"].as_str().filter(|r| !r.is_empty()).unwrap_or("Voice room");
             rows.push(json!({
                 "id": "voip", "section": "VOIP", "title": room, "role": if host { "Hosting" } else { "Joined" },
-                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "voip", "dropLabel": "Leave",
+                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "official", "dropLabel": "Leave",
             }));
         }
         json!(rows)

@@ -1,8 +1,8 @@
 // A local TailCat relay (DERP) and STUN server for the encryption test, in
 // plain HTTP rather than TLS, so a packet capture sees exactly what a relay
 // would: if anything weren't encrypted by WireGuard, it would show here.
-// Prints the DERP map URL (for TAILCAT_DERPMAP_URL) and the region JSON
-// (for the test VOIP helper), then serves until killed.
+// Prints the DERP map URL (for TAILCAT_DERPMAP_URL, which the official
+// tailcat reads) and the relay's port, then serves until killed.
 package main
 
 import (
@@ -63,9 +63,7 @@ func main() {
 		w.Header().Set("Content-Type", "application/json")
 		json.NewEncoder(w).Encode(dm)
 	})
-	rj, _ := json.Marshal(region)
 	fmt.Printf("DERPMAP=http://%s/derpmap.json\n", ln.Addr())
-	fmt.Printf("REGION=%s\n", rj)
 	fmt.Printf("DERPPORT=%d\n", ln.Addr().(*net.TCPAddr).Port)
 	os.Stdout.Sync()
 	panic(http.Serve(ln, mux))

@@ -1,10 +1,11 @@
 //! End-to-end encryption check.
 //!
 //! Two KittyConnects in one process, a host and a friend, connect to each
-//! other through real tunnels: the official TailCat for the Hub, File Share,
-//! Port Forward (and a Minecraft LAN world) and Mounts, and the VOIP helper
-//! for a room (voice, video and its sound over UDP, chat and attachments over
-//! TCP) and a game API session. Everything goes through the
+//! other through real tunnels, all of them the official TailCat: the Hub,
+//! File Share, Port Forward (and a Minecraft LAN world), Mounts, a room
+//! (chat and attachments over TCP; voice, video and its sound over UDP,
+//! carried by the bridge inside TCP) and a game API session (UDP and TCP).
+//! Everything goes through the
 //! app's own code for each tab, the same calls the page's buttons make, and
 //! carries random markers. `tools/encryption-check/run.sh` captures every
 //! packet on the machine meanwhile, and checks that no marker (and no code)
@@ -398,6 +399,9 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
         a.friend.voip.json()["st"] == "live" && a.host.voip.json()["members"].as_array().is_some_and(|m| m.len() == 2)
     })?;
     results.insert("room_via_hub_invite".into(), json!("friend joined the room from the hub invite"));
+    // Voice and video's UDP is registered with the room through the bridge.
+    d.wait("the friend's voice and video to connect (UDP through the bridge)", 60, |a| a.friend.voip.json()["media"] == "ok")?;
+    results.insert("room_udp".into(), json!("the friend's UDP reached the room through the bridge"));
 
     // Chat, both ways.
     let (cf, ch) = (chat_f.clone(), chat_h.clone());
@@ -630,8 +634,9 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     // ------------------------------------------------------------ game API
     // A game on each PC, through each app's game API (real connections to
     // 127.0.0.1): allowed, the host's game hosts a session (its own tunnel,
-    // the VOIP helper's), the friend's game finds it in the hub and joins,
-    // then UDP and TCP go through it, a game message goes the other way,
+    // the official TailCat's, with UDP through the bridge), the friend's game
+    // finds it in the hub and joins, then UDP and TCP go through it, a game
+    // message goes the other way,
     // and an activity shows up in the hub.
     let (game_title, game_udp, game_tcp) = (m("GameTitle"), m("GameUdp"), m("GameTcp"));
     let (game_msg, game_act) = (m("GameMsg"), m("GameActivity"));
