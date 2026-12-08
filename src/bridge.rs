@@ -510,7 +510,9 @@ mod tests {
         target.send_to(b"to b", from_b).unwrap();
         assert_eq!(recv(&a, Duration::from_secs(3)).map(|x| x.0).as_deref(), Some(&b"to a"[..]));
         assert_eq!(recv(&b, Duration::from_secs(3)).map(|x| x.0).as_deref(), Some(&b"to b"[..]));
-        let big = vec![5u8; 60_000];
+        // Bigger than any link's MTU, but under macOS's default UDP limit
+        // (net.inet.udp.maxdgram, 9216), which refuses larger sends.
+        let big = vec![5u8; 9_000];
         target.send_to(&big, from_a).unwrap();
         assert_eq!(recv(&a, Duration::from_secs(3)).map(|x| x.0), Some(big));
 
