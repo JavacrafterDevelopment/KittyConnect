@@ -31,7 +31,9 @@
 //! What this costs: inside TCP, one lost packet holds up the ones behind it
 //! until it's resent, where plain UDP would lose only that packet. On a
 //! direct path that's rare; on a lossy one, voice can stutter where it
-//! would have crackled.
+//! would have crackled. That's why VOIP is temporarily unavailable
+//! ([`crate::voip::AVAILABLE`]): today the bridge carries game sessions'
+//! UDP, and voice rooms' only in the encryption check.
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};

@@ -6,7 +6,8 @@ folders keep their old names (`KittyConnect.exe`, `KittyConnect.app`,
 updates swap in place and everything you saved carries over, and codes still
 start with `kitty:`.
 
-Portable peer-to-peer file sharing, port opening, shared folders and voice/text rooms, with a Hub that ties
+Portable peer-to-peer file sharing, port opening, shared folders and voice/text rooms (temporarily
+unavailable, see VOIP below), with a Hub that ties
 them together for a group of friends, for Windows and macOS, built in Rust on
 top of [TailCat](https://github.com/tailscale/tailcat), Tailscale's open-source
 "netcat over WireGuard". It needs no account, no install, and no router setup.
@@ -96,10 +97,9 @@ each thing.
   in it right now (anyone in it can; whoever isn't keeps theirs until it
   expires). A temporary hub only has **Delete hub**. Expired hubs delete
   themselves, keys and all.
-- *Invite*: whatever you have open (a voice room, a file share, ports, a game
-  server, a shared folder) is listed with **Invite everyone**; tick people
-  under **Send to** to invite only them. In a voice room, **Invite hub** next
-  to its code does the same. Port invites carry the port numbers, so friends
+- *Invite*: whatever you have open (a file share, ports, a game server, a
+  shared folder) is listed with **Invite everyone**; tick people under
+  **Send to** to invite only them. Port invites carry the port numbers, so friends
   join with one press.
 - **Open to hub**: everything you open shows up for everyone in the hub,
   under **Open in the hub**, while it's open, to join with one press.
@@ -165,7 +165,13 @@ each thing.
 
 TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
 
-**VOIP**
+**VOIP** is **temporarily unavailable** in 0.19. The official TailCat only
+carries TCP, so voice and video could only reach the other PC as UDP inside
+TCP (see Portable), where one lost packet holds up the ones behind it. The
+VOIP tab says so and won't host or join a room, and an invite to a room
+from an older Portside opens the tab instead of joining. It comes back once
+TailCat can carry UDP itself (`AVAILABLE` in `src/voip/mod.rs`). How rooms
+work, for then:
 - *Host a room* (you get a `kitty:voip:` code) or paste a code to *Join a room*.
   You show up under the name you picked when the app opened.
 - Each room has a text channel and a voice channel. **Join voice**, then
@@ -270,8 +276,8 @@ Portside asks you whether to allow it, showing its program file. Once allowed,
 it can see the hub you're in and who's in it, your voice channel and who's
 talking, show "Playing *your game*" next to your name, send messages to the
 same game on friends' PCs, and **host or join multiplayer sessions over UDP or
-TCP**: each session gets its own encrypted tunnel (the official TailCat, the
-same as voice), whose address only goes to the people in your hub. The game only
+TCP**: each session gets its own encrypted tunnel (the official TailCat, its
+UDP carried inside TCP), whose address only goes to the people in your hub. The game only
 ever talks to 127.0.0.1. See [docs/game-api.md](docs/game-api.md) and the
 example client in `examples/game-api/`.
 
@@ -305,7 +311,7 @@ TailCat's release and `KittyConnect.exe`.
 
 - **TailCat 0.8.0** is embedded in the exe and unpacked to `data\bin\` on
   first use, and every feature runs it: the Hub, File Share, Port Forward,
-  Mounts, voice rooms and game sessions, so they all get TailCat's security
+  Mounts, game sessions and (once they're back) voice rooms, so they all get TailCat's security
   updates by bumping one version. On Windows it's **the official
   `tailcat.exe`** from TailCat's release, pinned by its SHA-256: the build
   refuses any other file, and before each run Portside checks that the
@@ -313,15 +319,16 @@ TailCat's release and `KittyConnect.exe`.
   so on a Mac it's built from TailCat's source at the same version, with the
   official build tags and flags, the way Homebrew builds it
   (`tools/build-tailcat-macos.sh`).
-- Voice, screen share and games need **UDP**, and the official command line
-  forwards only TCP. So Portside carries their UDP inside TCP connections
-  through the same tunnel (`src/bridge.rs`), on a port of its own inside it
+- **UDP travels inside TCP.** Voice, screen share and games need UDP, and
+  the official command line forwards only TCP. So Portside carries their UDP
+  inside TCP connections through the same tunnel (`src/bridge.rs`), on a port of its own inside it
   (1023, which no room or game can have). Rooms and games still send and get
   plain UDP datagrams on `127.0.0.1`, and each sender still has its own
   address at the far end. The cost is that between PCs a lost packet holds
   up the ones behind it until it's resent, where plain UDP would only lose
   that one: on a direct connection that's rare, on a poor one voice can
-  stutter. Until 0.19 rooms and games ran `kc-voip`, a helper built on
+  stutter. That's why VOIP is temporarily unavailable; game sessions still
+  use the bridge. Until 0.19 rooms and games ran `kc-voip`, a helper built on
   TailCat's library that carried UDP as UDP; it's gone, and the copies older
   versions unpacked are deleted when Portside starts.
 - It reaches TailCat's relays through a proxy when one is set (`HTTPS_PROXY`

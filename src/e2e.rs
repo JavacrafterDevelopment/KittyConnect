@@ -389,10 +389,18 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     d.wait("the hub invite to arrive", 30, move |a| {
         a.friend.hub.json()["invites"].as_array().is_some_and(|l| l.iter().any(|i| i["code"] == rc.as_str()))
     })?;
+    // VOIP is temporarily unavailable to people (voip::AVAILABLE), so the
+    // app's own Join would refuse: the test joins the room straight from the
+    // invite, so rooms and their UDP through the bridge stay tested.
     d.on(|a| {
         let id = a.friend.hub.json()["invites"][0]["id"].as_u64().unwrap_or(0);
         if let Some(acc) = a.friend.hub.accept(id) {
-            a.friend.join_invite(&acc);
+            if crate::voip::AVAILABLE {
+                a.friend.join_invite(&acc);
+            } else {
+                let (name, proxy) = (a.friend.name.clone(), a.friend.proxy.clone());
+                a.friend.voip.join(&acc.code, &name, &proxy);
+            }
         }
     });
     d.wait("the friend to join the room", 90, |a| {

@@ -1404,7 +1404,15 @@ function time(ts) {
 function renderVoip(v) {
   voipState = v;
   const inRoom = v.st === 'starting' || v.st === 'live';
-  hide($('voip-lobby'), inRoom);
+  // Temporarily unavailable: the tab says why, and offers no room to host or join.
+  const off = v.available === false;
+  const chip = document.querySelector('.chip[data-page="voip"]');
+  chip.classList.toggle('off', off);
+  chip.title = off ? 'Temporarily unavailable' : 'Text and voice rooms';
+  hide($('voip-chip-tag'), !off);
+  $('voip-off').textContent = off ? v.unavailable : '';
+  show($('voip-off'), off);
+  hide($('voip-lobby'), inRoom || off);
   hide($('voip-room'), !inRoom);
   $('voip-error').textContent = v.error;
   show($('voip-error'), !inRoom && v.error);

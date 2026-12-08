@@ -20,7 +20,7 @@ It's on by default (each game still has to be allowed by you the first time). Tu
   and anything that isn't the API's JSON is closed at once.
 - Game traffic between friends goes through a tunnel of its own: the
   official TailCat, WireGuard-encrypted end to end, with a new key for every
-  session, the same as voice. TailCat forwards TCP only, so Portside carries
+  session. TailCat forwards TCP only, so Portside carries
   your game's UDP inside TCP through that same tunnel (since 0.19): your game
   still sends and gets plain UDP datagrams, but between PCs one that's lost
   can delay the ones behind it rather than vanish. Its address goes only to the
@@ -111,6 +111,10 @@ Voice:
 ```
 
 (Voice member ids are the room's, not the hub's.)
+
+VOIP is temporarily unavailable in Portside 0.19 (voice would only reach the
+other PC as UDP inside TCP), so for now `getVoice` is `null`, `inVoice` is
+false, and no `voice` or `speaking` events come.
 
 A session:
 

@@ -44,6 +44,12 @@ impl App {
     /// would. Returns the tab (and Port Forward view) to show, where any error lands.
     pub(crate) fn join_invite(&mut self, a: &hub::Accepted) -> (&'static str, &'static str) {
         match a.kind {
+            // An invite to a room from an older Portside: VOIP is temporarily
+            // unavailable, so it opens the tab, which says why, and joins nothing.
+            "voip" if !voip::AVAILABLE => {
+                self.set_status("VOIP is temporarily unavailable", "idle");
+                ("voip", "")
+            }
             "voip" => {
                 if self.voip.is_on() {
                     self.voip.leave();

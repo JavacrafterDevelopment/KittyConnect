@@ -5,6 +5,12 @@
 //! attachments use TCP through it, and voice and screen video UDP, carried
 //! inside TCP through the same tunnel by [`crate::bridge`] (the official
 //! command line forwards TCP only).
+//!
+//! **Temporarily unavailable** ([`AVAILABLE`]): since voice would only reach
+//! the other PC as UDP inside TCP, VOIP is switched off for people until
+//! TailCat can carry UDP itself. The app refuses to host or join a room and
+//! says why. The code stays, and the encryption check (`src/e2e.rs`) still
+//! runs a room through it, so it works the day it's switched back on.
 
 pub mod aec;
 pub mod audio;
@@ -26,6 +32,17 @@ use crate::bridge;
 use crate::code::{self, Kind};
 use crate::tailcat::{self, Link, Proc, Role, TcEvent};
 use crate::{Log, UserEvent};
+
+/// Whether people can host or join a room. Off for now: the official
+/// TailCat forwards TCP only, so voice and video would travel as UDP inside
+/// TCP ([`crate::bridge`]), where one lost packet holds up the ones behind it.
+/// Set it back to `true` once TailCat carries UDP itself.
+pub const AVAILABLE: bool = false;
+
+/// What the VOIP tab says while [`AVAILABLE`] is off.
+pub const UNAVAILABLE: &str = "VOIP is temporarily unavailable. The official TailCat only carries TCP, \
+so voice and video would have to travel as UDP inside TCP, where one lost packet holds up the ones \
+behind it. It's off until TailCat can carry UDP itself. Everything else in Portside still works.";
 
 pub enum VoipEvent {
     Welcome(Value),
@@ -1354,6 +1371,8 @@ impl Voip {
 
     pub fn json(&self) -> Value {
         json!({
+            "available": AVAILABLE,
+            "unavailable": UNAVAILABLE,
             "st": self.st,
             "mode": self.mode_name(),
             "error": self.error,
@@ -1395,5 +1414,20 @@ impl Voip {
             "previews": self.previews.iter().filter(|(_, ok)| **ok).map(|(aid, _)| *aid).collect::<Vec<_>>(),
             "gains": self.gains.iter().map(|(id, g)| (id.to_string(), json!(g))).collect::<serde_json::Map<_, _>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VOIP is switched off for now, and the tab is told so, and why.
+    #[test]
+    fn voip_is_temporarily_unavailable_and_says_why() {
+        let j = Voip::default().json();
+        assert_eq!(j["available"], false);
+        let why = j["unavailable"].as_str().unwrap();
+        assert!(why.starts_with("VOIP is temporarily unavailable."));
+        assert!(why.contains("UDP inside TCP"));
     }
 }
