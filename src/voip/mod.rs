@@ -1,8 +1,16 @@
 //! VOIP: a temporary room with a text channel and a voice channel, hosted on
 //! one PC and joined through a TailCat code. Names, messages, voice and video
 //! only ever travel inside the encrypted tunnel (or over loopback, for the
-//! host). Rooms run on `kc-voip`, the TailCat-library helper that carries UDP
-//! as well as TCP: chat and attachments use TCP, voice and screen video UDP.
+//! host). Rooms run on the official TailCat, like everything else: chat and
+//! attachments use TCP through it, and voice and screen video UDP, carried
+//! inside TCP through the same tunnel by [`crate::bridge`] (the official
+//! command line forwards TCP only).
+//!
+//! **Temporarily unavailable** ([`AVAILABLE`]): since voice would only reach
+//! the other PC as UDP inside TCP, VOIP is switched off for people until
+//! TailCat can carry UDP itself. The app refuses to host or join a room and
+//! says why. The code stays, and the encryption check (`src/e2e.rs`) still
+//! runs a room through it, so it works the day it's switched back on.
 
 pub mod aec;
 pub mod audio;
@@ -20,9 +28,21 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 use tao::event_loop::EventLoopProxy;
 
+use crate::bridge;
 use crate::code::{self, Kind};
 use crate::tailcat::{self, Link, Proc, Role, TcEvent};
 use crate::{Log, UserEvent};
+
+/// Whether people can host or join a room. Off for now: the official
+/// TailCat forwards TCP only, so voice and video would travel as UDP inside
+/// TCP ([`crate::bridge`]), where one lost packet holds up the ones behind it.
+/// Set it back to `true` once TailCat carries UDP itself.
+pub const AVAILABLE: bool = false;
+
+/// What the VOIP tab says while [`AVAILABLE`] is off.
+pub const UNAVAILABLE: &str = "VOIP is temporarily unavailable. The official TailCat only carries TCP, \
+so voice and video would have to travel as UDP inside TCP, where one lost packet holds up the ones \
+behind it. It's off until TailCat can carry UDP itself. Everything else in Portside still works.";
 
 pub enum VoipEvent {
     Welcome(Value),
@@ -209,6 +229,9 @@ pub struct Voip {
     code: Option<String>,
     server: Option<server::RoomServer>,
     proc: Option<Proc>,
+    /// The room's UDP through the tunnel: the host's end, or ours.
+    bridge_host: Option<bridge::Host>,
+    bridge_join: Option<bridge::Join>,
     conn: Option<client::Conn>,
     engine: Option<audio::Engine>,
     meter_stop: Option<Arc<AtomicBool>>,
@@ -277,6 +300,8 @@ impl Default for Voip {
             code: None,
             server: None,
             proc: None,
+            bridge_host: None,
+            bridge_join: None,
             conn: None,
             engine: None,
             meter_stop: None,
@@ -338,6 +363,8 @@ impl Voip {
         self.stop_voice();
         self.conn = None;
         self.proc = None;
+        self.bridge_host = None;
+        self.bridge_join = None;
         self.server = None;
         self.mode = Mode::Off;
         self.code = None;
@@ -381,11 +408,17 @@ impl Voip {
             Ok(s) => s,
             Err(e) => return self.error = e,
         };
-        let args = vec!["serve".into(), "--key=new".into(), srv.port.to_string()];
+        // The room's port for TCP, and the bridge for its UDP.
+        let bridge = match bridge::Host::start(srv.port) {
+            Ok(b) => b,
+            Err(e) => return self.error = format!("Couldn't open the room for voice: {e}"),
+        };
+        let args = vec!["serve".into(), "--key=new".into(), bridge.serve_spec()];
         match tailcat::spawn(Role::VoipHost, &args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
         }
+        self.bridge_host = Some(bridge);
         self.conn = Some(client::connect(srv.port, name.clone(), Some(srv.host_token.clone()), self.audio.clone(), self.gen, proxy.clone()));
         self.server = Some(srv);
         self.my_name = name;
@@ -413,17 +446,18 @@ impl Voip {
             Ok(_) => return self.error = "That's a port code. Ask for the room code (it starts with kitty:voip:).".into(),
             Err(e) => return self.error = e,
         };
-        // The local end of the tunnel takes TCP and UDP on the same port: find
-        // one free for both, then let it go for kc-voip to listen on.
-        let local = match server::bind_pair().and_then(|(t, _udp)| t.local_addr().map(|a| a.port()).map_err(|e| e.to_string())) {
+        // The local end of the tunnel takes TCP and UDP on the same port:
+        // TailCat listens for TCP there, and the bridge keeps the UDP.
+        let (local, udp) = match server::bind_pair().and_then(|(t, udp)| Ok((t.local_addr().map_err(|e| e.to_string())?.port(), udp))) {
             Ok(p) => p,
             Err(e) => return self.error = e,
         };
-        let args = vec!["forward".into(), c.addr.clone(), format!("{local}:{}", c.ports[0])];
+        let args = vec!["forward".into(), c.addr.clone(), format!("{local}:{}", c.ports[0]), format!("0:{}", bridge::TUNNEL_PORT)];
         match tailcat::spawn(Role::VoipJoin, &args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
         }
+        self.bridge_join = Some(bridge::Join::start(udp));
         self.conn = Some(client::connect(local, name.clone(), None, self.audio.clone(), self.gen, proxy.clone()));
         self.code = Some(code::voip(c.ports[0], &c.addr));
         self.my_name = name;
@@ -982,6 +1016,9 @@ impl Voip {
                         self.code = Some(code::voip(srv.port, &addr));
                     }
                 }
+                if let (Some(port), Some(b)) = (bridge::forwarded_port(&line), &self.bridge_join) {
+                    b.set_tunnel_port(port);
+                }
                 let changed = self.link.observe(&line);
                 if !tailcat::is_verbose(&line) || tailcat::keep_verbose(&line) {
                     self.log.push(line);
@@ -1009,6 +1046,11 @@ impl Voip {
                 self.my_name = w["name"].as_str().unwrap_or(&self.my_name).to_string();
                 self.room = w["room"].as_str().unwrap_or("Room").to_string();
                 self.is_host = w["host"] == true;
+                // A room from before 0.19 takes voice through a helper we
+                // don't run: chat works, voice and video won't.
+                if w["v"].as_u64().unwrap_or(0) < server::PROTOCOL {
+                    self.room_notice = server::OLD_HOST_NOTE.into();
+                }
                 self.chat = w["history"].as_array().cloned().unwrap_or_default().into();
                 for m in self.chat.clone() {
                     self.maybe_preview(&m);
@@ -1329,6 +1371,8 @@ impl Voip {
 
     pub fn json(&self) -> Value {
         json!({
+            "available": AVAILABLE,
+            "unavailable": UNAVAILABLE,
             "st": self.st,
             "mode": self.mode_name(),
             "error": self.error,
@@ -1370,5 +1414,20 @@ impl Voip {
             "previews": self.previews.iter().filter(|(_, ok)| **ok).map(|(aid, _)| *aid).collect::<Vec<_>>(),
             "gains": self.gains.iter().map(|(id, g)| (id.to_string(), json!(g))).collect::<serde_json::Map<_, _>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// VOIP is switched off for now, and the tab is told so, and why.
+    #[test]
+    fn voip_is_temporarily_unavailable_and_says_why() {
+        let j = Voip::default().json();
+        assert_eq!(j["available"], false);
+        let why = j["unavailable"].as_str().unwrap();
+        assert!(why.starts_with("VOIP is temporarily unavailable."));
+        assert!(why.contains("UDP inside TCP"));
     }
 }

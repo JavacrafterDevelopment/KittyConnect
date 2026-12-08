@@ -195,6 +195,17 @@ code {
 }
 .badge.on { display: inline-block; animation: pulse 2.4s ease-in-out infinite; }
 
+/* A tab that's switched off for now, such as VOIP while it's unavailable. */
+.chip.off { color: var(--ink-faint); }
+.chip-tag {
+  font-size: 10.5px;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 999px;
+  color: var(--warn);
+  background: var(--warn-wash);
+}
+
 /* ---------------------------------------------------------------- pages */
 
 #body { position: relative; flex: 1 1 auto; min-height: 0; }

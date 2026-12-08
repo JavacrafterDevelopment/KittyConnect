@@ -10,12 +10,13 @@
 #
 # Windows: the MSVC build links the C runtime and the WebView2 loader
 # statically, so the folder is just KittyConnect.exe, Start KittyConnect.bat
-# and licenses. The official tailcat.exe (hash-pinned) and kc-voip.exe, built
-# here from voip-helper/ on the same TailCat version, are embedded in the exe.
+# and licenses. The official tailcat.exe (hash-pinned: the zip by
+# tools/fetch-tailcat.ps1, the exe by build.rs) is embedded in the exe, and
+# every feature runs it.
 #
 # macOS: one universal app (Apple Silicon and Intel). TailCat publishes no Mac
-# build, so both TailCat programs are built here from source at the same
-# version (tools/build-tailcat-macos.sh) and embedded in the app.
+# build, so TailCat is built here from its source at the same version
+# (tools/build-tailcat-macos.sh) and embedded in the app.
 #
 # The release carries KittyConnect-windows-x64.zip and KittyConnect-macos.zip
 # (each the program folder plus a manifest of every file's SHA-256) and a
@@ -86,22 +87,6 @@ jobs:
         shell: pwsh
         run: ./tools/fetch-tailcat.ps1
 
-      - uses: actions/setup-go@v5
-        with:
-          go-version-file: voip-helper/go.mod
-          cache-dependency-path: voip-helper/go.sum
-
-      - name: Test the VOIP helper
-        working-directory: voip-helper
-        shell: bash
-        run: |
-          go vet ./...
-          go test ./...
-
-      - name: Build the VOIP helper
-        shell: pwsh
-        run: ./tools/build-voip-helper.ps1
-
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -123,7 +108,6 @@ jobs:
           Copy-Item 'Start KittyConnect.bat' $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE "$dir/licenses/"
           Copy-Item vendor/TAILCAT-LICENSE "$dir/licenses/TailCat-LICENSE.txt"
-          Copy-Item -Recurse vendor/kc-voip-licenses "$dir/licenses/kc-voip"
 
       - name: Package
         shell: pwsh
@@ -146,16 +130,10 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: voip-helper/go.mod
-          cache-dependency-path: voip-helper/go.sum
+          go-version-file: tools/tailcat/go.mod
+          cache-dependency-path: tools/tailcat/go.sum
 
-      - name: Test the VOIP helper
-        working-directory: voip-helper
-        run: |
-          go vet ./...
-          go test ./...
-
-      - name: Build both TailCat programs for macOS
+      - name: Build TailCat for macOS
         run: ./tools/build-tailcat-macos.sh universal
 
       - uses: dtolnay/rust-toolchain@stable

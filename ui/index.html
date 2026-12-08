@@ -52,6 +52,7 @@
               <path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
             </svg>
             VOIP
+            <span class="chip-tag hide" id="voip-chip-tag">Unavailable</span>
             <span class="badge" id="voip-badge"></span>
           </button>
           <button class="chip" data-page="mounts" title="Share a folder friends open like a drive">
@@ -102,11 +103,12 @@
             <h1 class="page-title">Hub</h1>
           </div>
           <p class="lib-note">One code for your group. Everyone who joins your hub shows up here, and
-            anyone in it can invite the others to a voice room, files, ports, a game server or a
+            anyone in it can invite the others to files, ports, a game server or a
             folder with one press, so nobody copies a code for each. The hub and its invites go
             through the encrypted <b>TailCat</b> tunnel, using the official TailCat<span class="mac-only">
-            (on a Mac, built from TailCat's own source, since Tailscale doesn't sign a Mac build)</span>.
-            Voice rooms still connect through Portside's VOIP helper, as always.</p>
+            (on a Mac, built from TailCat's own source, since Tailscale doesn't publish a Mac build)</span>,
+            the same as everything else in Portside. Game sessions' UDP travels inside TCP through
+            it, since the official TailCat only carries TCP.</p>
 
           <!-- Not in a hub: start one or join one. -->
           <div id="hub-lobby">
@@ -513,6 +515,9 @@
             channel. Names, messages and voice only travel inside the encrypted <b>TailCat</b>
             tunnel, and nothing is kept once the room ends. Use headphones in voice, so your mic
             doesn't pick up the call.</p>
+
+          <!-- VOIP is temporarily unavailable (voip::AVAILABLE in the app): why, instead of the lobby. -->
+          <p class="warn" id="voip-off"></p>
 
           <!-- Before joining: host or join. Your name is the one picked when the app opened. -->
           <div id="voip-lobby">

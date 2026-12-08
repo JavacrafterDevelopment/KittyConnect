@@ -805,7 +805,6 @@ $('hub-saved').addEventListener('click', (e) => {
 
 const VIA = {
   official: ['TailCat', 'The official TailCat, end-to-end encrypted'],
-  voip: ['VOIP helper', 'Portside’s VOIP helper: TailCat’s own library, so voice can go over UDP. End-to-end encrypted the same way.'],
 };
 
 function connHtml(c) {
@@ -1405,7 +1404,15 @@ function time(ts) {
 function renderVoip(v) {
   voipState = v;
   const inRoom = v.st === 'starting' || v.st === 'live';
-  hide($('voip-lobby'), inRoom);
+  // Temporarily unavailable: the tab says why, and offers no room to host or join.
+  const off = v.available === false;
+  const chip = document.querySelector('.chip[data-page="voip"]');
+  chip.classList.toggle('off', off);
+  chip.title = off ? 'Temporarily unavailable' : 'Text and voice rooms';
+  hide($('voip-chip-tag'), !off);
+  $('voip-off').textContent = off ? v.unavailable : '';
+  show($('voip-off'), off);
+  hide($('voip-lobby'), inRoom || off);
   hide($('voip-room'), !inRoom);
   $('voip-error').textContent = v.error;
   show($('voip-error'), !inRoom && v.error);
@@ -3281,7 +3288,7 @@ if (window.ipc) {
     connections: [
       { id: 'hub', section: 'Hub', title: 'Kit\'s hub', role: 'Hosting', link: null, via: 'official', dropLabel: 'Close',
         people: [{ name: 'Priya', path: 'direct', rtt: 18, drop: 'hub-member:2' }, { name: 'Sam', path: 'relay', rtt: 74, drop: 'hub-member:3' }] },
-      { id: 'voip', section: 'VOIP', title: 'Hangout', role: 'Hosting', link: null, via: 'voip', dropLabel: 'Leave',
+      { id: 'voip', section: 'VOIP', title: 'Hangout', role: 'Hosting', link: null, via: 'official', dropLabel: 'Leave',
         people: [{ name: 'Priya', path: 'direct', rtt: 21, drop: 'voip-member:2' }] },
       { id: 'host:3', section: 'Game servers', title: 'Minecraft: Java Edition \u00b7 port 25565', role: 'Hosting', link: null, via: 'official', dropLabel: 'Stop',
         people: [{ name: 'Sam', path: 'relay', rtt: 80, drop: null }] },

@@ -6,7 +6,8 @@ folders keep their old names (`KittyConnect.exe`, `KittyConnect.app`,
 updates swap in place and everything you saved carries over, and codes still
 start with `kitty:`.
 
-Portable peer-to-peer file sharing, port opening, shared folders and voice/text rooms, with a Hub that ties
+Portable peer-to-peer file sharing, port opening, shared folders and voice/text rooms (temporarily
+unavailable, see VOIP below), with a Hub that ties
 them together for a group of friends, for Windows and macOS, built in Rust on
 top of [TailCat](https://github.com/tailscale/tailcat), Tailscale's open-source
 "netcat over WireGuard". It needs no account, no install, and no router setup.
@@ -96,10 +97,9 @@ each thing.
   in it right now (anyone in it can; whoever isn't keeps theirs until it
   expires). A temporary hub only has **Delete hub**. Expired hubs delete
   themselves, keys and all.
-- *Invite*: whatever you have open (a voice room, a file share, ports, a game
-  server, a shared folder) is listed with **Invite everyone**; tick people
-  under **Send to** to invite only them. In a voice room, **Invite hub** next
-  to its code does the same. Port invites carry the port numbers, so friends
+- *Invite*: whatever you have open (a file share, ports, a game server, a
+  shared folder) is listed with **Invite everyone**; tick people under
+  **Send to** to invite only them. Port invites carry the port numbers, so friends
   join with one press.
 - **Open to hub**: everything you open shows up for everyone in the hub,
   under **Open in the hub**, while it's open, to join with one press.
@@ -165,7 +165,13 @@ each thing.
 
 TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
 
-**VOIP**
+**VOIP** is **temporarily unavailable** in 0.19. The official TailCat only
+carries TCP, so voice and video could only reach the other PC as UDP inside
+TCP (see Portable), where one lost packet holds up the ones behind it. The
+VOIP tab says so and won't host or join a room, and an invite to a room
+from an older Portside opens the tab instead of joining. It comes back once
+TailCat can carry UDP itself (`AVAILABLE` in `src/voip/mod.rs`). How rooms
+work, for then:
 - *Host a room* (you get a `kitty:voip:` code) or paste a code to *Join a room*.
   You show up under the name you picked when the app opened.
 - Each room has a text channel and a voice channel. **Join voice**, then
@@ -258,7 +264,7 @@ their own.
 - **Network permission** (bottom bar): if Windows' "allow on your network?"
   question for TailCat was cancelled or missed, Windows blocks direct
   connections and never asks again by itself. This makes Windows forget its
-  answer for Portside and its TailCat programs (after an administrator's
+  answer for Portside and its TailCat (after an administrator's
   OK), so it asks again when you reconnect. Press **Allow**. Portside checks every 30 seconds through the tunnel,
 and when the other side stops sharing, closes the port or ends the room, your
 side disconnects by itself and says so. Downloads show their speed.
@@ -270,8 +276,8 @@ Portside asks you whether to allow it, showing its program file. Once allowed,
 it can see the hub you're in and who's in it, your voice channel and who's
 talking, show "Playing *your game*" next to your name, send messages to the
 same game on friends' PCs, and **host or join multiplayer sessions over UDP or
-TCP**: each session gets its own encrypted tunnel (the VOIP helper's, the same
-as voice), whose address only goes to the people in your hub. The game only
+TCP**: each session gets its own encrypted tunnel (the official TailCat, its
+UDP carried inside TCP), whose address only goes to the people in your hub. The game only
 ever talks to 127.0.0.1. See [docs/game-api.md](docs/game-api.md) and the
 example client in `examples/game-api/`.
 
@@ -282,35 +288,55 @@ on (invites through a hub travel inside its encrypted tunnel, not through
 Discord). Stopping a
 share kills its code for good, and the next start gets a new one.
 
+## If Windows Security removes TailCat
+
+TailCat's Windows builds aren't Authenticode-signed (Tailscale, who make
+TailCat, don't sign them), and Microsoft Defender has been flagging the
+official TailCat 0.8.0 as `Trojan:Win32/Kepavll!rfn` and removing it, which
+Tailscale calls a false positive
+([tailcat#205](https://github.com/tailscale/tailcat/issues/205)). Portside
+runs only that exact official file (it checks the SHA-256),
+so when Windows takes it away, Portside says so instead of failing with a
+bare error: open **Windows Security → Virus & threat protection → Protection
+history**, pick the TailCat entry and choose **Restore** or **Allow on
+device**, then connect again.
+
+What clears it for everyone is Microsoft removing the detection: the
+publisher reports it at
+[microsoft.com/wdsi/filesubmission](https://www.microsoft.com/en-us/wdsi/filesubmission)
+(as a software developer, "incorrectly detected"), with `tailcat.exe` from
+TailCat's release and `KittyConnect.exe`.
+
 ## Portable
 
-- Two TailCat programs are embedded in the exe and unpacked to `data\bin\` on
-  first use:
-  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
-    TailCat's security updates by bumping one version. On Windows it's **the
-    official build** (hash-pinned). TailCat publishes no macOS build, so on a
-    Mac it's built from TailCat's source at the same version, with the official
-    build tags and flags, the way Homebrew builds it
-    (`tools/build-tailcat-macos.sh`).
-  - **`kc-voip`**, for VOIP rooms only. It's built from `voip-helper\` on the
-    TailCat *library*, the same version 0.8.0, and takes the same `serve` and
-    `forward` commands. The difference is that it carries UDP as well as TCP
-    on the room's port, which voice and screen share need; the official
-    command line only forwards TCP. It's built with the same Go build tags as
-    the official binaries, listens only on `127.0.0.1`, always uses a new key,
-    the WireGuard pre-shared key and TailCat's hybrid post-quantum
-    (ML-KEM-768) handshake, and has no other options. It joins only room and
-    game codes that use the hybrid handshake, so a code from an older
-    Portside is refused with a note to update. When the
-    official tailcat can serve UDP itself, rooms can go back to it and
-    `voip-helper\` can be deleted.
-- Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
+- **TailCat 0.8.0** is embedded in the exe and unpacked to `data\bin\` on
+  first use, and every feature runs it: the Hub, File Share, Port Forward,
+  Mounts, game sessions and (once they're back) voice rooms, so they all get TailCat's security
+  updates by bumping one version. On Windows it's **the official
+  `tailcat.exe`** from TailCat's release, pinned by its SHA-256: the build
+  refuses any other file, and before each run Portside checks that the
+  unpacked copy is still exactly that file. TailCat publishes no macOS build,
+  so on a Mac it's built from TailCat's source at the same version, with the
+  official build tags and flags, the way Homebrew builds it
+  (`tools/build-tailcat-macos.sh`).
+- **UDP travels inside TCP.** Voice, screen share and games need UDP, and
+  the official command line forwards only TCP. So Portside carries their UDP
+  inside TCP connections through the same tunnel (`src/bridge.rs`), on a port of its own inside it
+  (1023, which no room or game can have). Rooms and games still send and get
+  plain UDP datagrams on `127.0.0.1`, and each sender still has its own
+  address at the far end. The cost is that between PCs a lost packet holds
+  up the ones behind it until it's resent, where plain UDP would only lose
+  that one: on a direct connection that's rare, on a poor one voice can
+  stutter. That's why VOIP is temporarily unavailable; game sessions still
+  use the bridge. Until 0.19 rooms and games ran `kc-voip`, a helper built on
+  TailCat's library that carried UDP as UDP; it's gone, and the copies older
+  versions unpacked are deleted when Portside starts.
+- It reaches TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
   or `ALL_PROXY`, or Windows' own proxy settings), as TailCat does since 0.8.0,
-  so they work behind a proxy too. The proxy only sees the relay connection,
+  so it works behind a proxy too. The proxy only sees the relay connection,
   and everything in it is WireGuard-encrypted.
-- Each has its own home and config folder, `data\tailcat-home\` and
-  `data\voip-home\`, so no keys or settings go into your user profile, and the
-  two never share any.
+- It has its own home and config folder, `data\tailcat-home\`, so no keys or
+  settings go into your user profile.
 - The WebView2 profile lives in `data\webview\`.
 - Every TailCat process is tied to a Windows job object, so they all close when
   Portside does, even if it crashes. macOS has no job objects, so a small
@@ -399,17 +425,22 @@ runtime into a `WebView2\` folder beside the exe.
   and requests files by id. Only files you added can be fetched. Received names
   are cleaned so they can't escape the save folder.
 - **VOIP**: the host runs a room server on `127.0.0.1`, TCP and UDP on the
-  same port, exposed with `kc-voip serve`; members connect through
-  `kc-voip forward`, and the host over loopback.
+  same port, exposed with the official `tailcat serve --hybrid --key=new
+  <port>,1023:127.0.0.1:<bridge>` (the room's TCP, and the bridge for its
+  UDP); members connect through `tailcat forward <code> <local>:<port>
+  0:1023`, with the bridge taking UDP on that same local port, and the host
+  over loopback. Room protocol 4 (0.19): a member on 3 (0.6 to 0.18, voice
+  through the old helper) still gets chat, and is told voice needs 0.19 on
+  both sides; a room on 3 tells a 0.19 member the same about its host.
   - **TCP** carries names, chat, the member list, host controls and the
     30-second check on one connection, and attachments on a second one, so a
     download never queues in front of a chat message.
   - **UDP** carries voice and screen video, inside the same WireGuard tunnel.
-    TCP delivers in order, so one lost packet holds up everything behind it
-    until it's resent; over UDP a lost packet costs only itself. There is no
-    TCP fallback for voice or video: the UDP goes through the same tunnel as
-    the TCP, so when the room's chat works, so does this. If it doesn't
-    connect, the voice panel says so, and chat keeps working.
+    On each PC it's plain UDP on `127.0.0.1`, so a late packet never holds
+    up the room's own sockets; between PCs the bridge carries it inside TCP
+    (see Portable). It goes through the same tunnel as the TCP, so when the
+    room's chat works, so does this. If it doesn't connect, the voice panel
+    says so, and chat keeps working.
   - Each member registers their UDP socket with the room using a key from
     their welcome message, and keeps it registered every 5 seconds (which also
     keeps the tunnel's UDP flow open). The room ignores UDP from anywhere else.
@@ -427,8 +458,8 @@ runtime into a `WebView2\` folder beside the exe.
     jitter buffer puts packets back in order, and a lost one is rebuilt from
     the next packet's FEC copy or concealed.
   - Screen video (H.264 from the app's own encoder; WebCodecs in the page for
-    the basic picker) is cut into pieces that fit
-    TailCat's 1232-byte UDP limit and paced out at about 2.5 times the
+    the basic picker) is cut into pieces of at most 1232 bytes (TailCat's UDP
+    limit, from when it went as UDP between PCs) and paced out at about 2.5 times the
     bitrate, so a big key frame never goes in one burst, and voice is always
     sent ahead of video. It goes only to members watching that share. The room
     keeps the last second of each share; a watcher asks again for missing
@@ -476,7 +507,7 @@ runtime into a `WebView2\` folder beside the exe.
   pre-shared key for every share, port, room and hub. Both ends insist on
   the pre-shared key: the official TailCat is told `--psk=true` when it
   serves (so a saved hub key without one stops it rather than quietly
-  serving without), and KittyConnect and `kc-voip` refuse to join a code
+  serving without), and Portside refuses to join a code
   whose address has none, which TailCat itself would still accept from its
   0.5.0 and earlier. File shares, ports and mounts (like rooms and game
   sessions) also use TailCat's hybrid post-quantum handshake (ML-KEM-768
@@ -512,35 +543,37 @@ runtime into a `WebView2\` folder beside the exe.
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-It needs [Rust](https://rustup.rs) and [Go](https://go.dev/dl/). It downloads
-and verifies the official TailCat into `vendor\` if it's missing, builds the
-VOIP helper (`kc-voip.exe`, with the licenses of everything in it) from
-`voip-helper\` with `tools\build-voip-helper.ps1`, then builds
+It needs [Rust](https://rustup.rs). It downloads the official TailCat into
+`vendor\` if it's missing and checks it (the zip's SHA-256 from TailCat's
+release, and the `tailcat.exe` in it against `OFFICIAL_SHA256` in
+`src\tailcat.rs`, which `build.rs` checks again), then builds
 `dist\KittyConnect\` and `dist\KittyConnect-windows-x64.zip`. `cargo test` runs
-the unit tests; `go test ./...` in `voip-helper\` runs the helper's, including
-a real tunnel through a local relay.
+the unit tests.
 
 **macOS**: `./build-macos.sh` (this Mac's chip) or `./build-macos.sh
 universal` (Apple Silicon and Intel in one app). It needs Rust, Go and Xcode's
-command line tools (`xcode-select --install`). It builds both TailCat programs
-from source with `tools/build-tailcat-macos.sh`, the app, and
+command line tools (`xcode-select --install`). It builds TailCat from source
+with `tools/build-tailcat-macos.sh`, the app, and
 `dist/KittyConnect/` (KittyConnect.app, `Start KittyConnect.command`,
 licenses) with `dist/KittyConnect-macos.zip` and a `.dmg`. The Mac icon is
 `assets/KittyConnect.icns`, drawn by `tools/make-icns.py` (the same cat as
 `src/icon.rs`).
 
-To move to a newer TailCat, change the version and hash in
-`tools\fetch-tailcat.ps1`, `VERSION` in `src\tailcat.rs`, and run
+To move to a newer TailCat, change the version and the zip's hash in
+`tools\fetch-tailcat.ps1`, `VERSION` and `OFFICIAL_SHA256` (the hash of the
+`tailcat.exe` in that zip) in `src\tailcat.rs`, and run
 `go get github.com/tailscale/tailcat@v<version>` then `go mod tidy` in
-`voip-helper\`. The build refuses to run if the three disagree.
+`tools\tailcat\` (the module that pins TailCat's source for the Mac build and
+the encryption check). The build refuses to run if they disagree.
 
 ### Encryption check
 
 `tools/encryption-check/run.sh` (Linux, as root) runs two copies of the app, a
-host and a friend, through real tunnels: the official TailCat for the Hub,
-File Share, Port Forward (and a wrong port) and Mounts, and the VOIP helper
-for a room (chat, an attachment, voice, screen video and its sound) and a
-game API session (UDP, TCP, a message and an activity through the hub). It
+host and a friend, through real tunnels, all of them the official TailCat
+(built from its source for Linux): the Hub, File Share, Port Forward (and a
+wrong port), Mounts, a room (chat, an attachment, and voice, screen video and
+its sound through the bridge) and a game API session (UDP through the bridge,
+TCP, a message and an activity through the hub). It
 also opens a Minecraft port, announces a LAN world on the host and waits for
 it to reach the friend's Minecraft. It uses the app's own code for each
 (`src/e2e.rs`) and sends random markers through all of it, while every
@@ -572,5 +605,6 @@ for new versions. [`check.yml`](.github/workflows/check.yml) builds and tests
 both on every push to a work branch, and keeps the Mac app as a download.
 
 TailCat is © Tailscale Inc & contributors, BSD 3-Clause (`TAILCAT-LICENSE`).
-The licenses of everything compiled into `kc-voip` (TailCat, Tailscale,
-WireGuard, gVisor, Go and the rest) ship in `licenses\kc-voip\`.
+On a Mac, where TailCat is built from source, the licenses of everything
+compiled into it (TailCat, Tailscale, WireGuard, gVisor, Go and the rest) ship
+in `licenses/tailcat/`.
