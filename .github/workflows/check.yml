@@ -30,6 +30,15 @@ jobs:
         shell: pwsh
         run: ./tools/fetch-tailcat.ps1
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: voip-helper/go.mod
+          cache-dependency-path: voip-helper/go.sum
+
+      - name: Build the VOIP helper
+        shell: pwsh
+        run: ./tools/build-voip-helper.ps1
+
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
@@ -51,6 +60,7 @@ jobs:
           Copy-Item 'Start KittyConnect.bat' $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE "$dir/licenses/"
           Copy-Item vendor/TAILCAT-LICENSE "$dir/licenses/TailCat-LICENSE.txt"
+          Copy-Item -Recurse vendor/kc-voip-licenses "$dir/licenses/kc-voip"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -67,14 +77,16 @@ jobs:
 
       - uses: actions/setup-go@v5
         with:
-          go-version-file: tools/tailcat/go.mod
-          cache-dependency-path: tools/tailcat/go.sum
+          go-version-file: voip-helper/go.mod
+          cache-dependency-path: voip-helper/go.sum
 
-      - name: Check the TailCat pin and the test relay
-        working-directory: tools/tailcat
-        run: go vet ./...
+      - name: Test the VOIP helper
+        working-directory: voip-helper
+        run: |
+          go vet ./...
+          go test ./...
 
-      - name: Build TailCat for macOS
+      - name: Build both TailCat programs for macOS
         run: ./tools/build-tailcat-macos.sh universal
 
       - uses: dtolnay/rust-toolchain@stable
@@ -109,11 +121,13 @@ jobs:
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --deep --strict "$app"
           lipo -archs "$app/Contents/MacOS/KittyConnect"
-          # The TailCat it embeds, for both chips, signed.
-          b=vendor/macos/tailcat
-          lipo -archs "$b"
-          codesign --verify "$b"
-          "$b" --version || true
+          # Both TailCat programs it embeds, for both chips, signed.
+          for b in vendor/macos/tailcat vendor/macos/kc-voip; do
+            lipo -archs "$b"
+            codesign --verify "$b"
+            "$b" --help >/dev/null 2>&1 || "$b" help >/dev/null 2>&1 || true
+          done
+          vendor/macos/tailcat --version || true
 
       - uses: actions/upload-artifact@v4
         with:

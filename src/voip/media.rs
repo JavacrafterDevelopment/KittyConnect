@@ -5,14 +5,11 @@
 //! packet costs only itself rather than holding up everything behind it (TCP
 //! delivers in order, so one loss stalls the stream until it's resent). There
 //! is no TCP fallback: the UDP travels through the same WireGuard tunnel as the
-//! TCP, so if the room's TCP works, so does this. (Since 0.19 the official
-//! TailCat carries it, inside TCP, through `bridge`: the datagrams here don't
-//! change, but between PCs a loss can hold up the ones behind it after all.)
-//! Every socket here is on 127.0.0.1.
+//! TCP (via `kc-voip`, see `tailcat.rs`), so if the room's TCP works, so does
+//! this. Every socket here is on 127.0.0.1.
 //!
 //! Each member has one UDP socket, connected to the room's port (the host's
-//! over loopback, everyone else's to the local end of their tunnel, where
-//! the bridge takes it).
+//! over loopback, everyone else's to the local end of their `kc-voip forward`).
 //! Datagrams, at most [`MAX_DATAGRAM`] bytes (TailCat's limit):
 //!
 //! ```text

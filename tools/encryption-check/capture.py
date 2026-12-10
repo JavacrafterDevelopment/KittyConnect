@@ -10,7 +10,7 @@
   capture.py check <capture.pickle> <e2e-report.json> <relay-derp-port> <label>
       Sorts the packets into
         - tunnel: anything to or from a TailCat program's network socket
-          (the WireGuard UDP socket each tailcat binds on all
+          (the WireGuard UDP socket each tailcat/kc-voip binds on all
           addresses) or the relay. This is what leaves a real PC.
           Everything in it must be WireGuard, disco (TailCat's path
           finding, NaCl-encrypted), STUN, or TailCat's "meow" introduction
@@ -38,7 +38,7 @@ import threading
 import time
 from collections import Counter, defaultdict
 
-TUNNEL_PROGRAMS = {"tailcat"}
+TUNNEL_PROGRAMS = {"tailcat", "kc-voip"}
 DISCO_MAGIC = "TS\U0001f4ac".encode()  # 'TS' + speech balloon, 6 bytes
 DERP_MAGIC = "DERP\U0001f511".encode()
 

@@ -14,8 +14,8 @@
 //! What comes out ([`Out`]) is H.264 (Annex B, the same stream the page's
 //! decoder already takes) and stereo Opus. Nothing here touches the network:
 //! `voip` sends it all on the room's UDP socket, which only ever talks to
-//! 127.0.0.1 — the bridge and the official TailCat carry it from there
-//! inside the encrypted tunnel (see `bridge`).
+//! 127.0.0.1 — `kc-voip`, the TailCat helper with UDP, carries it from there
+//! inside the encrypted tunnel.
 
 pub mod h264;
 
@@ -494,8 +494,8 @@ mod tests {
     use std::sync::Mutex;
 
     /// The tunnel rule: capture never touches the network. Its frames and
-    /// sound only leave through `voip`'s room socket on 127.0.0.1, which the
-    /// bridge carries inside the encrypted TailCat tunnel.
+    /// sound only leave through `voip`'s room socket on 127.0.0.1, which
+    /// kc-voip carries inside the encrypted TailCat tunnel.
     #[test]
     fn capture_has_no_network_code() {
         let sources = [

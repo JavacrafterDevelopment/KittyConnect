@@ -18,12 +18,11 @@ It's on by default (each game still has to be allowed by you the first time). Tu
   program file it was given to. Remove a program in Settings any time.
 - A web page can't use it: browsers can't open a plain connection like this,
   and anything that isn't the API's JSON is closed at once.
-- Game traffic between friends goes through a tunnel of its own: the
-  official TailCat, WireGuard-encrypted end to end, with a new key for every
-  session. TailCat forwards TCP only, so Portside carries
-  your game's UDP inside TCP through that same tunnel (since 0.19): your game
-  still sends and gets plain UDP datagrams, but between PCs one that's lost
-  can delay the ones behind it rather than vanish. Its address goes only to the
+- Game traffic between friends goes through a tunnel of its own: `kc-voip`,
+  Portside's second copy of TailCat 0.8.0, the one that carries UDP as well
+  as TCP, with TailCat's hybrid post-quantum handshake. It's
+  WireGuard-encrypted end to end, with a new key for every session, the same
+  as voice. Its address goes only to the
   people in your hub, through the hub's own encrypted tunnel. Your game only
   ever sends to and listens on 127.0.0.1.
 
@@ -84,10 +83,10 @@ and `joinSession` wait for a tunnel), and events can come between them.
 | `setActivity` | `text` (up to 60 characters) | `{}`: shows "Playing *name* · *text*" next to you in the hub |
 | `clearActivity` | | `{}` |
 | `sendMessage` | `data` (any JSON, up to 16 KB), `to` (member ids; leave out for everyone) | `{}` |
-| `hostSession` | `port`, `title`, `info` (any JSON, up to 2 KB) | `{"sid":"u1a2b3c4d","port":7777}` once the tunnel is up |
+| `hostSession` | `port`, `title`, `info` (any JSON, up to 2 KB) | `{"sid":"1a2b3c4d","port":7777}` once the tunnel is up |
 | `updateSession` | `sid`, and `title` and/or `info` | `{}` |
 | `stopSession` | `sid` | `{}` |
-| `joinSession` | `session` (a session's `id`) | `{"id":"1:u1a2b3c4d","port":51234}` once it's listening |
+| `joinSession` | `session` (a session's `id`) | `{"id":"1:1a2b3c4d","port":51234}` once it's listening |
 | `leaveSession` | `session` | `{}` |
 
 The hub:
@@ -112,20 +111,14 @@ Voice:
 
 (Voice member ids are the room's, not the hub's.)
 
-VOIP is temporarily unavailable in Portside 0.19 (voice would only reach the
-other PC as UDP inside TCP), so for now `getVoice` is `null`, `inVoice` is
-false, and no `voice` or `speaking` events come.
-
 A session:
 
 ```json
-{"id":"2:u1a2b3c4d","sid":"u1a2b3c4d","title":"Jo's lobby","info":{"map":"moon","players":1},
+{"id":"2:1a2b3c4d","sid":"1a2b3c4d","title":"Jo's lobby","info":{"map":"moon","players":1},
  "host":{"id":2,"name":"Jo"},"mine":false}
 ```
 
-Treat `id` and `sid` as opaque strings. A session hosted by a Portside older
-than 0.19 still shows up, but `joinSession` refuses it with an error saying
-the host should update: its UDP went through a helper Portside no longer runs.
+Treat `id` and `sid` as opaque strings.
 
 ## Events
 
@@ -164,11 +157,16 @@ the API (or Portside closing).
 **Joining.**
 
 ```json
-{"id":6,"cmd":"joinSession","session":"1:u1a2b3c4d"}
+{"id":6,"cmd":"joinSession","session":"1:1a2b3c4d"}
 ```
 
 The reply has a `port` on this PC. Send UDP to `127.0.0.1:<port>`, or
 connect TCP to it, exactly as if the host's server were on this PC.
+
+A session hosted by Portside 0.19 (its id after the colon starts with `u`)
+can't be joined: 0.19 carried game UDP inside TCP through the official
+TailCat, which 0.20 doesn't do. The reply is an error asking the host to
+update.
 
 Things to know:
 

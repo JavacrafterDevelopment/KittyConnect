@@ -2,10 +2,9 @@
 //! with; the host can add more and move people between them), screen shares,
 //! file attachments, and the list of who's here. It listens on
 //! 127.0.0.1 only, TCP and UDP on the same port; friends reach it through
-//! the official `tailcat serve` (TCP) and the bridge beside it (UDP, see
-//! [`crate::bridge`]), so every byte between members crosses the encrypted
-//! tunnel. The host joins their own room over loopback, which never leaves
-//! the PC.
+//! `kc-voip serve` (TailCat), so every byte between members crosses the
+//! encrypted tunnel. The host joins their own room over loopback, which never
+//! leaves the PC.
 //!
 //! TCP carries names, chat, control and attachments (see `wire`). Voice and
 //! screen video are UDP datagrams only (see `media`), from members who have
@@ -47,18 +46,8 @@ const QUEUE: usize = 512;
 const FILES_QUEUE: usize = 64;
 /// A sharer is asked for a key frame at most this often because of drops.
 const KEY_RETRY: Duration = Duration::from_secs(1);
-/// The room protocol version: 3, voice and video over UDP (0.6 on); 4, that
-/// UDP through Portside's bridge on the official TailCat (0.19 on), where
-/// 3 went through the old `kc-voip` helper.
-pub const PROTOCOL: u64 = 4;
-/// The oldest members may speak. A member on 3 gets the room's chat and
-/// attachments (TCP crosses the official TailCat the same way it always
-/// did) but not its voice or screen video, and is told why.
-pub const OLDEST: u64 = 3;
-/// What a member on [`OLDEST`] is told.
-pub const OLD_VOICE_NOTE: &str = "Voice and screen share need Portside 0.19 or newer on both sides now (it connects through the official TailCat). Chat still works. Update Portside (the Launcher can do it) and join again.";
-/// What we say in a room whose host is on [`OLDEST`].
-pub const OLD_HOST_NOTE: &str = "The host has an older Portside, so voice and screen share won't connect (they need 0.19 or newer on both sides now). Chat still works. Ask the host to update Portside (the Launcher can do it) and open the room again.";
+/// The room protocol version members must speak (3: voice and video over UDP).
+pub const PROTOCOL: u64 = 3;
 /// How much of each screen share the room keeps, to resend missed pieces.
 const VIDEO_KEEP: Duration = Duration::from_secs(1);
 const VIDEO_KEEP_BYTES: usize = 8 * 1024 * 1024;
@@ -230,7 +219,16 @@ pub fn is_image(name: &str) -> bool {
 
 /// A TCP listener and a UDP socket on the same 127.0.0.1 port.
 pub fn bind_pair() -> Result<(TcpListener, UdpSocket), String> {
-    crate::bridge::pair().map_err(|e| format!("Couldn't open the room for voice: {e}"))
+    let mut last = String::new();
+    for _ in 0..20 {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Couldn't open the room: {e}"))?;
+        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
+            Ok(udp) => return Ok((listener, udp)),
+            Err(e) => last = e.to_string(),
+        }
+    }
+    Err(format!("Couldn't open the room for voice: {last}"))
 }
 
 impl RoomServer {
@@ -619,8 +617,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
         return;
     }
     // Voice and video moved to UDP in protocol 3; older versions send them on TCP.
-    let v = hello["v"].as_u64().unwrap_or(1);
-    if v < OLDEST {
+    if hello["v"].as_u64().unwrap_or(1) < PROTOCOL {
         let bye = json!({ "t": "closed", "reason": "This room needs Portside (KittyConnect) 0.6 or newer. Update it (the Launcher can do it) and join again." });
         let _ = reader.write_all(&wire::json(&bye));
         return;
@@ -672,11 +669,6 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
         // "udp": voice and video go as UDP datagrams to this port.
         let welcome = json!({ "t": "welcome", "you": id, "name": name, "room": r.name, "history": r.history, "host": host, "key": key, "udp": true, "v": PROTOCOL });
         send(&tx, wire::json(&welcome));
-        // Their voice can't reach this room: it goes to a helper this
-        // version doesn't run.
-        if v < PROTOCOL {
-            send(&tx, wire::json(&json!({ "t": "notice", "text": OLD_VOICE_NOTE })));
-        }
         for m in r.members.iter().filter(|m| m.screen.is_some()) {
             if let Some(img) = &m.thumb {
                 send(&tx, wire::json(&json!({ "t": "thumb", "id": m.id, "img": img })));

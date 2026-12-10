@@ -14,8 +14,8 @@
 //! opened elsewhere in the app: a voice room, a file share, ports, a game
 //! server or a shared folder. The invite carries that thing's code, so nobody
 //! copies and pastes it; the room or folder itself still connects the way it
-//! always does (through the official TailCat, like everything else). Nothing
-//! is joined until the person invited presses Join.
+//! always does (a voice room through the VOIP helper, the rest through the
+//! official TailCat). Nothing is joined until the person invited presses Join.
 //!
 //! A hub is temporary (a new key every time, like everything else), or
 //! saved for up to 13 weeks (see [`crate::hubstore`]): then each person who
@@ -54,8 +54,7 @@
 //!   → {"op":"session","sid":"a1b2","app":"my-game","title":"Kit's lobby","port":7777,"addr":"tc…","info":{…}}
 //!   → {"op":"unsession","sid":"a1b2"}
 //!   ← {"op":"sessions","list":[{"from":1,"name":"Kit","sid":…,"app":…,"title":…,"port":…,"addr":…,"info":…}]}
-//!     (the session's own tunnel, the official TailCat's: TCP, and UDP through
-//!     the bridge; sids from 0.19 start with "u", see api::BRIDGED)
+//!     (the session's own tunnel, from the VOIP helper: UDP and TCP)
 //!   → {"op":"app","app":"my-game","to":[3],"data":{…}}   ([] for everyone)
 //!   ← {"op":"app","from":1,"name":"Kit","app":"my-game","data":{…}}
 //!   → {"op":"activity","app":"My Game","text":"In a lobby"}   (no app: cleared;

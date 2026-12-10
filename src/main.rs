@@ -6,7 +6,6 @@
 mod api;
 mod app;
 mod beacon;
-mod bridge;
 // Native screen share; only built for Windows and macOS.
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod capture;
@@ -1343,9 +1342,6 @@ impl App {
                     let _ = proxy.send_event(UserEvent::Firewall(firewall::reset()));
                 });
             }
-            // VOIP is temporarily unavailable (see voip::AVAILABLE): no room
-            // opens, and the tab says why.
-            "voip.host" | "voip.join" if !voip::AVAILABLE => self.set_status("VOIP is temporarily unavailable", "idle"),
             "voip.host" => {
                 self.voip.host(&s("room"), &self.name, &self.proxy);
                 self.set_status("Opening your room…", "busy");

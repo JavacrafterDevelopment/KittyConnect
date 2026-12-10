@@ -44,12 +44,6 @@ impl App {
     /// would. Returns the tab (and Port Forward view) to show, where any error lands.
     pub(crate) fn join_invite(&mut self, a: &hub::Accepted) -> (&'static str, &'static str) {
         match a.kind {
-            // An invite to a room from an older Portside: VOIP is temporarily
-            // unavailable, so it opens the tab, which says why, and joins nothing.
-            "voip" if !voip::AVAILABLE => {
-                self.set_status("VOIP is temporarily unavailable", "idle");
-                ("voip", "")
-            }
             "voip" => {
                 if self.voip.is_on() {
                     self.voip.leave();
@@ -123,8 +117,8 @@ impl App {
 
     /// Every connection open anywhere in the app, for the Hub tab: what it
     /// is, who's on it, and how each is connected (direct or relay). Every
-    /// one goes through the official TailCat (voice rooms' UDP too, inside
-    /// it: see [`crate::bridge`]).
+    /// one goes through a TailCat tunnel: the official TailCat, or for voice
+    /// rooms `kc-voip`, the second copy of TailCat that carries UDP.
     pub(crate) fn connections(&self) -> Value {
         let mut rows = Vec::new();
         let person = |m: &Value, drop: Option<String>| json!({ "name": m["name"], "path": m["path"], "rtt": m["rtt"], "drop": drop });
@@ -195,7 +189,7 @@ impl App {
             let room = v["room"].as_str().filter(|r| !r.is_empty()).unwrap_or("Voice room");
             rows.push(json!({
                 "id": "voip", "section": "VOIP", "title": room, "role": if host { "Hosting" } else { "Joined" },
-                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "official", "dropLabel": "Leave",
+                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "voip", "dropLabel": "Leave",
             }));
         }
         json!(rows)

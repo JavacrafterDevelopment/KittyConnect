@@ -8,11 +8,11 @@
 //! An allowed game can see the hub you're in (who's in it, what they're
 //! playing), the hubs saved on this PC and your voice channel, say what
 //! you're playing, send small messages to the same game on friends' PCs, and
-//! host or join a game session: its own tunnel, made with the official
-//! TailCat (TCP, and UDP through Portside's bridge, see [`crate::bridge`])
-//! and handed only to the hub, so a game's UDP and TCP traffic between
-//! friends goes inside an encrypted WireGuard tunnel like everything else in
-//! Portside. The game itself only ever talks to 127.0.0.1.
+//! host or join a game session: its own tunnel, made with the VOIP helper
+//! (the TailCat copy that carries UDP as well as TCP) and handed only to the
+//! hub, so a game's UDP and TCP traffic between friends goes inside an
+//! encrypted WireGuard tunnel like everything else in Portside. The game
+//! itself only ever talks to 127.0.0.1.
 //!
 //! One JSON object per line, each way. See docs/game-api.md.
 //!
@@ -33,7 +33,6 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tao::event_loop::EventLoopProxy;
 
-use crate::bridge;
 use crate::hub::clean;
 use crate::tailcat::{self, Link, Proc, Role, TcEvent};
 use crate::{Log, UserEvent};
@@ -163,14 +162,22 @@ impl Conn {
     }
 }
 
-/// Starts the sid of every session hosted through the bridge (0.19 on), so
-/// a joiner can tell one from an older Portside's, whose UDP went through
-/// the old `kc-voip` helper and can't be reached any more. The hub passes
-/// sessions on field by field, even an older hub, and keeps the sid as it is.
-pub const BRIDGED: &str = "u";
+/// How Portside 0.19 started the sid of every session it hosted. It ran
+/// sessions on the official TailCat with their UDP inside TCP, through a
+/// bridge later versions don't have, so their UDP can't be reached from
+/// here. Sessions hosted on `kc-voip` (0.18, and 0.20 on) have plain hex
+/// sids, which never start with this.
+pub const BRIDGED_019: &str = "u";
 
-/// A session a game on this PC hosts: the official `tailcat serve` on the
-/// game's port, and the bridge to its UDP.
+/// A new session's sid: 8 hex digits, never [`BRIDGED_019`]'s.
+pub fn new_sid() -> String {
+    format!("{:08x}", crate::peers::new_id() as u32)
+}
+
+/// What a game is told when it tries to join a 0.19 session.
+pub const BRIDGED_HOST: &str = "That session's host has Portside 0.19, which sent game UDP a way this version doesn't. Ask them to update Portside to 0.20 or newer (the Launcher can do it) and host again.";
+
+/// A session a game on this PC hosts: `kc-voip serve` on the game's port.
 pub struct Hosted {
     pub sid: String,
     conn: u64,
@@ -179,8 +186,6 @@ pub struct Hosted {
     pub info: Value,
     pub port: u16,
     proc: Option<Proc>,
-    /// Held for as long as the session: dropping it closes the bridge.
-    _bridge: Option<bridge::Host>,
     pub addr: Option<String>,
     /// The request waiting for the tunnel to be up.
     pending: Option<Value>,
@@ -188,8 +193,8 @@ pub struct Hosted {
     log: Log,
 }
 
-/// A session a game on this PC joined: the official `tailcat forward` to its
-/// host (TCP) and the bridge (UDP), on one port of this PC for the game to use.
+/// A session a game on this PC joined: `kc-voip forward` to its host, on a
+/// port of this PC for the game to use.
 pub struct Joined {
     /// "<host's member id>:<sid>"
     pub id: String,
@@ -199,15 +204,11 @@ pub struct Joined {
     pub host: String,
     pub local: u16,
     proc: Option<Proc>,
-    bridge: Option<bridge::Join>,
     pub ready: bool,
     pending: Option<Value>,
     pub link: Link,
     log: Log,
 }
-
-/// A session from an older Portside, whose UDP can't be reached any more.
-pub const OLD_HOST: &str = "That session's host has an older Portside: its game traffic went through a helper Portside no longer runs. Ask them to update Portside to 0.19 or newer (the Launcher can do it) and host again.";
 
 /// A session in the hub, as a game joins it.
 pub struct Target {
@@ -519,8 +520,8 @@ impl Api {
             .collect()
     }
 
-    /// Hosts a session: TailCat serves the game's port (TCP, on 127.0.0.1)
-    /// through a new tunnel, and the bridge its UDP. The reply waits for it.
+    /// Hosts a session: the VOIP helper serves the game's port (TCP and
+    /// UDP, on 127.0.0.1) through a new tunnel. The reply waits for it.
     pub fn host(&mut self, conn: u64, req: &Value, app: &str, proxy: &EventLoopProxy<UserEvent>) {
         let id = &req["id"];
         let Some(port) = req["port"].as_u64().filter(|p| (1024..=65535).contains(p)).map(|p| p as u16) else {
@@ -539,16 +540,12 @@ impl Api {
         if info.to_string().len() > MAX_INFO {
             return self.reply(conn, err(id, format!("info must be at most {MAX_INFO} bytes of JSON.")));
         }
-        let bridge = match bridge::Host::start(port) {
-            Ok(b) => b,
-            Err(e) => return self.reply(conn, err(id, format!("Couldn't open the session for UDP: {e}"))),
-        };
-        let args = vec!["serve".into(), "--key=new".into(), bridge.serve_spec()];
+        let args = vec!["serve".into(), "--key=new".into(), port.to_string()];
         let proc = match tailcat::spawn(Role::GameHost, &args, proxy) {
             Ok(p) => p,
             Err(e) => return self.reply(conn, err(id, e)),
         };
-        let sid = format!("{BRIDGED}{:08x}", crate::peers::new_id() as u32);
+        let sid = new_sid();
         self.hosted.push(Hosted {
             sid,
             conn,
@@ -557,7 +554,6 @@ impl Api {
             info,
             port,
             proc: Some(proc),
-            _bridge: Some(bridge),
             addr: None,
             pending: Some(id.clone()),
             link: Link::default(),
@@ -592,9 +588,8 @@ impl Api {
         self.reply(conn, r);
     }
 
-    /// Joins a session in the hub: TailCat forwards a port of this PC (TCP,
-    /// 127.0.0.1) to the host's game through its tunnel, and the bridge takes
-    /// UDP on the same port.
+    /// Joins a session in the hub: the VOIP helper forwards a port of this
+    /// PC (TCP and UDP, 127.0.0.1) to the host's game through its tunnel.
     pub fn join(&mut self, conn: u64, req: &Value, t: Target, proxy: &EventLoopProxy<UserEvent>) {
         let id = &req["id"];
         if let Some(j) = self.joined.iter().find(|j| j.conn == conn && j.id == t.id) {
@@ -604,15 +599,14 @@ impl Api {
         if self.joined.iter().filter(|j| j.conn == conn).count() >= MAX_JOINED {
             return self.reply(conn, err(id, format!("One program can join {MAX_JOINED} sessions at once.")));
         }
-        if !t.id.split_once(':').is_some_and(|(_, sid)| sid.starts_with(BRIDGED)) {
-            return self.reply(conn, err(id, OLD_HOST));
+        if t.id.split_once(':').is_some_and(|(_, sid)| sid.starts_with(BRIDGED_019)) {
+            return self.reply(conn, err(id, BRIDGED_HOST));
         }
-        // One port for both: TailCat listens for TCP there, the bridge keeps the UDP.
-        let (local, udp) = match bridge::pair().and_then(|(t, u)| Ok((t.local_addr()?.port(), u))) {
+        let local = match crate::free_port() {
             Ok(p) => p,
-            Err(e) => return self.reply(conn, err(id, format!("Couldn't find a free local port: {e}"))),
+            Err(e) => return self.reply(conn, err(id, e)),
         };
-        let args = vec!["forward".into(), t.addr.clone(), format!("{local}:{}", t.port), format!("0:{}", bridge::TUNNEL_PORT)];
+        let args = vec!["forward".into(), t.addr.clone(), format!("{local}:{}", t.port)];
         let proc = match tailcat::spawn(Role::GameJoin, &args, proxy) {
             Ok(p) => p,
             Err(e) => return self.reply(conn, err(id, e)),
@@ -625,7 +619,6 @@ impl Api {
             host: t.host,
             local,
             proc: Some(proc),
-            bridge: Some(bridge::Join::start(udp)),
             ready: false,
             pending: Some(id.clone()),
             link: Link::default(),
@@ -678,12 +671,8 @@ impl Api {
                 let j = &mut self.joined[i];
                 match ev {
                     TcEvent::Line(line) => {
-                        // TailCat is listening for the bridge too (after the
-                        // game's own port): the game can start sending.
-                        if let (Some(p), Some(b)) = (bridge::forwarded_port(&line), &j.bridge) {
-                            b.set_tunnel_port(p);
-                        }
-                        if !j.ready && j.bridge.as_ref().is_some_and(bridge::Join::is_ready) {
+                        // Listening on this PC, UDP too: the game can start sending.
+                        if !j.ready && line.contains("forwarding udp") {
                             j.ready = true;
                             if let Some(rid) = j.pending.take() {
                                 let r = ok(&rid, json!({ "id": j.id, "port": j.local }));
