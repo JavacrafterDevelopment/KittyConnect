@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
-# Builds TailCat for macOS into vendor/macos/, where build.rs embeds it into
-# the KittyConnect binary. Used by build-macos.sh and the release workflow.
-# Needs Go (https://go.dev/dl/).
+# Builds both TailCat programs for macOS into vendor/macos/, where build.rs
+# embeds them into the KittyConnect binary. Used by build-macos.sh and the
+# release workflow. Needs Go (https://go.dev/dl/).
 #
 #   tools/build-tailcat-macos.sh [universal|arm64|amd64]     (default: universal)
 #
-# TailCat publishes no macOS download (Homebrew builds it from source), so
-# it's built the same way: from TailCat's source at the pinned version
-# (checked against Go's checksum database through tools/tailcat/go.sum), with
-# the official build tags and flags from its .goreleaser.yaml and
-# build-tags.txt. Every feature runs it, voice rooms and game sessions too.
+# - tailcat: TailCat itself. TailCat publishes no macOS download (Homebrew
+#   builds it from source), so it's built the same way: from TailCat's source
+#   at the pinned version (checked against Go's checksum database), with the
+#   official build tags and flags from its .goreleaser.yaml and build-tags.txt.
+# - kc-voip: the VOIP rooms' helper, from voip-helper/, on the same TailCat.
 #
 # The TailCat versions in tools/fetch-tailcat.ps1, src/tailcat.rs and
-# tools/tailcat/go.mod must match, or nothing is built. The licenses of
-# everything compiled into it go to vendor/macos/licenses/.
+# voip-helper/go.mod must match, or nothing is built. The licenses of
+# everything compiled into each program go to vendor/macos/licenses/.
 # "universal" needs lipo (part of Xcode's command line tools).
 
 set -euo pipefail
@@ -34,16 +34,16 @@ fi
 # One TailCat version everywhere.
 official="$(sed -n "s/^\$version *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$ROOT/tools/fetch-tailcat.ps1" | head -n1)"
 app="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' "$ROOT/src/tailcat.rs" | head -n1)"
-library="$(sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}github\.com\/tailscale\/tailcat[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$ROOT/tools/tailcat/go.mod" | head -n1)"
+library="$(sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}github\.com\/tailscale\/tailcat[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$ROOT/voip-helper/go.mod" | head -n1)"
 if [ -z "$library" ] || [ "$official" != "$library" ] || [ "$app" != "$library" ]; then
-  echo "TailCat versions differ: fetch-tailcat.ps1 has '$official', src/tailcat.rs has '$app', tools/tailcat/go.mod has '$library'. Update them together." >&2
+  echo "TailCat versions differ: fetch-tailcat.ps1 has '$official', src/tailcat.rs has '$app', voip-helper/go.mod has '$library'. Update them together." >&2
   exit 1
 fi
 VERSION="$library"
 
 # TailCat's source at that version. The module cache is read-only, so it's
 # built from a copy.
-src="$(cd "$ROOT/tools/tailcat" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
+src="$(cd "$ROOT/voip-helper" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
 [ -d "$src" ] || { echo "Couldn't get TailCat $VERSION's source." >&2; exit 1; }
 work="$(mktemp -d)"
 trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
@@ -77,6 +77,7 @@ both() { # <dir> <package> <name> <ldflags>
 }
 
 both "$work/tailcat" ./cmd/tailcat tailcat "-s -w -X main.version=v$VERSION"
+both "$ROOT/voip-helper" . kc-voip "-s -w"
 
 # licenses <dir> <package> <name> <include main module>
 licenses() {
@@ -103,6 +104,7 @@ licenses() {
 }
 
 licenses "$work/tailcat" ./cmd/tailcat tailcat yes
+licenses "$ROOT/voip-helper" . kc-voip no
 
 printf '%s\n' "$VERSION" > "$OUT/tailcat.version"
-echo "Built TailCat $VERSION for macOS ($ARCH) -> vendor/macos/tailcat"
+echo "Built TailCat $VERSION for macOS ($ARCH) -> vendor/macos/tailcat and vendor/macos/kc-voip"

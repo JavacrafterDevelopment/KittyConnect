@@ -98,6 +98,7 @@ cp "$ROOT/Start KittyConnect.command" "$FOLDER/Start KittyConnect.command"
 chmod 755 "$FOLDER/Start KittyConnect.command"
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$FOLDER/licenses/"
 cp -R "$ROOT/vendor/macos/licenses/tailcat" "$FOLDER/licenses/tailcat"
+cp -R "$ROOT/vendor/macos/licenses/kc-voip" "$FOLDER/licenses/kc-voip"
 
 # Ad-hoc sign the bundle BEFORE hashing, so _CodeSignature and the signed
 # binary match the hashes in launcher-manifest.json.

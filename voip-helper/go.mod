@@ -1,4 +1,4 @@
-module github.com/javacrafterdevelopment/kittyconnect/tools/tailcat
+module github.com/javacrafterdevelopment/kittyconnect/voip-helper
 
 go 1.27.4
 

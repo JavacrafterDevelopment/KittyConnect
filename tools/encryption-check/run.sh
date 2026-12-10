@@ -12,14 +12,13 @@
 # It runs twice: once letting TailCat go direct (WireGuard over UDP), once
 # forced through the relay (WireGuard inside the relay's frames).
 #
-# What's real: KittyConnect's code, including the bridge that carries rooms'
-# and games' UDP inside TCP (src/bridge.rs), and the official TailCat (built
-# from its source at the pinned version, as the Mac build does), which every
-# feature runs. What isn't: the relay is a local one (tailscale's own DERP
-# server code, tools/tailcat/localrelay) speaking plain HTTP instead of TLS,
-# so the capture sees exactly what a relay sees; TailCat is pointed at it
-# with TAILCAT_DERPMAP_URL, since a test machine can't reach Tailscale's
-# relays.
+# What's real: KittyConnect's code, the official TailCat (built from its
+# source at the pinned version, as the Mac build does) and the VOIP helper's
+# tunnel code (tunnel.go, unchanged). What isn't: the relay is a local one
+# (tailscale's own DERP server code) speaking plain HTTP instead of TLS, so
+# the capture sees exactly what a relay sees; and the VOIP helper is told to
+# use it (testregion.go, the only change to it), since a test machine can't
+# reach Tailscale's relays.
 #
 #   sudo tools/encryption-check/run.sh
 #
@@ -37,12 +36,20 @@ trap 'pkill -f "$W/bin/" 2>/dev/null || true; if [ -z "${KC_KEEP:-}" ]; then chm
 mkdir -p "$W/bin"
 VERSION="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' "$ROOT/src/tailcat.rs")"
 
-echo "Building TailCat $VERSION from source and a local relay…"
-src="$(cd "$ROOT/tools/tailcat" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
+echo "Building TailCat $VERSION from source, the VOIP helper and a local relay…"
+src="$(cd "$ROOT/voip-helper" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
 cp -R "$src" "$W/tailcat" && chmod -R u+w "$W/tailcat"
 TAGS="$(tr -d '\n' < "$W/tailcat/build-tags.txt")"
 (cd "$W/tailcat" && CGO_ENABLED=0 go build -trimpath -tags "$TAGS" -o "$W/bin/tailcat" ./cmd/tailcat)
-(cd "$ROOT/tools/tailcat" && go build -o "$W/bin/localrelay" ./localrelay)
+
+cp -R "$ROOT/voip-helper" "$W/kcvoip"
+cp "$HERE/testregion.go.txt" "$W/kcvoip/testregion.go"
+sed -i 's/serve(ctx, logf, port, nil)/serve(ctx, logf, port, testRegion())/' "$W/kcvoip/main.go"
+grep -q 'testRegion()' "$W/kcvoip/main.go" || { echo "Couldn't point the VOIP helper at the test relay." >&2; exit 1; }
+cmp "$ROOT/voip-helper/tunnel.go" "$W/kcvoip/tunnel.go"
+(cd "$W/kcvoip" && CGO_ENABLED=0 go build -trimpath -tags "$TAGS" -o "$W/bin/kc-voip" .)
+mkdir -p "$W/kcvoip/cmd/localrelay" && cp "$HERE/localrelay/main.go" "$W/kcvoip/cmd/localrelay/"
+(cd "$W/kcvoip" && go build -o "$W/bin/localrelay" ./cmd/localrelay)
 
 echo "Building the test…"
 (cd "$ROOT" && cargo test --locked --no-run 2>&1 | tail -n 2)
@@ -61,8 +68,9 @@ for mode in direct relay; do
   [ "$mode" = relay ] && extra=(TS_DEBUG_ALWAYS_USE_DERP=1)
   if ! (cd "$ROOT" && env \
       TAILCAT_DERPMAP_URL="$(sed -n 's/^DERPMAP=//p' "$W/relay.out")" \
+      KC_TEST_DERP_REGION="$(sed -n 's/^REGION=//p' "$W/relay.out")" \
       TS_DEBUG_USE_DERP_HTTP=1 \
-      KC_TEST_TAILCAT="$W/bin/tailcat" \
+      KC_TEST_TAILCAT="$W/bin/tailcat" KC_TEST_KC_VOIP="$W/bin/kc-voip" \
       KC_E2E_OUT="$W/$mode.json" "${extra[@]}" \
       xvfb-run -a cargo test --locked e2e:: -- --ignored --nocapture --test-threads=1); then
     echo "The test itself failed ($mode)." >&2

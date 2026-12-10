@@ -12,7 +12,8 @@
 # (the hash is in that release's checksums.txt), VERSION and OFFICIAL_SHA256
 # in src\tailcat.rs (the SHA-256 of the tailcat.exe in that zip), and run
 # `go get github.com/tailscale/tailcat@v<version>` then `go mod tidy` in
-# tools\tailcat\ (the macOS build compiles TailCat's source at that version).
+# voip-helper\ (kc-voip, the UDP TailCat, is built on that version, and the
+# macOS build compiles TailCat's source at it).
 
 $ErrorActionPreference = 'Stop'
 
@@ -25,13 +26,13 @@ $vendor = Join-Path $root 'vendor'
 $exe    = Join-Path $vendor 'tailcat.exe'
 $stamp  = Join-Path $vendor 'tailcat.version'
 
-# One TailCat version everywhere: here, src\tailcat.rs and tools\tailcat\go.mod.
+# One TailCat version everywhere: here, src\tailcat.rs and voip-helper\go.mod.
 $rs      = Get-Content (Join-Path $root 'src\tailcat.rs') -Raw
 $app     = [regex]::Match($rs, 'pub const VERSION: &str = "([^"]+)"').Groups[1].Value
 $exeHash = [regex]::Match($rs, 'pub const OFFICIAL_SHA256: &str = "([0-9a-f]{64})"').Groups[1].Value
-$library = (Select-String -Path (Join-Path $root 'tools\tailcat\go.mod') -Pattern '^\s*(?:require\s+)?github\.com/tailscale/tailcat\s+v(\S+)').Matches[0].Groups[1].Value
+$library = (Select-String -Path (Join-Path $root 'voip-helper\go.mod') -Pattern '^\s*(?:require\s+)?github\.com/tailscale/tailcat\s+v(\S+)').Matches[0].Groups[1].Value
 if ($version -ne $app -or $version -ne $library) {
-    throw "TailCat versions differ: fetch-tailcat.ps1 has $version, src\tailcat.rs has $app, tools\tailcat\go.mod has $library. Update them together."
+    throw "TailCat versions differ: fetch-tailcat.ps1 has $version, src\tailcat.rs has $app, voip-helper\go.mod has $library. Update them together."
 }
 if (-not $exeHash) { throw 'OFFICIAL_SHA256 not found in src\tailcat.rs.' }
 

@@ -218,3 +218,16 @@ fn on_by_default_and_off_stays_off() {
     let c: Config = serde_json::from_value(json!({ "enabled": false })).unwrap();
     assert!(!c.enabled, "turned off in Settings: stays off");
 }
+
+/// Sessions hosted here run on kc-voip (UDP and TCP), and their sids never
+/// look like a 0.19 session's, whose UDP went through a bridge we don't have.
+#[test]
+fn sids_never_look_like_bridged_ones() {
+    for _ in 0..2000 {
+        let sid = new_sid();
+        assert_eq!(sid.len(), 8);
+        assert!(sid.bytes().all(|b| b.is_ascii_hexdigit()), "{sid}");
+        assert!(!sid.starts_with(BRIDGED_019), "{sid}");
+    }
+    assert!(BRIDGED_HOST.contains("0.20"));
+}

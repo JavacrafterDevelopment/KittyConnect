@@ -1,30 +1,32 @@
 //! Runs TailCat.
 //!
-//! Every tunnel in Portside runs the official `tailcat` program: the Hub,
-//! File Share, Port Forward, Mounts, voice rooms and game sessions. It's
-//! embedded in Portside and unpacked into `data/bin/` on first use, and
-//! before each run the unpacked file is checked to be exactly the embedded
-//! one. On Windows that's the official `tailcat.exe` from TailCat's release,
-//! pinned by its SHA-256 (`build.rs` refuses to embed anything else).
-//! TailCat publishes no macOS build, so on a Mac it's built from TailCat's
-//! source at the same version with its official build tags
-//! (`tools/build-tailcat-macos.sh`), as Homebrew does.
+//! Two TailCat programs are embedded in Portside and unpacked into
+//! `data/bin/` on first use, both on the same TailCat version and both using
+//! its hybrid (post-quantum) handshake:
 //!
-//! The official command line forwards TCP only. Rooms and games also need
-//! UDP, which Portside carries inside TCP through the same tunnel (see
-//! [`crate::bridge`]). Before 0.19 they ran `kc-voip`, a helper built on
-//! TailCat's library; it's gone, and copies an older version unpacked are
-//! deleted.
+//! - The official `tailcat`, for everything that only needs TCP: the Hub,
+//!   File Share, Port Forward and Mounts. On Windows it's the official
+//!   `tailcat.exe` from TailCat's release, pinned by its SHA-256 (`build.rs`
+//!   refuses to embed anything else). TailCat publishes no macOS build, so on
+//!   a Mac it's built from TailCat's source at the same version with its
+//!   official build tags (`tools/build-tailcat-macos.sh`), as Homebrew does.
+//! - `kc-voip`, the secondary copy, built from `voip-helper/` on the TailCat
+//!   library (the same version), for whatever needs UDP: voice rooms and game
+//!   sessions. It takes the same commands but carries UDP as well as TCP on
+//!   the port, both inside the same WireGuard tunnel, which the official
+//!   command line can't (it forwards TCP only). When the official tailcat can
+//!   serve UDP itself, those can go back to it.
 //!
-//! TailCat's Windows builds aren't Authenticode-signed (Tailscale doesn't
-//! sign them), and Microsoft Defender has been removing the official 0.8.0
-//! as a threat, which Tailscale calls a false positive. When Windows takes it
-//! away, Portside says so in words (see [`BLOCKED`]) instead of a bare error.
+//! Before each run the unpacked file is checked to be exactly the embedded
+//! one. Neither is Authenticode-signed (Tailscale doesn't sign TailCat), and
+//! Microsoft Defender has flagged TailCat 0.8.0 as a threat before, which
+//! Tailscale calls a false positive. If Windows takes one away, Portside says
+//! so in words (see [`blocked`]) instead of a bare error.
 //!
-//! TailCat gets its own home folder (`data/tailcat-home/`), so it never reads
-//! or writes keys in the user's profile. Every child dies with us: on Windows
-//! through a job object, on macOS through a small watchdog (see `reaper`),
-//! even if Portside crashes.
+//! Each gets its own home folder (`data/tailcat-home/`, `data/voip-home/`), so
+//! neither reads or writes keys in the user's profile or in the other's. Every
+//! child dies with us: on Windows through a job object, on macOS through a
+//! small watchdog (see `reaper`), even if Portside crashes.
 
 use std::io::{BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
@@ -37,35 +39,88 @@ use tao::event_loop::EventLoopProxy;
 use crate::portable::data_dir;
 use crate::UserEvent;
 
-/// The TailCat version Portside runs. `tools/fetch-tailcat.ps1` and
-/// `tools/tailcat/go.mod` must name the same one (the builds check).
+/// The TailCat version of both programs. `tools/fetch-tailcat.ps1` and the
+/// VOIP helper's `go.mod` must name the same one (the builds check).
 pub const VERSION: &str = "0.8.0";
 /// SHA-256 of `tailcat.exe` in TailCat's official Windows release of
 /// [`VERSION`] (inside `tailcat_0.8.0_windows_amd64.zip`, whose own hash
 /// `tools/fetch-tailcat.ps1` checks). `build.rs` checks the file it embeds
-/// against this, so a Windows build can only ever carry the official program.
+/// against this, so a Windows build can only ever carry the official program
+/// as its TCP TailCat.
+// Read by build.rs as text; the code only checks it in tests.
+#[allow(dead_code)]
 pub const OFFICIAL_SHA256: &str = "1b4b0753e354c95c026a5a16b79f7f694c9891e843b4b926dc2b03871e4c5fe2";
 #[cfg(windows)]
 static OFFICIAL: &[u8] = include_bytes!("../vendor/tailcat.exe");
+#[cfg(windows)]
+static VOIP: &[u8] = include_bytes!("../vendor/kc-voip.exe");
 #[cfg(target_os = "macos")]
 static OFFICIAL: &[u8] = include_bytes!("../vendor/macos/tailcat");
+#[cfg(target_os = "macos")]
+static VOIP: &[u8] = include_bytes!("../vendor/macos/kc-voip");
 // Other systems aren't shipped; a build there (for the tests) embeds nothing.
 #[cfg(not(any(windows, target_os = "macos")))]
 static OFFICIAL: &[u8] = &[];
+#[cfg(not(any(windows, target_os = "macos")))]
+static VOIP: &[u8] = &[];
 
 /// Program files end in `.exe` on Windows and have no extension elsewhere.
 const EXE: &str = if cfg!(windows) { ".exe" } else { "" };
 
-/// What the unpacked program is called.
-fn file_name() -> String {
-    format!("tailcat-{VERSION}{EXE}")
+/// What the UDP helper is unpacked as, before its version.
+const HELPER_PREFIX: &str = "kc-voip-";
+
+/// Which of the two embedded programs to run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Binary {
+    /// The official tailcat.exe: TCP only.
+    Official,
+    /// Portside's secondary TailCat, on the TailCat library: TCP and UDP.
+    Voip,
 }
 
-/// What the TCP-and-UDP helper of Portside 0.6 to 0.18 was unpacked as.
-const OLD_HELPER: &str = "kc-voip-";
+impl Binary {
+    fn bytes(self) -> &'static [u8] {
+        match self {
+            Binary::Official => OFFICIAL,
+            Binary::Voip => VOIP,
+        }
+    }
 
-/// Shown when Windows Security blocks or removes TailCat.
-pub const BLOCKED: &str = "Windows Security removed TailCat, the official program Portside connects through. Microsoft Defender has been flagging the official TailCat 0.8.0 (Tailscale, who make it, say that's a false positive), and Portside only ever runs that exact official file. To connect, open Windows Security, Virus & threat protection, Protection history, pick the TailCat entry and choose Restore or Allow on device, then try again.";
+    fn file_name(self) -> String {
+        match self {
+            Binary::Official => format!("tailcat-{VERSION}{EXE}"),
+            // Rebuilt with each Portside version, so named by both.
+            Binary::Voip => format!("{HELPER_PREFIX}{}-tc{VERSION}{EXE}", env!("CARGO_PKG_VERSION")),
+        }
+    }
+
+    fn home_name(self) -> &'static str {
+        match self {
+            Binary::Official => "tailcat-home",
+            Binary::Voip => "voip-home",
+        }
+    }
+
+    /// What it's called when it's said to someone.
+    fn name(self) -> &'static str {
+        match self {
+            Binary::Official => "TailCat",
+            Binary::Voip => "Portside's UDP TailCat (kc-voip)",
+        }
+    }
+}
+
+/// Shown when Windows Security blocks or removes one of the programs.
+pub fn blocked(bin: Binary) -> String {
+    let (what, entry) = match bin {
+        Binary::Official => ("TailCat, the official program Portside connects through", "TailCat"),
+        Binary::Voip => ("kc-voip, the copy of TailCat that carries Portside's voice and game UDP", "kc-voip"),
+    };
+    format!(
+        "Windows Security removed {what}. Microsoft Defender has flagged TailCat 0.8.0 as a threat before (Tailscale, who make it, say that's a false positive), and Portside only ever runs the exact file it was built with. To connect, open Windows Security, Virus & threat protection, Protection history, pick the {entry} entry and choose Restore or Allow on device, then try again."
+    )
+}
 
 /// Which part of the app a TailCat process belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -74,28 +129,42 @@ pub enum Role {
     RecvForward,
     PortHost,
     PortJoin,
-    /// A voice room, hosted or joined: TCP for the room, and its UDP through
-    /// the bridge ([`crate::bridge`]).
     VoipHost,
     VoipJoin,
-    /// The Hub, hosted or joined.
+    /// The Hub, hosted or joined: always the official TailCat.
     HubHost,
     HubJoin,
     /// A moment's look at a saved hub's copy, to see if it's open (Scan).
     HubScan,
-    /// A game session through the game API, hosted or joined: the game's
-    /// TCP, and its UDP through the bridge.
+    /// A game session through the game API, hosted or joined: the helper
+    /// (games send UDP).
     GameHost,
     GameJoin,
 }
 
 impl Role {
+    /// Rooms run the helper (they need UDP); everything else runs the
+    /// official tailcat.exe.
+    pub fn binary(self) -> Binary {
+        match self {
+            Role::VoipHost | Role::VoipJoin | Role::GameHost | Role::GameJoin => Binary::Voip,
+            Role::ShareHost
+            | Role::RecvForward
+            | Role::PortHost
+            | Role::PortJoin
+            | Role::HubHost
+            | Role::HubJoin
+            | Role::HubScan => {
+                Binary::Official
+            }
+        }
+    }
+
     /// Whether this part of the app serves and joins only with TailCat's
-    /// hybrid (post-quantum) handshake, through [`hybrid_args`]. The Hub is
-    /// hybrid too, but says `--hybrid` itself (its saved keys need it said
-    /// where the key is), and joins only hybrid codes (see `hub`).
+    /// hybrid (post-quantum) handshake on the official TailCat; see
+    /// [`hybrid_args`]. (`kc-voip` is always hybrid; see [`checked_args`].)
     pub fn hybrid(self) -> bool {
-        !matches!(self, Role::HubHost | Role::HubJoin | Role::HubScan)
+        matches!(self, Role::ShareHost | Role::RecvForward | Role::PortHost | Role::PortJoin)
     }
 }
 
@@ -137,9 +206,9 @@ impl Drop for Proc {
     }
 }
 
-/// The unpacked file's size and time, the last time it was checked to be
-/// exactly the embedded program; it's read again whenever either changes.
-static CHECKED: Mutex<Option<(PathBuf, u64, std::time::SystemTime)>> = Mutex::new(None);
+/// The unpacked files' size and time, the last time each was checked to be
+/// exactly its embedded program; a file is read again whenever either changes.
+static CHECKED: Mutex<Vec<(PathBuf, u64, std::time::SystemTime)>> = Mutex::new(Vec::new());
 
 /// True if `exe` is exactly `bytes`.
 fn is_exactly(exe: &Path, bytes: &[u8]) -> bool {
@@ -149,96 +218,109 @@ fn is_exactly(exe: &Path, bytes: &[u8]) -> bool {
     }
     let Ok(modified) = meta.modified() else { return false };
     let stamp = (exe.to_path_buf(), meta.len(), modified);
-    if CHECKED.lock().unwrap().as_ref() == Some(&stamp) {
+    if CHECKED.lock().unwrap().contains(&stamp) {
         return true;
     }
     let same = std::fs::read(exe).is_ok_and(|b| b == bytes);
     if same {
-        *CHECKED.lock().unwrap() = Some(stamp);
+        let mut checked = CHECKED.lock().unwrap();
+        checked.retain(|(p, ..)| p != exe);
+        checked.push(stamp);
     }
     same
 }
 
-/// Why TailCat couldn't be unpacked ("unpack") or started ("start"), in
+/// Why a program couldn't be unpacked ("unpack") or started ("start"), in
 /// words. On Windows, a file that's "infected" (Windows Security blocked it),
 /// or one missing when it's started just after it was unpacked and checked
-/// (Windows Security took it), is [`BLOCKED`].
-fn why(e: &std::io::Error, doing: &str) -> String {
+/// (Windows Security took it), is [`blocked`].
+fn why(bin: Binary, e: &std::io::Error, doing: &str) -> String {
     // ERROR_VIRUS_INFECTED, ERROR_VIRUS_DELETED; ERROR_FILE_NOT_FOUND,
     // ERROR_PATH_NOT_FOUND.
     match e.raw_os_error() {
-        Some(225 | 226) if cfg!(windows) => BLOCKED.into(),
-        Some(2 | 3) if cfg!(windows) && doing == "start" => BLOCKED.into(),
-        _ => format!("Couldn't {doing} TailCat: {e}"),
+        Some(225 | 226) if cfg!(windows) => blocked(bin),
+        Some(2 | 3) if cfg!(windows) && doing == "start" => blocked(bin),
+        _ => format!("Couldn't {doing} {}: {e}", bin.name()),
     }
 }
 
-/// Unpacks the embedded program if the copy in `data/bin/` isn't exactly it.
-fn exe_path() -> Result<PathBuf, String> {
+/// Unpacks an embedded program if the copy in `data/bin/` isn't exactly it.
+fn exe_path(bin: Binary) -> Result<PathBuf, String> {
     // Builds for systems that aren't shipped (Linux, for the end-to-end
-    // encryption check) embed nothing; that check names a program built for
-    // this system. Windows and macOS builds never look at this.
+    // encryption check) embed nothing; that check names programs built for
+    // this system. Windows and macOS builds never look at these.
     #[cfg(not(any(windows, target_os = "macos")))]
-    if let Some(p) = std::env::var_os("KC_TEST_TAILCAT") {
-        return Ok(PathBuf::from(p));
+    {
+        let var = match bin {
+            Binary::Official => "KC_TEST_TAILCAT",
+            Binary::Voip => "KC_TEST_KC_VOIP",
+        };
+        if let Some(p) = std::env::var_os(var) {
+            return Ok(PathBuf::from(p));
+        }
     }
     // One unpacking at a time: several tunnels can start at once (a scan,
     // the unpacking at start), and a copy half-replaced by one must not look
     // like Windows Security's work to another.
     static UNPACKING: Mutex<()> = Mutex::new(());
     let _one = UNPACKING.lock().unwrap_or_else(|e| e.into_inner());
+    let bytes = bin.bytes();
     let dir = data_dir().join("bin");
-    let exe = dir.join(file_name());
-    if is_exactly(&exe, OFFICIAL) {
+    let exe = dir.join(bin.file_name());
+    if is_exactly(&exe, bytes) {
         return Ok(exe);
     }
     std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't create {}: {e}", dir.display()))?;
-    let tmp = dir.join(format!("{}.part", file_name()));
-    std::fs::write(&tmp, OFFICIAL).map_err(|e| why(&e, "unpack"))?;
+    let tmp = dir.join(format!("{}.part", bin.file_name()));
+    std::fs::write(&tmp, bytes).map_err(|e| why(bin, &e, "unpack"))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| why(&e, "unpack"))?;
+        std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o755)).map_err(|e| why(bin, &e, "unpack"))?;
     }
     let _ = std::fs::remove_file(&exe);
-    std::fs::rename(&tmp, &exe).map_err(|e| why(&e, "unpack"))?;
+    std::fs::rename(&tmp, &exe).map_err(|e| why(bin, &e, "unpack"))?;
     // Windows Security can take it away the moment it's written.
-    if !is_exactly(&exe, OFFICIAL) {
-        return Err(if cfg!(windows) { BLOCKED.into() } else { "Couldn't unpack TailCat.".into() });
+    if !is_exactly(&exe, bytes) {
+        return Err(if cfg!(windows) { blocked(bin) } else { format!("Couldn't unpack {}.", bin.name()) });
     }
     Ok(exe)
 }
 
-/// Unpacks TailCat ahead of time so the first connection isn't slowed by
-/// it, and deletes the `kc-voip` helper older versions unpacked beside it.
+/// Unpacks both programs ahead of time so the first connection isn't slowed
+/// by it, and deletes the helper copies other Portside versions unpacked
+/// beside them.
 pub fn prepare() -> Result<(), String> {
-    remove_old_helpers(&data_dir().join("bin"));
-    exe_path().map(|_| ())
+    remove_old_helpers(&data_dir().join("bin"), &Binary::Voip.file_name());
+    exe_path(Binary::Official)?;
+    exe_path(Binary::Voip).map(|_| ())
 }
 
 /// Deletes `kc-voip-…` programs (and half-unpacked `.part` copies) from
-/// `bin`, which only older Portsides put there. Nothing else is touched.
-fn remove_old_helpers(bin: &Path) {
+/// `bin` other than `keep`, which only other Portside versions put there.
+/// Nothing else is touched.
+fn remove_old_helpers(bin: &Path, keep: &str) {
     let Ok(entries) = std::fs::read_dir(bin) else { return };
+    let keep = keep.to_ascii_lowercase();
     for e in entries.flatten() {
         let name = e.file_name().to_string_lossy().to_ascii_lowercase();
-        if name.starts_with(OLD_HELPER) && e.file_type().is_ok_and(|t| t.is_file()) {
+        if name.starts_with(HELPER_PREFIX) && name != keep && e.file_type().is_ok_and(|t| t.is_file()) {
             let _ = std::fs::remove_file(e.path());
         }
     }
 }
 
-fn home() -> PathBuf {
-    let h = data_dir().join("tailcat-home");
+fn home(bin: Binary) -> PathBuf {
+    let h = data_dir().join(bin.home_name());
     let _ = std::fs::create_dir_all(h.join(".config"));
     h
 }
 
-/// TailCat, set up the way every run is: its own home and config folder
-/// inside the portable folder, no window.
-fn command() -> Result<Command, String> {
-    let exe = exe_path()?;
-    let home = home();
+/// One of the programs, set up the way every run is: its own home and config
+/// folder inside the portable folder, no window.
+fn command(bin: Binary) -> Result<Command, String> {
+    let exe = exe_path(bin)?;
+    let home = home(bin);
     let mut cmd = Command::new(&exe);
     cmd.current_dir(&home)
         .stdin(Stdio::null())
@@ -258,15 +340,15 @@ fn command() -> Result<Command, String> {
     Ok(cmd)
 }
 
-/// Makes a saved key at `path` with TailCat, for a saved hub: with TailCat's
-/// WireGuard pre-shared key (its default) and the nearest relay region fixed
-/// into it, so its address is the same every time it's served. Returns that
-/// address. Takes a few seconds (it measures the relays): call it off the UI
-/// thread.
+/// Makes a saved key at `path` with the official TailCat, for a saved hub:
+/// with TailCat's WireGuard pre-shared key (its default) and the nearest
+/// relay region fixed into it, so its address is the same every time it's
+/// served. Returns that address. Takes a few seconds (it measures the
+/// relays): call it off the UI thread.
 pub fn genkey(path: &std::path::Path) -> Result<String, String> {
-    let mut cmd = command()?;
+    let mut cmd = command(Binary::Official)?;
     cmd.arg("genkey").arg(format!("--key={}", path.display())).arg("--fixed-region").stdout(Stdio::piped()).stderr(Stdio::piped());
-    let out = cmd.output().map_err(|e| why(&e, "start"))?;
+    let out = cmd.output().map_err(|e| why(Binary::Official, &e, "start"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match stdout.lines().find_map(find_addr) {
         Some(addr) if !has_psk(&addr) => {
@@ -284,16 +366,16 @@ pub fn genkey(path: &std::path::Path) -> Result<String, String> {
 
 pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> Result<Proc, String> {
     static NEXT: AtomicU64 = AtomicU64::new(1);
-    let mut args = checked_args(args)?;
+    let mut args = checked_args(role.binary(), args)?;
     if role.hybrid() {
         args = hybrid_args(args)?;
     }
-    let mut cmd = command()?;
+    let mut cmd = command(role.binary())?;
     // --verbose (a root flag, so it goes first) is what makes TailCat log
     // "now using <ip:port>" when the tunnel goes direct; see [`Link`].
     cmd.arg("--verbose").args(&args).stdout(Stdio::piped()).stderr(Stdio::piped());
 
-    let mut child = cmd.spawn().map_err(|e| why(&e, "start"))?;
+    let mut child = cmd.spawn().map_err(|e| why(role.binary(), &e, "start"))?;
     #[cfg(windows)]
     job::adopt(&child);
     #[cfg(unix)]
@@ -312,22 +394,29 @@ pub fn spawn(role: Role, args: &[String], proxy: &EventLoopProxy<UserEvent>) -> 
 const PSK_MISSING: &str =
     "That code has no WireGuard pre-shared key (an old or changed TailCat made it), so Portside won't use it.";
 
-/// The arguments TailCat gets, with the pre-shared key made certain at both
-/// ends of every tunnel:
+/// The arguments a TailCat program gets, with the pre-shared key made
+/// certain at both ends of every tunnel:
 ///
-/// - `serve` gets `--psk=true`. It's TailCat's default anyway, but said out
-///   loud TailCat refuses to start from a saved key that has none, instead of
-///   quietly serving without one.
+/// - `serve` on the official TailCat gets `--psk=true`. It's TailCat's
+///   default anyway, but said out loud TailCat refuses to start from a saved
+///   key that has none, instead of quietly serving without one. (`kc-voip`
+///   has no way to serve without one at all.)
 /// - `forward` only goes to an address with a pre-shared key. TailCat itself
 ///   would connect to one without (for its versions 0.5.0 and earlier), which
 ///   leaves only the server's public key, something every relay sees,
 ///   between a stranger and the tunnel. Portside has never made such a
 ///   code, so one is either very old or made to look like ours.
-pub fn checked_args(args: &[String]) -> Result<Vec<String>, String> {
+/// - `forward` on `kc-voip` (rooms and game sessions) only goes to an
+///   address for TailCat's hybrid post-quantum handshake, which `kc-voip`
+///   always serves. One without is from an older Portside.
+pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, String> {
     let mut out = args.to_vec();
     match args.first().map(String::as_str) {
-        Some("serve") => out.insert(1, "--psk=true".into()),
+        Some("serve") if binary == Binary::Official => out.insert(1, "--psk=true".into()),
         Some("forward") if !args.get(1).is_some_and(|a| has_psk(a)) => return Err(PSK_MISSING.into()),
+        Some("forward") if binary == Binary::Voip && !args.get(1).is_some_and(|a| is_hybrid(a)) => {
+            return Err(HYBRID_MISSING.into())
+        }
         _ => {}
     }
     Ok(out)
@@ -336,8 +425,8 @@ pub fn checked_args(args: &[String]) -> Result<Vec<String>, String> {
 const HYBRID_MISSING: &str =
     "That code is from an older Portside without post-quantum encryption, so it won't be joined. Ask your friend to update Portside and send a new code.";
 
-/// Makes a tunnel use TailCat's hybrid (post-quantum, ML-KEM-768) handshake
-/// at both ends:
+/// Makes a tunnel on the official TailCat use its hybrid (post-quantum,
+/// ML-KEM-768) handshake at both ends, as `kc-voip` always does:
 ///
 /// - `serve` gets `--hybrid` (still marked experimental in TailCat 0.8.0).
 ///   The WireGuard handshake adds ML-KEM-768, so traffic recorded today
@@ -890,26 +979,33 @@ mod job {
 mod tests {
     use super::*;
 
-    /// Every part of the app runs the one official program, and everything
-    /// but the Hub (which says it itself) is told to be hybrid.
+    /// Whatever needs UDP (rooms and game sessions) runs the UDP TailCat;
+    /// the Hub, File Share, Ports and Mounts stay on the official
+    /// tailcat.exe, each with its own home folder.
     #[test]
-    fn every_feature_runs_the_official_tailcat_hybrid() {
-        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin, Role::VoipHost, Role::VoipJoin, Role::GameHost, Role::GameJoin] {
-            assert!(r.hybrid(), "{r:?}");
+    fn udp_uses_the_helper_and_the_rest_the_official_build() {
+        for r in [Role::VoipHost, Role::VoipJoin, Role::GameHost, Role::GameJoin] {
+            assert_eq!(r.binary(), Binary::Voip, "{r:?}");
         }
-        for r in [Role::HubHost, Role::HubJoin, Role::HubScan] {
-            assert!(!r.hybrid(), "{r:?}");
+        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin, Role::HubHost, Role::HubJoin, Role::HubScan] {
+            assert_eq!(r.binary(), Binary::Official);
         }
-        assert_eq!(OFFICIAL_SHA256.len(), 64);
-        assert!(OFFICIAL_SHA256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        assert_ne!(Binary::Voip.file_name(), Binary::Official.file_name());
+        assert_ne!(Binary::Voip.home_name(), Binary::Official.home_name());
     }
 
-    /// What Windows builds embed is the official tailcat.exe (build.rs
-    /// checks it too, before anything is compiled).
+    /// What Windows builds embed as the TCP TailCat is the official
+    /// tailcat.exe (build.rs checks it too, before anything is compiled).
     #[cfg(windows)]
     #[test]
     fn windows_embeds_the_official_tailcat() {
         assert_eq!(crate::api::sha256::hex(OFFICIAL), OFFICIAL_SHA256);
+    }
+
+    #[test]
+    fn the_official_pin_is_a_sha256() {
+        assert_eq!(OFFICIAL_SHA256.len(), 64);
+        assert!(OFFICIAL_SHA256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
     }
 
     /// A copy in bin/ is only used if it's exactly the embedded program;
@@ -919,48 +1015,61 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("kc-exact-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         let exe = dir.join("tailcat-test");
+        let other = dir.join("kc-voip-test");
         let bytes = b"the official program".to_vec();
+        let helper = b"the UDP helper".to_vec();
         assert!(!is_exactly(&exe, &bytes), "missing");
         std::fs::write(&exe, &bytes).unwrap();
+        std::fs::write(&other, &helper).unwrap();
         assert!(is_exactly(&exe, &bytes));
+        assert!(is_exactly(&other, &helper), "both remembered");
         assert!(is_exactly(&exe, &bytes), "and again, from what was checked");
         std::thread::sleep(std::time::Duration::from_millis(20));
         std::fs::write(&exe, b"the official PROGRAM").unwrap();
         assert!(!is_exactly(&exe, &bytes), "same size, different bytes");
         std::fs::write(&exe, b"short").unwrap();
         assert!(!is_exactly(&exe, &bytes));
+        assert!(is_exactly(&other, &helper));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Older versions' kc-voip copies go; TailCat and anything else stay.
+    /// Other versions' kc-voip copies go; this version's, TailCat and
+    /// anything else stay.
     #[test]
-    fn old_helpers_are_deleted() {
+    fn other_versions_helpers_are_deleted() {
         let dir = std::env::temp_dir().join(format!("kc-old-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
-        let names = ["kc-voip-0.18.0-tc0.8.0.exe", "KC-VOIP-0.6.0-tc0.5.0.EXE", "kc-voip-0.18.0-tc0.8.0.exe.part", "tailcat-0.8.0.exe", "notes.txt"];
+        let keep = Binary::Voip.file_name();
+        let names = ["kc-voip-0.18.0-tc0.8.0.exe", "KC-VOIP-0.6.0-tc0.5.0.EXE", "kc-voip-0.18.0-tc0.8.0.exe.part", "tailcat-0.8.0.exe", "notes.txt", &keep];
         for n in names {
             std::fs::write(dir.join(n), b"x").unwrap();
         }
-        remove_old_helpers(&dir);
+        remove_old_helpers(&dir, &keep);
         let mut left: Vec<String> = std::fs::read_dir(&dir).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).collect();
         left.sort();
-        assert_eq!(left, ["notes.txt", "tailcat-0.8.0.exe"]);
+        let mut want = vec![keep.clone(), "notes.txt".to_string(), "tailcat-0.8.0.exe".to_string()];
+        want.sort();
+        assert_eq!(left, want);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// Windows Security blocking or removing TailCat is said in words.
+    /// Windows Security blocking or removing either program is said in
+    /// words, naming the one it took.
     #[test]
-    fn a_removed_tailcat_is_explained() {
-        for code in [2, 3, 225, 226] {
-            let e = std::io::Error::from_raw_os_error(code);
-            let said = why(&e, "start");
-            assert_eq!(said == BLOCKED, cfg!(windows), "{code}: {said}");
+    fn a_removed_program_is_explained() {
+        for bin in [Binary::Official, Binary::Voip] {
+            for code in [2, 3, 225, 226] {
+                let e = std::io::Error::from_raw_os_error(code);
+                let said = why(bin, &e, "start");
+                assert_eq!(said == blocked(bin), cfg!(windows), "{code}: {said}");
+            }
+            // Unpacking into a folder that isn't there is just that.
+            assert_ne!(why(bin, &std::io::Error::from_raw_os_error(3), "unpack"), blocked(bin));
+            assert_eq!(why(bin, &std::io::Error::from_raw_os_error(225), "unpack") == blocked(bin), cfg!(windows));
+            assert!(why(bin, &std::io::Error::other("disk full"), "unpack").starts_with("Couldn't unpack"));
+            assert!(blocked(bin).contains("false positive") && blocked(bin).contains("Protection history"));
         }
-        // Unpacking into a folder that isn't there is just that.
-        assert_ne!(why(&std::io::Error::from_raw_os_error(3), "unpack"), BLOCKED);
-        assert_eq!(why(&std::io::Error::from_raw_os_error(225), "unpack") == BLOCKED, cfg!(windows));
-        assert!(why(&std::io::Error::other("disk full"), "unpack").starts_with("Couldn't unpack TailCat"));
-        assert!(BLOCKED.contains("false positive") && BLOCKED.contains("Protection history"));
+        assert!(blocked(Binary::Voip).contains("kc-voip") && !blocked(Binary::Official).contains("kc-voip"));
     }
 
     /// The watchdog ends a child in `bin/` once its parent is gone, and
@@ -1000,9 +1109,9 @@ mod tests {
 
     #[test]
     fn program_names_fit_the_system() {
-        let name = file_name();
+        let name = Binary::Official.file_name();
         assert_eq!(name.ends_with(".exe"), cfg!(windows), "{name}");
-        assert!(name.starts_with("tailcat-") && !name.starts_with(OLD_HELPER));
+        assert!(name.starts_with("tailcat-") && Binary::Voip.file_name().starts_with("kc-voip-"));
     }
 
     // Real addresses, from TailCat 0.7.0's and 0.8.0's own ConnInfo.Addr.
@@ -1074,14 +1183,22 @@ mod tests {
     #[test]
     fn tunnels_always_have_a_pre_shared_key() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // TailCat is told to serve with one, even from a saved key.
-        assert_eq!(checked_args(&v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--psk=true", "--key=new", "8080"]));
-        assert_eq!(checked_args(&v(&["serve", "--key=/k.json", "1"])).unwrap()[1], "--psk=true");
-        // Joining: only addresses with one.
-        assert!(checked_args(&v(&["forward", HYBRID_08, "5000:80"])).is_ok());
-        assert_eq!(checked_args(&v(&["forward", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
-        assert_eq!(checked_args(&v(&["forward", HYBRID_NO_PSK_08, "5000:80"])).unwrap_err(), PSK_MISSING);
-        assert!(checked_args(&v(&["forward"])).is_err());
+        // The official TailCat is told to serve with one, even from a saved key.
+        assert_eq!(checked_args(Binary::Official, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--psk=true", "--key=new", "8080"]));
+        assert_eq!(checked_args(Binary::Official, &v(&["serve", "--key=/k.json", "1"])).unwrap()[1], "--psk=true");
+        // kc-voip takes nothing else (and can't serve without one).
+        assert_eq!(checked_args(Binary::Voip, &v(&["serve", "--key=new", "8080"])).unwrap(), v(&["serve", "--key=new", "8080"]));
+        // Joining: only addresses with one, on either program.
+        for b in [Binary::Official, Binary::Voip] {
+            assert!(checked_args(b, &v(&["forward", HYBRID_08, "5000:80"])).is_ok());
+            assert_eq!(checked_args(b, &v(&["forward", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
+            assert_eq!(checked_args(b, &v(&["forward", HYBRID_NO_PSK_08, "5000:80"])).unwrap_err(), PSK_MISSING);
+            assert!(checked_args(b, &v(&["forward"])).is_err());
+        }
+        // Rooms and game sessions (kc-voip) join hybrid addresses only.
+        for a in [PSK_07, PSK_08, EMBEDDED_07] {
+            assert_eq!(checked_args(Binary::Voip, &v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+        }
     }
 
     #[test]
@@ -1093,17 +1210,16 @@ mod tests {
     }
 
     #[test]
-    fn tunnels_are_hybrid_at_both_ends() {
+    fn shares_and_ports_are_hybrid_at_both_ends() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        // Serving: --hybrid, beside the pre-shared key; a room or game also
-        // serves the UDP bridge, and nothing else.
-        let a = checked_args(&v(&["serve", "--key=new", "8080"])).unwrap();
+        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin] {
+            assert!(r.hybrid() && r.binary() == Binary::Official, "{r:?}");
+        }
+        // Serving: --hybrid, beside the pre-shared key.
+        let a = checked_args(Binary::Official, &v(&["serve", "--key=new", "8080"])).unwrap();
         assert_eq!(hybrid_args(a).unwrap(), v(&["serve", "--hybrid", "--psk=true", "--key=new", "8080"]));
-        let a = checked_args(&v(&["serve", "--key=new", "50211,1023:127.0.0.1:50300"])).unwrap();
-        assert_eq!(hybrid_args(a).unwrap(), v(&["serve", "--hybrid", "--psk=true", "--key=new", "50211,1023:127.0.0.1:50300"]));
         // Joining: only a hybrid code.
         assert!(hybrid_args(v(&["forward", HYBRID_08, "5000:80"])).is_ok());
-        assert!(hybrid_args(v(&["forward", HYBRID_08, "5000:80", "0:1023"])).is_ok());
         for a in [PSK_07, EMBEDDED_07, PSK_08, NO_PSK_07, HYBRID_NO_PSK_08] {
             assert_eq!(hybrid_args(v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
         }
