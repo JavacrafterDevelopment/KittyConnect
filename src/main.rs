@@ -725,8 +725,8 @@ fn main() {
                     if msg["cmd"] == "ready" {
                         send(&webview, overlay.config_json());
                     }
-                    // Screen video chunks arrive many times a second and change nothing on screen.
-                    !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "page"))
+                    // Screen video chunks, typing pings, and tab switches change nothing in the full snapshot.
+                    !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page"))
                 }
                 Err(_) => false,
             },
@@ -734,8 +734,9 @@ fn main() {
             Event::UserEvent(UserEvent::Share(ev)) => app.on_share(ev),
             Event::UserEvent(UserEvent::Recv(ev)) => app.on_recv(ev),
             Event::UserEvent(UserEvent::Dropped(paths)) if app.page == "voip" && app.voip.is_live() => {
-                // Dropped on a room: send them into chat.
-                app.voip.attach(paths.into_iter().filter(|p| p.is_file()).collect(), String::new(), &app.proxy);
+                // Dropped on a room: send them into the active text channel.
+                let ch = app.voip.active_text_channel();
+                app.voip.attach(paths.into_iter().filter(|p| p.is_file()).collect(), ch, String::new(), None, &app.proxy);
                 true
             }
             Event::UserEvent(UserEvent::Dropped(paths)) => {
@@ -1354,11 +1355,48 @@ impl App {
                 self.voip.leave();
                 self.set_status("Left the room", "idle");
             }
-            "voip.chat" => self.voip.chat(&s("text")),
+            "voip.chat" => self.voip.chat(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+                &s("text"),
+                msg["replyTo"].as_u64(),
+            ),
+            "voip.edit" => self.voip.edit_chat(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+                msg["id"].as_u64().unwrap_or(0),
+                &s("text"),
+            ),
+            "voip.delete" => self.voip.delete_chat(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+                msg["id"].as_u64().unwrap_or(0),
+            ),
+            "voip.react" => self.voip.react_chat(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+                msg["id"].as_u64().unwrap_or(0),
+                &s("emoji"),
+            ),
+            "voip.pin" => self.voip.pin_chat(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+                msg["id"].as_u64().unwrap_or(0),
+                msg["pin"].as_bool().unwrap_or(true),
+            ),
+            "voip.typing" => self.voip.typing(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+            ),
+            "voip.tchannels" => self.voip.text_channels(msg),
+            "voip.renameRoom" => self.voip.rename_room(&s("name")),
+            "voip.selectTextChannel" => self.voip.select_text_channel(
+                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
+            ),
             "voip.voice" => self.voip.voice(msg["on"].as_bool().unwrap_or(false), msg["channel"].as_u64().map(|c| c as u16), &self.proxy),
             "voip.ring" => self.voip.ring(msg["id"].as_u64().unwrap_or(0) as u16),
             "voip.channels" => self.voip.channels(msg),
             "voip.mute" => self.voip.set_mute(msg["muted"].as_bool().unwrap_or(false), msg["deaf"].as_bool().unwrap_or(false)),
+            "voip.devices" => self.voip.refresh_devices(),
+            "voip.setDevices" => self.voip.set_devices(
+                msg["input"].as_str().map(str::to_string),
+                msg["output"].as_str().map(str::to_string),
+                &self.proxy,
+            ),
             "voip.screen" => self.voip.screen(msg.get("info").filter(|v| v.is_object()).cloned()),
             "voip.video" => {
                 use base64::Engine as _;
@@ -1391,8 +1429,10 @@ impl App {
             ),
             "voip.keyframe" => self.voip.request_keyframe(msg["id"].as_u64().unwrap_or(0) as u16),
             "voip.attach" => {
+                let ch = msg["channel"].as_u64().unwrap_or(self.voip.active_text_channel() as u64) as u16;
+                let reply_to = msg["replyTo"].as_u64();
                 if let Some(files) = rfd::FileDialog::new().set_title("Send files in chat").set_parent(window).pick_files() {
-                    self.voip.attach(files, s("text"), &self.proxy);
+                    self.voip.attach(files, ch, s("text"), reply_to, &self.proxy);
                 }
             }
             "voip.download" => self.voip.download(msg["aid"].as_u64().unwrap_or(0) as u32, self.recv.inbox.clone()),

@@ -189,7 +189,7 @@ impl App {
             let room = v["room"].as_str().filter(|r| !r.is_empty()).unwrap_or("Voice room");
             rows.push(json!({
                 "id": "voip", "section": "VOIP", "title": room, "role": if host { "Hosting" } else { "Joined" },
-                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "voip", "dropLabel": "Leave",
+                "link": (!host).then(|| v["link"].clone()), "people": people, "via": "split", "dropLabel": "Leave",
             }));
         }
         json!(rows)

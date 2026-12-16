@@ -42,10 +42,15 @@ import (
 	"tailscale.com/types/logger"
 )
 
+// udpOnly is set when --udp is passed to serve, restricting the TailCat
+// packet filter and handlers to UDP only (used by VOIP rooms, whose text chat
+// and file attachments run on the official TailCat over TCP).
+var udpOnly bool
+
 func usage() {
 	fmt.Fprintln(os.Stderr, "usage:")
-	fmt.Fprintln(os.Stderr, "  kc-voip [--verbose] serve --key=new <port>")
-	fmt.Fprintln(os.Stderr, "  kc-voip [--verbose] forward <tc-addr> <local-port>:<remote-port>")
+	fmt.Fprintln(os.Stderr, "  kc-voip [--verbose] serve [--udp] --key=new <port>")
+	fmt.Fprintln(os.Stderr, "  kc-voip [--verbose] forward [--udp] <tc-addr> <local-port>:<remote-port>")
 	fmt.Fprintln(os.Stderr, "  kc-voip version")
 	os.Exit(2)
 }
@@ -76,23 +81,24 @@ func main() {
 		fmt.Println(versionString())
 		return
 	case "serve":
-		port, err := parseServeArgs(args[1:])
+		port, udp, err := parseServeArgs(args[1:])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			usage()
 		}
+		udpOnly = udp
 		s, _, err := serve(ctx, logf, port, nil)
 		if err != nil {
 			fatal(err)
 		}
 		defer s.Close()
 	case "forward":
-		addr, local, remote, err := parseForwardArgs(args[1:])
+		addr, local, remote, udp, err := parseForwardArgs(args[1:])
 		if err != nil {
 			fmt.Fprintln(os.Stderr, err)
 			usage()
 		}
-		f, err := forward(ctx, logf, addr, local, remote)
+		f, err := forwardMode(ctx, logf, addr, local, remote, udp)
 		if err != nil {
 			fatal(err)
 		}
@@ -111,35 +117,46 @@ func fatal(err error) {
 	os.Exit(1)
 }
 
-// parseServeArgs accepts exactly "--key=new <port>".
-func parseServeArgs(args []string) (uint16, error) {
-	if len(args) != 2 || args[0] != "--key=new" {
-		return 0, fmt.Errorf("serve takes exactly --key=new and one port")
+// parseServeArgs accepts "[--udp] --key=new <port>".
+func parseServeArgs(args []string) (uint16, bool, error) {
+	udp := false
+	if len(args) > 0 && args[0] == "--udp" {
+		udp = true
+		args = args[1:]
 	}
-	return parsePort(args[1])
+	if len(args) != 2 || args[0] != "--key=new" {
+		return 0, false, fmt.Errorf("serve takes [--udp] --key=new and one port")
+	}
+	p, err := parsePort(args[1])
+	return p, udp, err
 }
 
-// parseForwardArgs accepts exactly "<tc-addr> <local>:<remote>".
-func parseForwardArgs(args []string) (tailcat.Addr, uint16, uint16, error) {
+// parseForwardArgs accepts "[--udp] <tc-addr> <local>:<remote>".
+func parseForwardArgs(args []string) (tailcat.Addr, uint16, uint16, bool, error) {
+	udp := false
+	if len(args) > 0 && args[0] == "--udp" {
+		udp = true
+		args = args[1:]
+	}
 	if len(args) != 2 {
-		return "", 0, 0, fmt.Errorf("forward takes an address and one local:remote mapping")
+		return "", 0, 0, false, fmt.Errorf("forward takes [--udp] an address and one local:remote mapping")
 	}
 	if !strings.HasPrefix(args[0], "tc") {
-		return "", 0, 0, fmt.Errorf("%q is not a tailcat address", args[0])
+		return "", 0, 0, false, fmt.Errorf("%q is not a tailcat address", args[0])
 	}
 	l, r, ok := strings.Cut(args[1], ":")
 	if !ok {
-		return "", 0, 0, fmt.Errorf("mapping %q must be local:remote", args[1])
+		return "", 0, 0, false, fmt.Errorf("mapping %q must be local:remote", args[1])
 	}
 	local, err := parsePort(l)
 	if err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, false, err
 	}
 	remote, err := parsePort(r)
 	if err != nil {
-		return "", 0, 0, err
+		return "", 0, 0, false, err
 	}
-	return tailcat.Addr(args[0]), local, remote, nil
+	return tailcat.Addr(args[0]), local, remote, udp, nil
 }
 
 func parsePort(s string) (uint16, error) {

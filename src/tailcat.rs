@@ -129,8 +129,13 @@ pub enum Role {
     RecvForward,
     PortHost,
     PortJoin,
+    /// VOIP room TCP (text chat, channels, control, file attachments):
+    /// always the official TailCat with the hybrid post-quantum handshake.
     VoipHost,
     VoipJoin,
+    /// VOIP room UDP media (voice, screen share video and sound): kc-voip --udp.
+    VoipMediaHost,
+    VoipMediaJoin,
     /// The Hub, hosted or joined: always the official TailCat.
     HubHost,
     HubJoin,
@@ -143,15 +148,18 @@ pub enum Role {
 }
 
 impl Role {
-    /// Rooms run the helper (they need UDP); everything else runs the
-    /// official tailcat.exe.
+    /// Only UDP traffic (VOIP voice/screen share and game sessions) runs the
+    /// helper; everything TCP — including VOIP chat and file attachments — runs
+    /// the official tailcat.exe.
     pub fn binary(self) -> Binary {
         match self {
-            Role::VoipHost | Role::VoipJoin | Role::GameHost | Role::GameJoin => Binary::Voip,
+            Role::VoipMediaHost | Role::VoipMediaJoin | Role::GameHost | Role::GameJoin => Binary::Voip,
             Role::ShareHost
             | Role::RecvForward
             | Role::PortHost
             | Role::PortJoin
+            | Role::VoipHost
+            | Role::VoipJoin
             | Role::HubHost
             | Role::HubJoin
             | Role::HubScan => {
@@ -164,7 +172,7 @@ impl Role {
     /// hybrid (post-quantum) handshake on the official TailCat; see
     /// [`hybrid_args`]. (`kc-voip` is always hybrid; see [`checked_args`].)
     pub fn hybrid(self) -> bool {
-        matches!(self, Role::ShareHost | Role::RecvForward | Role::PortHost | Role::PortJoin)
+        matches!(self, Role::ShareHost | Role::RecvForward | Role::PortHost | Role::PortJoin | Role::VoipHost | Role::VoipJoin)
     }
 }
 
@@ -409,12 +417,20 @@ const PSK_MISSING: &str =
 /// - `forward` on `kc-voip` (rooms and game sessions) only goes to an
 ///   address for TailCat's hybrid post-quantum handshake, which `kc-voip`
 ///   always serves. One without is from an older Portside.
+fn forward_addr(args: &[String]) -> Option<&str> {
+    let mut rest = args.get(1..)?;
+    if rest.first().map(String::as_str) == Some("--udp") {
+        rest = &rest[1..];
+    }
+    rest.first().map(String::as_str)
+}
+
 pub fn checked_args(binary: Binary, args: &[String]) -> Result<Vec<String>, String> {
     let mut out = args.to_vec();
     match args.first().map(String::as_str) {
         Some("serve") if binary == Binary::Official => out.insert(1, "--psk=true".into()),
-        Some("forward") if !args.get(1).is_some_and(|a| has_psk(a)) => return Err(PSK_MISSING.into()),
-        Some("forward") if binary == Binary::Voip && !args.get(1).is_some_and(|a| is_hybrid(a)) => {
+        Some("forward") if !forward_addr(args).is_some_and(has_psk) => return Err(PSK_MISSING.into()),
+        Some("forward") if binary == Binary::Voip && !forward_addr(args).is_some_and(is_hybrid) => {
             return Err(HYBRID_MISSING.into())
         }
         _ => {}
@@ -438,7 +454,7 @@ const HYBRID_MISSING: &str =
 pub fn hybrid_args(mut args: Vec<String>) -> Result<Vec<String>, String> {
     match args.first().map(String::as_str) {
         Some("serve") => args.insert(1, "--hybrid".into()),
-        Some("forward") if !args.get(1).is_some_and(|a| is_hybrid(a)) => return Err(HYBRID_MISSING.into()),
+        Some("forward") if !forward_addr(&args).is_some_and(is_hybrid) => return Err(HYBRID_MISSING.into()),
         _ => {}
     }
     Ok(args)
@@ -979,16 +995,26 @@ mod job {
 mod tests {
     use super::*;
 
-    /// Whatever needs UDP (rooms and game sessions) runs the UDP TailCat;
-    /// the Hub, File Share, Ports and Mounts stay on the official
-    /// tailcat.exe, each with its own home folder.
+    /// Only UDP traffic (VOIP voice/screen share and game sessions) runs the
+    /// UDP TailCat; VOIP chat/files, the Hub, File Share, Ports and Mounts
+    /// stay on the official tailcat.exe, each with its own home folder.
     #[test]
     fn udp_uses_the_helper_and_the_rest_the_official_build() {
-        for r in [Role::VoipHost, Role::VoipJoin, Role::GameHost, Role::GameJoin] {
+        for r in [Role::VoipMediaHost, Role::VoipMediaJoin, Role::GameHost, Role::GameJoin] {
             assert_eq!(r.binary(), Binary::Voip, "{r:?}");
         }
-        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin, Role::HubHost, Role::HubJoin, Role::HubScan] {
-            assert_eq!(r.binary(), Binary::Official);
+        for r in [
+            Role::VoipHost,
+            Role::VoipJoin,
+            Role::ShareHost,
+            Role::RecvForward,
+            Role::PortHost,
+            Role::PortJoin,
+            Role::HubHost,
+            Role::HubJoin,
+            Role::HubScan,
+        ] {
+            assert_eq!(r.binary(), Binary::Official, "{r:?}");
         }
         assert_ne!(Binary::Voip.file_name(), Binary::Official.file_name());
         assert_ne!(Binary::Voip.home_name(), Binary::Official.home_name());
@@ -1195,9 +1221,12 @@ mod tests {
             assert_eq!(checked_args(b, &v(&["forward", HYBRID_NO_PSK_08, "5000:80"])).unwrap_err(), PSK_MISSING);
             assert!(checked_args(b, &v(&["forward"])).is_err());
         }
-        // Rooms and game sessions (kc-voip) join hybrid addresses only.
+        // Rooms and game sessions (kc-voip) join hybrid addresses only (with or without --udp).
+        assert!(checked_args(Binary::Voip, &v(&["forward", "--udp", HYBRID_08, "5000:80"])).is_ok());
+        assert_eq!(checked_args(Binary::Voip, &v(&["forward", "--udp", NO_PSK_07, "5000:80"])).unwrap_err(), PSK_MISSING);
         for a in [PSK_07, PSK_08, EMBEDDED_07] {
             assert_eq!(checked_args(Binary::Voip, &v(&["forward", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
+            assert_eq!(checked_args(Binary::Voip, &v(&["forward", "--udp", a, "5000:80"])).unwrap_err(), HYBRID_MISSING);
         }
     }
 
@@ -1212,7 +1241,7 @@ mod tests {
     #[test]
     fn shares_and_ports_are_hybrid_at_both_ends() {
         let v = |a: &[&str]| a.iter().map(|s| s.to_string()).collect::<Vec<_>>();
-        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin] {
+        for r in [Role::ShareHost, Role::RecvForward, Role::PortHost, Role::PortJoin, Role::VoipHost, Role::VoipJoin] {
             assert!(r.hybrid() && r.binary() == Binary::Official, "{r:?}");
         }
         // Serving: --hybrid, beside the pre-shared key.

@@ -1,14 +1,19 @@
-//! The room a VOIP host runs: one text channel, voice channels (one to start
-//! with; the host can add more and move people between them), screen shares,
-//! file attachments, and the list of who's here. It listens on
-//! 127.0.0.1 only, TCP and UDP on the same port; friends reach it through
-//! `kc-voip serve` (TailCat), so every byte between members crosses the
-//! encrypted tunnel. The host joins their own room over loopback, which never
-//! leaves the PC.
+//! The room a VOIP host runs: text channels (like Discord: `#general` plus
+//! any channels the host adds, with replies, reactions, edits, deletes, pins,
+//! typing indicators and file attachments), voice channels, screen shares, and
+//! the list of who's here.
 //!
-//! TCP carries names, chat, control and attachments (see `wire`). Voice and
-//! screen video are UDP datagrams only (see `media`), from members who have
-//! registered their UDP address with the key from their welcome.
+//! Transport split:
+//! - **TCP** listens on `127.0.0.1` and `[::1]` (`port`) and is exposed through
+//!   the **official TailCat** (`tailcat serve --hybrid --psk=true`), carrying
+//!   names, text chat, channels, control messages and file attachments (`wire`).
+//! - **UDP** listens on `127.0.0.1` (`udp_port`) and is exposed through
+//!   `kc-voip serve --udp`, carrying voice, screen share video, screen share
+//!   audio, NACKs and bitrate reports (`media`) from members who registered
+//!   their UDP address with the key from their welcome.
+//!
+//! The host joins their own room over loopback (both TCP and UDP), which never
+//! leaves the PC.
 //!
 //! Voice is relayed, not mixed: each speaker's packets go to everyone else in
 //! their voice channel, and each member mixes what they receive. Screen video
@@ -18,13 +23,13 @@
 //! frame-rate layers their connection keeps up with, so one slow connection
 //! doesn't lower the picture for the others (see `media::Thinning`).
 //!
-//! The host (the member who presented the host token) can mute anyone for
-//! everyone, and disconnect them. Everyone is told when that happens.
+//! The host (the member who presented the host token) can manage text and voice
+//! channels, move members, mute anyone for everyone, and disconnect them.
 
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{ErrorKind, Read, Write};
-use std::net::{Ipv4Addr, Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
@@ -39,6 +44,9 @@ use super::wire::{self, Out};
 const HISTORY: usize = 200;
 const MAX_NAME: usize = 32;
 const MAX_TEXT: usize = 2000;
+const MAX_TOPIC: usize = 200;
+const MAX_PINS: usize = 50;
+const MAX_REACTIONS: usize = 16;
 /// Members ping every 30 seconds; one that's silent this long is gone.
 const IDLE: Duration = Duration::from_secs(100);
 const QUEUE: usize = 512;
@@ -46,8 +54,10 @@ const QUEUE: usize = 512;
 const FILES_QUEUE: usize = 64;
 /// A sharer is asked for a key frame at most this often because of drops.
 const KEY_RETRY: Duration = Duration::from_secs(1);
-/// The room protocol version members must speak (3: voice and video over UDP).
-pub const PROTOCOL: u64 = 3;
+/// The room protocol version members must speak:
+/// 5 = official TailCat TCP for chat/files + dedicated `kc-voip --udp` media
+///     tunnel + Discord-style multi-channel chat features.
+pub const PROTOCOL: u64 = 5;
 /// How much of each screen share the room keeps, to resend missed pieces.
 const VIDEO_KEEP: Duration = Duration::from_secs(1);
 const VIDEO_KEEP_BYTES: usize = 8 * 1024 * 1024;
@@ -55,12 +65,18 @@ const VIDEO_KEEP_BYTES: usize = 8 * 1024 * 1024;
 pub const MAX_WATCH: usize = 4;
 /// Voice channels in one room.
 const MAX_CHANNELS: usize = 8;
+/// Text channels in one room.
+const MAX_TEXT_CHANNELS: usize = 12;
 /// A sharer's preview picture for the others' tiles (base64 JPEG).
 const MAX_THUMB: usize = 96 * 1024;
 /// Ringing again waits this long.
 const RING_AGAIN: Duration = Duration::from_secs(8);
+/// Typing broadcasts are throttled per member.
+const TYPING_EVERY: Duration = Duration::from_secs(2);
 /// The voice channel everyone starts in.
 pub const GENERAL: u16 = 1;
+/// The default text channel (`#general`), always present.
+pub const TEXT_GENERAL: u16 = 1;
 /// Largest single attachment, and all attachments in one room together.
 pub const MAX_ATTACHMENT: u64 = 100 * 1024 * 1024;
 const MAX_ROOM_FILES: u64 = 1024 * 1024 * 1024;
@@ -91,6 +107,8 @@ struct Member {
     thumb: Option<String>,
     /// When they last rang someone.
     rang: Option<Instant>,
+    /// When they last sent a typing event.
+    typed: Option<Instant>,
     /// When this sharer was last asked for a key frame.
     key_asked: Option<Instant>,
     /// Lets this member's files connection and UDP address attach to them.
@@ -173,13 +191,25 @@ struct Attachment {
     size: u64,
 }
 
+struct TextChannel {
+    id: u16,
+    name: String,
+    topic: String,
+    history: VecDeque<Value>,
+}
+
 struct Room {
     name: String,
     members: Vec<Member>,
     /// Voice channels: id and name. Never empty; [`GENERAL`] is always there.
     channels: Vec<(u16, String)>,
     next_channel: u16,
-    history: VecDeque<Value>,
+    /// Text channels: [`TEXT_GENERAL`] (`#general`) is always there.
+    text_channels: Vec<TextChannel>,
+    next_text_channel: u16,
+    /// The room's UDP media tunnel: `(udp_port, kc-voip address)` once ready.
+    media_port: u16,
+    media_addr: Option<String>,
     next_id: u16,
     next_msg: u64,
     attachments: HashMap<u32, Attachment>,
@@ -189,7 +219,10 @@ struct Room {
 }
 
 pub struct RoomServer {
+    /// TCP port (official TailCat: chat, channels, control, file attachments).
     pub port: u16,
+    /// UDP port (`kc-voip --udp`: voice, screen share video and sound).
+    pub udp_port: u16,
     /// Lets the host's own connection be marked as the host. It never leaves
     /// this PC: the host connects over loopback.
     pub host_token: String,
@@ -212,29 +245,46 @@ pub fn clean(s: &str, max: usize) -> String {
     s.trim().chars().take(max).collect()
 }
 
+/// Discord-style text channel name: lowercase, spaces become hyphens.
+pub fn clean_text_channel(s: &str) -> String {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for c in s.trim().chars() {
+        if c.is_control() {
+            continue;
+        }
+        if c.is_whitespace() || c == '_' || c == '-' {
+            if !out.is_empty() && !prev_dash {
+                out.push('-');
+                prev_dash = true;
+            }
+        } else if c.is_alphanumeric() {
+            for lc in c.to_lowercase() {
+                out.push(lc);
+            }
+            prev_dash = false;
+        }
+        if out.chars().count() >= 32 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
 pub fn is_image(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
     [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e))
 }
 
-/// A TCP listener and a UDP socket on the same 127.0.0.1 port.
-pub fn bind_pair() -> Result<(TcpListener, UdpSocket), String> {
-    let mut last = String::new();
-    for _ in 0..20 {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Couldn't open the room: {e}"))?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
-        match UdpSocket::bind((Ipv4Addr::LOCALHOST, port)) {
-            Ok(udp) => return Ok((listener, udp)),
-            Err(e) => last = e.to_string(),
-        }
-    }
-    Err(format!("Couldn't open the room for voice: {last}"))
-}
-
 impl RoomServer {
     pub fn start(name: &str, files_dir: PathBuf) -> Result<RoomServer, String> {
-        let (listener, udp) = bind_pair()?;
-        let port = listener.local_addr().map_err(|e| e.to_string())?.port();
+        // TCP listens on both 127.0.0.1 and [::1] because the official TailCat
+        // tries ::1 before 127.0.0.1 when proxying to localhost:<port>.
+        let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't open the room: {e}"))?;
+        let port = v4.local_addr().map_err(|e| e.to_string())?.port();
+        // UDP listens on its own 127.0.0.1 port for kc-voip --udp.
+        let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Couldn't open the room for voice: {e}"))?;
+        let udp_port = udp.local_addr().map_err(|e| e.to_string())?.port();
         let dir = files_dir.join(format!("room-{port}"));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make a folder for attachments: {e}"))?;
@@ -244,7 +294,15 @@ impl RoomServer {
             members: Vec::new(),
             channels: vec![(GENERAL, "General".into())],
             next_channel: GENERAL + 1,
-            history: VecDeque::new(),
+            text_channels: vec![TextChannel {
+                id: TEXT_GENERAL,
+                name: "general".into(),
+                topic: String::new(),
+                history: VecDeque::new(),
+            }],
+            next_text_channel: TEXT_GENERAL + 1,
+            media_port: udp_port,
+            media_addr: None,
             next_id: 1,
             next_msg: 1,
             attachments: HashMap::new(),
@@ -256,18 +314,30 @@ impl RoomServer {
         let host_token = token();
         let (ur, us) = (room.clone(), stop.clone());
         std::thread::spawn(move || serve_udp(udp, &ur, &us));
-        let (r, s, t) = (room.clone(), stop.clone(), host_token.clone());
-        std::thread::spawn(move || {
-            for stream in listener.incoming() {
-                if s.load(Ordering::Relaxed) {
-                    break;
+        for listener in std::iter::once(v4).chain(v6) {
+            let (r, s, t) = (room.clone(), stop.clone(), host_token.clone());
+            std::thread::spawn(move || {
+                for stream in listener.incoming() {
+                    if s.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let Ok(stream) = stream else { continue };
+                    let (r, t) = (r.clone(), t.clone());
+                    std::thread::spawn(move || serve_member(stream, &r, &t));
                 }
-                let Ok(stream) = stream else { continue };
-                let (r, t) = (r.clone(), t.clone());
-                std::thread::spawn(move || serve_member(stream, &r, &t));
-            }
-        });
-        Ok(RoomServer { port, host_token, stop, room })
+            });
+        }
+        Ok(RoomServer { port, udp_port, host_token, stop, room })
+    }
+
+    /// Publishes the room's `kc-voip --udp` address so joined members can open
+    /// their UDP media tunnel for voice and screen sharing.
+    pub fn set_media(&self, addr: String) {
+        if let Ok(mut r) = self.room.lock() {
+            r.media_addr = Some(addr.clone());
+            let msg = json!({ "t": "media", "port": r.media_port, "addr": addr });
+            broadcast(&r, &msg);
+        }
     }
 }
 
@@ -284,6 +354,7 @@ impl Drop for RoomServer {
             let _ = std::fs::remove_dir_all(&room.dir);
         }
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
+        let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv6Addr::LOCALHOST, self.port)), Duration::from_millis(300));
     }
 }
 
@@ -292,9 +363,43 @@ fn send(tx: &SyncSender<Out>, bytes: Vec<u8>) {
     if let Err(TrySendError::Full(_)) = tx.try_send(Out::Frame(bytes)) {}
 }
 
+fn text_channels_json(room: &Room) -> Value {
+    json!(room
+        .text_channels
+        .iter()
+        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic }))
+        .collect::<Vec<_>>())
+}
+
+fn media_json(room: &Room) -> Value {
+    match &room.media_addr {
+        Some(addr) => json!({ "port": room.media_port, "addr": addr }),
+        None => Value::Null,
+    }
+}
+
+fn all_history(room: &Room) -> Vec<Value> {
+    let mut out = Vec::new();
+    for tc in &room.text_channels {
+        out.extend(tc.history.iter().cloned());
+    }
+    out.sort_by_key(|m| m["id"].as_u64().unwrap_or(0));
+    out
+}
+
+fn resolve_text_channel(room: &Room, wanted: Option<u64>) -> u16 {
+    if let Some(cid) = wanted.map(|c| c as u16) {
+        if room.text_channels.iter().any(|c| c.id == cid) {
+            return cid;
+        }
+    }
+    TEXT_GENERAL
+}
+
 fn members_json(room: &Room) -> Value {
     json!({
         "t": "members",
+        "room": room.name,
         "members": room.members.iter().map(|m| json!({
             "id": m.id, "name": m.name, "host": m.host, "voice": m.voice,
             "muted": m.muted, "deaf": m.deaf, "smuted": m.server_muted,
@@ -303,6 +408,7 @@ fn members_json(room: &Room) -> Value {
             "watchers": if m.screen.is_some() { room.members.iter().filter(|o| o.watches(m.id)).count() } else { 0 },
         })).collect::<Vec<_>>(),
         "channels": room.channels.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
+        "textChannels": text_channels_json(room),
     })
 }
 
@@ -313,18 +419,39 @@ fn broadcast(room: &Room, v: &Value) {
     }
 }
 
-fn system(room: &mut Room, text: String) {
-    let msg = json!({ "t": "chat", "id": room.next_msg, "system": true, "text": text, "ts": now() });
+fn system_in(room: &mut Room, channel: u16, text: String) {
+    let msg = json!({ "t": "chat", "id": room.next_msg, "channel": channel, "system": true, "text": text, "ts": now() });
     room.next_msg += 1;
-    push_history(room, msg.clone());
+    push_history(room, channel, msg.clone());
     broadcast(room, &msg);
 }
 
-fn push_history(room: &mut Room, msg: Value) {
-    if room.history.len() >= HISTORY {
-        room.history.pop_front();
+fn system(room: &mut Room, text: String) {
+    system_in(room, TEXT_GENERAL, text);
+}
+
+fn push_history(room: &mut Room, channel: u16, msg: Value) {
+    let Some(tc) = room.text_channels.iter_mut().find(|c| c.id == channel) else { return };
+    if tc.history.len() >= HISTORY {
+        tc.history.pop_front();
     }
-    room.history.push_back(msg);
+    tc.history.push_back(msg);
+}
+
+fn reply_snippet(room: &Room, channel: u16, reply_id: Option<u64>) -> Option<(u64, String, String)> {
+    let rid = reply_id?;
+    let tc = room.text_channels.iter().find(|c| c.id == channel)?;
+    let orig = tc.history.iter().find(|m| m["id"].as_u64() == Some(rid) && m["system"] != true)?;
+    let author = orig["name"].as_str().unwrap_or("Someone").to_string();
+    let text = orig["text"].as_str().unwrap_or("");
+    let preview = if !text.is_empty() {
+        clean(text, 120)
+    } else if let Some(fname) = orig["file"]["name"].as_str() {
+        format!("Attachment: {fname}")
+    } else {
+        "Message".into()
+    };
+    Some((rid, author, preview))
 }
 
 /// Asks a sharer for a key frame: always when `now` (a new viewer), otherwise
@@ -558,13 +685,19 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
             let _ = std::fs::rename(&u.path, &path);
             r.attachments.insert(aid, Attachment { path, name: u.name.clone(), size: u.size });
             let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
+            let ch = resolve_text_channel(r, msg["channel"].as_u64());
             let name = r.members[me].name.clone();
-            let out = json!({
-                "t": "chat", "id": r.next_msg, "from": id, "name": name, "text": text, "ts": now(),
+            let mut out = json!({
+                "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now(),
                 "file": { "aid": aid, "name": u.name, "size": u.size, "image": is_image(&u.name) },
             });
+            if let Some((rid, rauthor, rtext)) = reply_snippet(r, ch, msg["replyTo"].as_u64()) {
+                out["replyTo"] = json!(rid);
+                out["replyAuthor"] = json!(rauthor);
+                out["replyText"] = json!(rtext);
+            }
             r.next_msg += 1;
-            push_history(r, out.clone());
+            push_history(r, ch, out.clone());
             broadcast(r, &out);
             send(reply, wire::json(&json!({ "t": "attach.ok", "tid": tid })));
         }
@@ -616,9 +749,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     if hello["t"] != "hello" {
         return;
     }
-    // Voice and video moved to UDP in protocol 3; older versions send them on TCP.
     if hello["v"].as_u64().unwrap_or(1) < PROTOCOL {
-        let bye = json!({ "t": "closed", "reason": "This room needs Portside (KittyConnect) 0.6 or newer. Update it (the Launcher can do it) and join again." });
+        let bye = json!({ "t": "closed", "reason": "This room needs a newer Portside (VOIP channels and split TCP/UDP). Update it (the Launcher can do it) and join again." });
         let _ = reader.write_all(&wire::json(&bye));
         return;
     }
@@ -657,6 +789,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             channel: GENERAL,
             thumb: None,
             rang: None,
+            typed: None,
             key_asked: None,
             key: key.clone(),
             tx: tx.clone(),
@@ -666,8 +799,21 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             layers: hello["layers"] == true,
             thin: HashMap::new(),
         });
-        // "udp": voice and video go as UDP datagrams to this port.
-        let welcome = json!({ "t": "welcome", "you": id, "name": name, "room": r.name, "history": r.history, "host": host, "key": key, "udp": true, "v": PROTOCOL });
+        // "media": the room's dedicated kc-voip --udp tunnel for voice & screen share.
+        let welcome = json!({
+            "t": "welcome",
+            "you": id,
+            "name": name,
+            "room": r.name,
+            "history": all_history(&r),
+            "textChannels": text_channels_json(&r),
+            "channels": r.channels.iter().map(|(cid, cname)| json!({ "id": cid, "name": cname })).collect::<Vec<_>>(),
+            "host": host,
+            "key": key,
+            "udp": true,
+            "media": media_json(&r),
+            "v": PROTOCOL,
+        });
         send(&tx, wire::json(&welcome));
         for m in r.members.iter().filter(|m| m.screen.is_some()) {
             if let Some(img) = &m.thumb {
@@ -700,11 +846,109 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                 if text.is_empty() {
                     continue;
                 }
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
                 let name = r.members[me].name.clone();
-                let out = json!({ "t": "chat", "id": r.next_msg, "from": id, "name": name, "text": text, "ts": now() });
+                let mut out = json!({ "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now() });
+                if let Some((rid, rauthor, rtext)) = reply_snippet(&r, ch, msg["replyTo"].as_u64()) {
+                    out["replyTo"] = json!(rid);
+                    out["replyAuthor"] = json!(rauthor);
+                    out["replyText"] = json!(rtext);
+                }
                 r.next_msg += 1;
-                push_history(&mut r, out.clone());
+                push_history(&mut r, ch, out.clone());
                 broadcast(&r, &out);
+            }
+            "chat.edit" => {
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let mid = msg["id"].as_u64().unwrap_or(0);
+                let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
+                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
+                let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                if m["from"].as_u64() != Some(id as u64) {
+                    continue;
+                }
+                if text.is_empty() && m["file"].is_null() {
+                    continue;
+                }
+                m["text"] = json!(text);
+                m["edited"] = json!(true);
+                broadcast(&r, &json!({ "t": "chat.edit", "channel": ch, "id": mid, "text": text }));
+            }
+            "chat.delete" => {
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let mid = msg["id"].as_u64().unwrap_or(0);
+                let is_host = r.members[me].host;
+                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
+                let Some(pos) = tc.history.iter().position(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                if !is_host && tc.history[pos]["from"].as_u64() != Some(id as u64) {
+                    continue;
+                }
+                tc.history.remove(pos);
+                broadcast(&r, &json!({ "t": "chat.delete", "channel": ch, "id": mid }));
+            }
+            "chat.react" => {
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let mid = msg["id"].as_u64().unwrap_or(0);
+                let emoji: String = msg["emoji"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(16).collect();
+                if emoji.is_empty() {
+                    continue;
+                }
+                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
+                let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                if !m["reactions"].is_object() {
+                    m["reactions"] = json!({});
+                }
+                let map = m["reactions"].as_object_mut().unwrap();
+                if !map.contains_key(&emoji) && map.len() >= MAX_REACTIONS {
+                    continue;
+                }
+                let arr = map.entry(emoji.clone()).or_insert_with(|| json!([])).as_array_mut().unwrap();
+                let id_val = json!(id);
+                if let Some(p) = arr.iter().position(|v| v == &id_val) {
+                    arr.remove(p);
+                } else {
+                    arr.push(id_val);
+                }
+                if arr.is_empty() {
+                    map.remove(&emoji);
+                }
+                let reactions = m["reactions"].clone();
+                broadcast(&r, &json!({ "t": "chat.react", "channel": ch, "id": mid, "reactions": reactions }));
+            }
+            "chat.pin" => {
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let mid = msg["id"].as_u64().unwrap_or(0);
+                let pin = msg["pin"].as_bool().unwrap_or(true);
+                let actor = r.members[me].name.clone();
+                let mut changed = false;
+                if let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) {
+                    let current_pins = tc.history.iter().filter(|m| m["pinned"] == true).count();
+                    if let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) {
+                        let was = m["pinned"] == true;
+                        if was != pin && (!pin || current_pins < MAX_PINS) {
+                            m["pinned"] = json!(pin);
+                            changed = true;
+                        }
+                    }
+                }
+                if changed {
+                    broadcast(&r, &json!({ "t": "chat.pin", "channel": ch, "id": mid, "pinned": pin }));
+                    if pin {
+                        system_in(&mut r, ch, format!("{actor} pinned a message to this channel."));
+                    }
+                }
+            }
+            "typing" => {
+                if r.members[me].typed.is_some_and(|t| t.elapsed() < TYPING_EVERY) {
+                    continue;
+                }
+                r.members[me].typed = Some(Instant::now());
+                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let name = r.members[me].name.clone();
+                let bytes = wire::json(&json!({ "t": "typing", "channel": ch, "id": id, "name": name }));
+                for o in r.members.iter().filter(|o| o.id != id) {
+                    send(&o.tx, bytes.clone());
+                }
             }
             "voice" => {
                 let on = msg["on"].as_bool().unwrap_or(false);
@@ -825,6 +1069,66 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             "attach.begin" | "attach.end" | "attach.get" => attachment(&mut r, me, &msg, &mut uploads, &tx),
 
             // ------------------------------------------------- host controls
+            "room.rename" => {
+                if !r.members[me].host {
+                    continue;
+                }
+                let name = clean(msg["name"].as_str().unwrap_or(""), 40);
+                if name.is_empty() || name == r.name {
+                    continue;
+                }
+                r.name = name;
+                let members = members_json(&r);
+                broadcast(&r, &members);
+            }
+            "tchannels" => {
+                if !r.members[me].host {
+                    continue;
+                }
+                let host_name = r.members[me].name.clone();
+                match msg["action"].as_str().unwrap_or("") {
+                    "add" => {
+                        let name = clean_text_channel(msg["name"].as_str().unwrap_or(""));
+                        if name.is_empty() || r.text_channels.len() >= MAX_TEXT_CHANNELS {
+                            continue;
+                        }
+                        let topic = clean(msg["topic"].as_str().unwrap_or(""), MAX_TOPIC);
+                        let cid = r.next_text_channel;
+                        r.next_text_channel = r.next_text_channel.wrapping_add(1).max(TEXT_GENERAL + 1);
+                        r.text_channels.push(TextChannel { id: cid, name: name.clone(), topic, history: VecDeque::new() });
+                        let members = members_json(&r);
+                        broadcast(&r, &members);
+                        system(&mut r, format!("{host_name} created #{name}"));
+                    }
+                    "edit" => {
+                        let cid = msg["channel"].as_u64().unwrap_or(0) as u16;
+                        let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == cid) else { continue };
+                        if let Some(raw_name) = msg["name"].as_str() {
+                            let name = clean_text_channel(raw_name);
+                            if !name.is_empty() {
+                                tc.name = name;
+                            }
+                        }
+                        if let Some(raw_topic) = msg["topic"].as_str() {
+                            tc.topic = clean(raw_topic, MAX_TOPIC);
+                        }
+                        let members = members_json(&r);
+                        broadcast(&r, &members);
+                    }
+                    "remove" => {
+                        let cid = msg["channel"].as_u64().unwrap_or(0) as u16;
+                        if cid == TEXT_GENERAL {
+                            continue;
+                        }
+                        let Some(pos) = r.text_channels.iter().position(|c| c.id == cid) else { continue };
+                        let removed = r.text_channels.remove(pos);
+                        let members = members_json(&r);
+                        broadcast(&r, &members);
+                        system(&mut r, format!("{host_name} removed #{}", removed.name));
+                    }
+                    _ => {}
+                }
+            }
             "channels" => {
                 if !r.members[me].host {
                     continue;

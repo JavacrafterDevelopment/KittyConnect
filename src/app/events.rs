@@ -82,7 +82,7 @@ impl App {
                     }
                 }
             }
-            Role::VoipHost | Role::VoipJoin => return self.voip.on_tailcat(role, id, ev),
+            Role::VoipHost | Role::VoipJoin | Role::VoipMediaHost | Role::VoipMediaJoin => return self.voip.on_tailcat(role, id, ev),
             Role::HubHost | Role::HubJoin => return self.hub.on_tailcat(role, id, ev),
             Role::GameHost | Role::GameJoin => return self.api.on_tailcat(role, id, ev),
             _ => return false,

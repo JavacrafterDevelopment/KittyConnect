@@ -1,8 +1,16 @@
-//! VOIP: a temporary room with a text channel and a voice channel, hosted on
-//! one PC and joined through a TailCat code. Names, messages, voice and video
-//! only ever travel inside the encrypted tunnel (or over loopback, for the
-//! host). Rooms run on `kc-voip`, the TailCat-library helper that carries UDP
-//! as well as TCP: chat and attachments use TCP, voice and screen video UDP.
+//! VOIP: a Discord-style room with multiple text channels, voice channels,
+//! screen sharing, and file attachments, hosted on one PC and joined through a
+//! single room code.
+//!
+//! Transport split:
+//! - **Official TailCat (TCP, `--hybrid --psk=true`)**: room control, presence,
+//!   text channels (messages, replies, edits, deletes, reactions, pins, typing)
+//!   and file attachments (`Role::VoipHost` / `Role::VoipJoin`).
+//! - **`kc-voip --udp` (UDP, `--hybrid --psk=true`)**: voice, screen share
+//!   video, screen share audio, NACKs and bitrate reports
+//!   (`Role::VoipMediaHost` / `Role::VoipMediaJoin`). Its address travels
+//!   inside the encrypted TCP room tunnel so users still only ever share one
+//!   code.
 
 pub mod aec;
 pub mod audio;
@@ -13,6 +21,7 @@ pub mod share_audio;
 pub mod wire;
 
 use std::collections::{HashMap, VecDeque};
+use std::net::{Ipv4Addr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -137,7 +146,7 @@ struct NativeShare {
     preview: Arc<AtomicBool>,
 }
 
-const CHAT_KEEP: usize = 500;
+const CHAT_KEEP: usize = 1200;
 /// How often a sharer sends the room a new preview of their share.
 const SHARE_THUMB_EVERY: Duration = Duration::from_secs(4);
 
@@ -205,10 +214,18 @@ pub struct Voip {
     pub notice: String,
     room: String,
     my_name: String,
+    my_key: String,
     me: u16,
     code: Option<String>,
     server: Option<server::RoomServer>,
+    /// Official TailCat TCP tunnel (text chat, control, file attachments).
     proc: Option<Proc>,
+    /// Dedicated `kc-voip --udp` tunnel (voice, screen share video & audio).
+    media_proc: Option<Proc>,
+    media_link: Link,
+    media_error: String,
+    media_addr: Option<String>,
+    proxy: Option<EventLoopProxy<UserEvent>>,
     conn: Option<client::Conn>,
     engine: Option<audio::Engine>,
     meter_stop: Option<Arc<AtomicBool>>,
@@ -220,6 +237,10 @@ pub struct Voip {
     deaf: bool,
     voice_error: String,
     devices: String,
+    input_device: Option<String>,
+    output_device: Option<String>,
+    input_devices: Vec<String>,
+    output_devices: Vec<String>,
     link: Link,
     ping_n: u64,
     pings: HashMap<u64, Instant>,
@@ -254,6 +275,10 @@ pub struct Voip {
     channel: u16,
     /// The room's voice channels, as it last listed them.
     channels: Vec<Value>,
+    /// The room's text channels (`#general` and host-created channels).
+    text_channels: Vec<Value>,
+    /// Which text channel the user is currently viewing (used for drag-and-drop).
+    active_text_channel: u16,
     next_tid: u32,
     uploads: Vec<UploadState>,
     downloads: HashMap<u32, DownloadState>,
@@ -273,10 +298,16 @@ impl Default for Voip {
             notice: String::new(),
             room: String::new(),
             my_name: String::new(),
+            my_key: String::new(),
             me: 0,
             code: None,
             server: None,
             proc: None,
+            media_proc: None,
+            media_link: Link::default(),
+            media_error: String::new(),
+            media_addr: None,
+            proxy: None,
             conn: None,
             engine: None,
             meter_stop: None,
@@ -288,6 +319,10 @@ impl Default for Voip {
             deaf: false,
             voice_error: String::new(),
             devices: String::new(),
+            input_device: None,
+            output_device: None,
+            input_devices: Vec::new(),
+            output_devices: Vec::new(),
             link: Link::default(),
             ping_n: 0,
             pings: HashMap::new(),
@@ -310,6 +345,8 @@ impl Default for Voip {
             watching: Vec::new(),
             channel: server::GENERAL,
             channels: Vec::new(),
+            text_channels: Vec::new(),
+            active_text_channel: server::TEXT_GENERAL,
             next_tid: 1,
             uploads: Vec::new(),
             downloads: HashMap::new(),
@@ -334,13 +371,30 @@ impl Voip {
         self.st == "live"
     }
 
+    pub fn active_text_channel(&self) -> u16 {
+        self.active_text_channel
+    }
+
+    pub fn select_text_channel(&mut self, ch: u16) {
+        if self.text_channels.is_empty() || self.text_channels.iter().any(|c| c["id"].as_u64() == Some(ch as u64)) {
+            self.active_text_channel = ch;
+        } else {
+            self.active_text_channel = server::TEXT_GENERAL;
+        }
+    }
+
     fn reset(&mut self) {
         self.stop_voice();
         self.conn = None;
+        self.media_proc = None;
         self.proc = None;
         self.server = None;
         self.mode = Mode::Off;
         self.code = None;
+        self.my_key.clear();
+        self.media_addr = None;
+        self.media_error.clear();
+        self.media_link = Link::default();
         self.members.clear();
         self.speaking.clear();
         self.pings.clear();
@@ -359,6 +413,8 @@ impl Voip {
         self.watching.clear();
         self.channel = server::GENERAL;
         self.channels.clear();
+        self.text_channels.clear();
+        self.active_text_channel = server::TEXT_GENERAL;
         self.uploads.clear();
         self.downloads.clear();
         self.previews.clear();
@@ -366,9 +422,12 @@ impl Voip {
         self.gen += 1;
     }
 
-    /// Starts a room on this PC and joins it.
+    /// Starts a room on this PC and joins it. Text chat and file sharing are
+    /// exposed via official TailCat (TCP); voice and screen sharing via
+    /// `kc-voip --udp` (UDP).
     pub fn host(&mut self, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
         self.reset();
+        self.proxy = Some(proxy.clone());
         self.error.clear();
         self.notice.clear();
         self.chat.clear();
@@ -381,22 +440,47 @@ impl Voip {
             Ok(s) => s,
             Err(e) => return self.error = e,
         };
-        let args = vec!["serve".into(), "--key=new".into(), srv.port.to_string()];
-        match tailcat::spawn(Role::VoipHost, &args, proxy) {
+        // 1. Official TailCat TCP tunnel for text channels, room control & file attachments.
+        let tcp_args = vec!["serve".into(), "--key=new".into(), srv.port.to_string()];
+        match tailcat::spawn(Role::VoipHost, &tcp_args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
         }
-        self.conn = Some(client::connect(srv.port, name.clone(), Some(srv.host_token.clone()), self.audio.clone(), self.gen, proxy.clone()));
+        // 2. Dedicated kc-voip UDP-only tunnel for voice & screen sharing.
+        //    If kc-voip fails to start, keep the room open so TCP chat & files still work.
+        let udp_args = vec!["serve".into(), "--udp".into(), "--key=new".into(), srv.udp_port.to_string()];
+        match tailcat::spawn(Role::VoipMediaHost, &udp_args, proxy) {
+            Ok(p) => {
+                self.media_proc = Some(p);
+                self.media = "connecting";
+            }
+            Err(e) => {
+                self.log.push(format!("[UDP] {e}"));
+                self.media_error = e;
+                self.media = "failed";
+            }
+        }
+        self.conn = Some(client::connect(
+            srv.port,
+            Some(srv.udp_port),
+            name.clone(),
+            Some(srv.host_token.clone()),
+            self.audio.clone(),
+            self.gen,
+            proxy.clone(),
+        ));
         self.server = Some(srv);
         self.my_name = name;
         self.mode = Mode::Hosting;
         self.st = "starting";
-        self.media = "connecting";
+        self.refresh_devices();
     }
 
-    /// Joins someone else's room through TailCat.
+    /// Joins someone else's room through official TailCat (TCP) and attaches
+    /// the dedicated `kc-voip --udp` media tunnel once announced by the room.
     pub fn join(&mut self, input: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
         self.reset();
+        self.proxy = Some(proxy.clone());
         self.error.clear();
         self.notice.clear();
         self.chat.clear();
@@ -413,9 +497,7 @@ impl Voip {
             Ok(_) => return self.error = "That's a port code. Ask for the room code (it starts with kitty:voip:).".into(),
             Err(e) => return self.error = e,
         };
-        // The local end of the tunnel takes TCP and UDP on the same port: find
-        // one free for both, then let it go for kc-voip to listen on.
-        let local = match server::bind_pair().and_then(|(t, _udp)| t.local_addr().map(|a| a.port()).map_err(|e| e.to_string())) {
+        let local = match crate::free_port() {
             Ok(p) => p,
             Err(e) => return self.error = e,
         };
@@ -424,12 +506,59 @@ impl Voip {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
         }
-        self.conn = Some(client::connect(local, name.clone(), None, self.audio.clone(), self.gen, proxy.clone()));
+        self.conn = Some(client::connect(local, None, name.clone(), None, self.audio.clone(), self.gen, proxy.clone()));
         self.code = Some(code::voip(c.ports[0], &c.addr));
         self.my_name = name;
         self.mode = Mode::Joined;
         self.st = "starting";
         self.media = "connecting";
+        self.refresh_devices();
+    }
+
+    /// Starts the joiner's `kc-voip forward --udp` tunnel and attaches the UDP
+    /// voice/video socket to it once the room announces its media address over
+    /// the encrypted TCP tunnel.
+    fn start_join_media(&mut self, remote_port: u16, addr: String) {
+        if self.mode != Mode::Joined || self.media_proc.is_some() || remote_port == 0 {
+            return;
+        }
+        if !tailcat::has_psk(&addr) || !tailcat::is_hybrid(&addr) {
+            self.media = "failed";
+            self.media_error = "The room's voice/video address was missing its encryption key.".into();
+            return;
+        }
+        let Some(proxy) = self.proxy.clone() else { return };
+        let Some(conn) = &self.conn else { return };
+        if self.me == 0 || self.my_key.is_empty() {
+            return;
+        }
+        let local_udp = match UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).and_then(|s| s.local_addr().map(|a| a.port())) {
+            Ok(p) => p,
+            Err(e) => {
+                self.media = "failed";
+                self.media_error = format!("Couldn't pick a local UDP port for voice: {e}");
+                return;
+            }
+        };
+        let args = vec!["forward".into(), "--udp".into(), addr.clone(), format!("{local_udp}:{remote_port}")];
+        match tailcat::spawn(Role::VoipMediaJoin, &args, &proxy) {
+            Ok(p) => {
+                self.media_proc = Some(p);
+                self.media_addr = Some(addr);
+                self.media_error.clear();
+                self.media = "connecting";
+            }
+            Err(e) => {
+                self.log.push(format!("[UDP] {e}"));
+                self.media = "failed";
+                self.media_error = e;
+                return;
+            }
+        }
+        if let Err(e) = conn.attach_media(local_udp, self.me, self.my_key.clone(), self.gen, proxy) {
+            self.media = "failed";
+            self.media_error = e;
+        }
     }
 
     /// The room's code and name while we're in it, to invite people from the Hub.
@@ -467,6 +596,9 @@ impl Voip {
             "me": self.me,
             "members": self.members,
             "link": self.link.json(),
+            "mediaLink": self.media_link.json(),
+            "media": self.media,
+            "mediaError": self.media_error,
         }))
     }
 
@@ -482,27 +614,163 @@ impl Voip {
         self.notice = why;
     }
 
-    pub fn chat(&mut self, text: &str) {
+    // --------------------------------------------------- Discord chat & rooms
+
+    pub fn chat(&mut self, channel: u16, text: &str, reply_to: Option<u64>) {
         if let Some(c) = &self.conn {
             let text = text.trim();
             if !text.is_empty() {
-                c.send(json!({ "t": "chat", "text": text }));
+                let mut msg = json!({ "t": "chat", "channel": channel, "text": text });
+                if let Some(rid) = reply_to {
+                    msg["replyTo"] = json!(rid);
+                }
+                c.send(msg);
             }
         }
     }
 
+    pub fn edit_chat(&self, channel: u16, id: u64, text: &str) {
+        if let Some(c) = &self.conn {
+            c.send(json!({ "t": "chat.edit", "channel": channel, "id": id, "text": text.trim() }));
+        }
+    }
+
+    pub fn delete_chat(&self, channel: u16, id: u64) {
+        if let Some(c) = &self.conn {
+            c.send(json!({ "t": "chat.delete", "channel": channel, "id": id }));
+        }
+    }
+
+    pub fn react_chat(&self, channel: u16, id: u64, emoji: &str) {
+        if let Some(c) = &self.conn {
+            let emoji = emoji.trim();
+            if !emoji.is_empty() {
+                c.send(json!({ "t": "chat.react", "channel": channel, "id": id, "emoji": emoji }));
+            }
+        }
+    }
+
+    pub fn pin_chat(&self, channel: u16, id: u64, pin: bool) {
+        if let Some(c) = &self.conn {
+            c.send(json!({ "t": "chat.pin", "channel": channel, "id": id, "pin": pin }));
+        }
+    }
+
+    pub fn typing(&self, channel: u16) {
+        if let Some(c) = &self.conn {
+            c.send(json!({ "t": "typing", "channel": channel }));
+        }
+    }
+
+    /// Host's text channel changes: "add" (name, topic), "edit" (channel, name, topic),
+    /// or "remove" (channel).
+    pub fn text_channels(&self, msg: &Value) {
+        let Some(c) = self.conn.as_ref().filter(|_| self.is_host) else { return };
+        let action = msg["action"].as_str().unwrap_or("");
+        if matches!(action, "add" | "edit" | "remove") {
+            c.send(json!({
+                "t": "tchannels",
+                "action": action,
+                "channel": msg["channel"],
+                "name": msg["name"],
+                "topic": msg["topic"],
+            }));
+        }
+    }
+
+    pub fn rename_room(&self, name: &str) {
+        let Some(c) = self.conn.as_ref().filter(|_| self.is_host) else { return };
+        let name = name.trim();
+        if !name.is_empty() {
+            c.send(json!({ "t": "room.rename", "name": name }));
+        }
+    }
+
+    // --------------------------------------------------------- audio devices
+
+    pub fn refresh_devices(&mut self) {
+        let (ins, outs) = audio::list_devices();
+        self.input_devices = ins;
+        self.output_devices = outs;
+    }
+
+    /// Picks input/output audio devices (None / empty = system default). If
+    /// currently in voice, seamlessly hot-swaps the audio streams without
+    /// leaving the voice channel.
+    pub fn set_devices(&mut self, input: Option<String>, output: Option<String>, proxy: &EventLoopProxy<UserEvent>) {
+        if let Some(i) = input {
+            self.input_device = if i.trim().is_empty() { None } else { Some(i.trim().to_string()) };
+        }
+        if let Some(o) = output {
+            self.output_device = if o.trim().is_empty() { None } else { Some(o.trim().to_string()) };
+        }
+        self.refresh_devices();
+        if self.in_voice {
+            if let Some(s) = self.meter_stop.take() {
+                s.store(true, Ordering::Relaxed);
+            }
+            self.engine = None;
+            self.voice_error.clear();
+            if let Err(e) = self.start_voice_engine(proxy) {
+                self.voice_error = e;
+            }
+        }
+    }
+
+    fn start_voice_engine(&mut self, proxy: &EventLoopProxy<UserEvent>) -> Result<(), String> {
+        let Some(conn) = &self.conn else {
+            return Err("Not connected to the room.".into());
+        };
+        let Some(out) = conn.media_sender() else {
+            return Err(if !self.media_error.is_empty() {
+                self.media_error.clone()
+            } else if self.media == "connecting" {
+                "Voice UDP tunnel is still connecting — try again in a moment.".into()
+            } else {
+                "Voice couldn't open its UDP connection.".into()
+            });
+        };
+        let engine = audio::Engine::start(
+            conn.mixer.clone(),
+            out,
+            self.muted,
+            self.input_device.clone(),
+            self.output_device.clone(),
+        )?;
+        conn.mixer.set_deaf(self.deaf);
+        self.devices = format!("{} · {}", engine.mic_name, engine.speaker_name);
+        if engine.mic_name.starts_with("No microphone") || engine.mic_name.starts_with("Microphone unavailable") {
+            self.voice_error = format!("{}. You can still listen.", engine.mic_name);
+        }
+        // The level meter and the "you're talking" light.
+        let stop = Arc::new(AtomicBool::new(false));
+        let (s, lvl, talk, gen, p) = (stop.clone(), engine.level.clone(), engine.talking.clone(), self.gen, proxy.clone());
+        std::thread::spawn(move || {
+            while !s.load(Ordering::Relaxed) {
+                let level = f32::from_bits(lvl.load(Ordering::Relaxed));
+                let talking = talk.load(Ordering::Relaxed);
+                let _ = p.send_event(UserEvent::Voip(gen, VoipEvent::Level { level, talking }));
+                std::thread::sleep(Duration::from_millis(120));
+            }
+        });
+        self.meter_stop = Some(stop);
+        self.engine = Some(engine);
+        Ok(())
+    }
+
     /// Joins voice (in `channel`, if given), moves to another channel, or leaves.
     pub fn voice(&mut self, on: bool, channel: Option<u16>, proxy: &EventLoopProxy<UserEvent>) {
-        let Some(conn) = &self.conn else { return };
-        if !self.is_live() {
+        if self.conn.is_none() || !self.is_live() {
             return;
         }
         if let Some(ch) = channel {
             self.channel = ch;
             // Already talking: just change channel.
             if on && self.engine.is_some() {
-                conn.mixer.clear();
-                conn.send(json!({ "t": "voice", "on": true, "channel": ch }));
+                if let Some(conn) = &self.conn {
+                    conn.mixer.clear();
+                    conn.send(json!({ "t": "voice", "on": true, "channel": ch }));
+                }
                 return;
             }
         }
@@ -514,33 +782,13 @@ impl Voip {
             return;
         }
         self.voice_error.clear();
-        let Some(out) = conn.media.clone() else {
-            self.voice_error = "Voice couldn't open its connection.".into();
-            return;
-        };
-        match audio::Engine::start(conn.mixer.clone(), out, self.muted) {
-            Ok(engine) => {
-                conn.mixer.set_deaf(self.deaf);
-                self.devices = format!("{} · {}", engine.mic_name, engine.speaker_name);
-                if engine.mic_name.starts_with("No microphone") || engine.mic_name.starts_with("Microphone unavailable") {
-                    self.voice_error = format!("{}. You can still listen.", engine.mic_name);
-                }
-                // The level meter and the "you're talking" light.
-                let stop = Arc::new(AtomicBool::new(false));
-                let (s, lvl, talk, gen, p) = (stop.clone(), engine.level.clone(), engine.talking.clone(), self.gen, proxy.clone());
-                std::thread::spawn(move || {
-                    while !s.load(Ordering::Relaxed) {
-                        let level = f32::from_bits(lvl.load(Ordering::Relaxed));
-                        let talking = talk.load(Ordering::Relaxed);
-                        let _ = p.send_event(UserEvent::Voip(gen, VoipEvent::Level { level, talking }));
-                        std::thread::sleep(Duration::from_millis(120));
-                    }
-                });
-                self.meter_stop = Some(stop);
-                self.engine = Some(engine);
+        match self.start_voice_engine(proxy) {
+            Ok(()) => {
                 self.in_voice = true;
-                conn.send(json!({ "t": "voice", "on": true, "channel": self.channel }));
-                conn.send(json!({ "t": "mute", "muted": self.muted || self.deaf, "deaf": self.deaf }));
+                if let Some(conn) = &self.conn {
+                    conn.send(json!({ "t": "voice", "on": true, "channel": self.channel }));
+                    conn.send(json!({ "t": "mute", "muted": self.muted || self.deaf, "deaf": self.deaf }));
+                }
             }
             Err(e) => self.voice_error = e,
         }
@@ -586,7 +834,7 @@ impl Voip {
                 }));
                 // The chosen quality's bitrate is the most it will ever use.
                 let max = i["bitrate"].as_u64().unwrap_or(4_500_000).clamp(300_000, 50_000_000) as u32;
-                if let Some(m) = &c.media {
+                if let Some(m) = c.media_sender() {
                     m.set_rate(media::Sender::pace_for(max));
                 }
                 self.rate = Some(media::RateControl::new(max));
@@ -609,7 +857,7 @@ impl Voip {
         if self.sharing.is_none() || self.native.is_some() {
             return false;
         }
-        let Some(m) = self.conn.as_ref().and_then(|c| c.media.clone()) else { return false };
+        let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) else { return false };
         self.out.lock().unwrap().send(&m, key, layer, ts, data)
     }
 
@@ -651,8 +899,13 @@ impl Voip {
         if self.native.is_some() || self.sharing.is_some() || !self.is_live() {
             return;
         }
-        let Some(m) = self.conn.as_ref().and_then(|c| c.media.clone()) else {
-            return self.share_error = "Screen share couldn't open its connection.".into();
+        let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) else {
+            self.share_error = if !self.media_error.is_empty() {
+                self.media_error.clone()
+            } else {
+                "Screen share UDP tunnel isn't ready yet — try again in a moment.".into()
+            };
+            return;
         };
         let id = msg["source"].as_str().unwrap_or("");
         let Some(source) = self.sources.iter().find(|s| s.id == id).cloned() else {
@@ -677,7 +930,7 @@ impl Voip {
         let opts = capture::Options { source, max_h, fps, bitrate, audio, hint };
 
         // Frames and sound go straight from the capture thread onto the
-        // room's UDP socket (127.0.0.1, into the TailCat tunnel); only news
+        // room's UDP socket (127.0.0.1, into the kc-voip --udp tunnel); only news
         // comes through the app.
         let (p, gen, out, pv) = (proxy.clone(), self.gen, self.out.clone(), preview.clone());
         let control: Arc<Mutex<Option<Arc<capture::Control>>>> = Arc::default();
@@ -708,7 +961,7 @@ impl Voip {
             Ok(share) => {
                 *control.lock().unwrap() = Some(share.control.clone());
                 // A small picture of it every few seconds, for the others' tiles
-                // (over the room's connection, inside the tunnel).
+                // (over the room's TCP connection, inside the official TailCat tunnel).
                 if let Some(c) = &self.conn {
                     let (tx, ctl, id) = (c.tx.clone(), share.control.clone(), source_id.clone());
                     std::thread::spawn(move || share_thumbs(&id, &ctl, &tx));
@@ -806,7 +1059,7 @@ impl Voip {
                     "w": w, "h": h, "fps": fps, "codec": codec, "bitrate": max, "native": true,
                     "encoder": encoder, "hardware": hardware,
                 }));
-                if let Some(m) = self.conn.as_ref().and_then(|c| c.media.as_ref()) {
+                if let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) {
                     m.set_rate(media::Sender::pace_for(max));
                 }
                 self.rate = Some(media::RateControl::new(max));
@@ -902,15 +1155,30 @@ impl Voip {
 
     // -------------------------------------------------------- attachments
 
-    pub fn attach(&mut self, paths: Vec<std::path::PathBuf>, text: String, proxy: &EventLoopProxy<UserEvent>) {
+    pub fn attach(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        channel: u16,
+        text: String,
+        reply_to: Option<u64>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         let Some(c) = &self.conn else { return };
         for (i, p) in paths.into_iter().enumerate() {
             let tid = self.next_tid;
             self.next_tid += 1;
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
             self.uploads.push(UploadState { tid, name, sent: 0, size: 0, error: None, done: false });
-            // The typed message goes with the first file.
-            c.upload(tid, p, if i == 0 { text.clone() } else { String::new() }, self.gen, proxy.clone());
+            // The typed message and reply target go with the first file.
+            c.upload(
+                tid,
+                p,
+                channel,
+                if i == 0 { text.clone() } else { String::new() },
+                if i == 0 { reply_to } else { None },
+                self.gen,
+                proxy.clone(),
+            );
         }
     }
 
@@ -972,30 +1240,56 @@ impl Voip {
     }
 
     pub fn on_tailcat(&mut self, role: Role, id: u64, ev: TcEvent) -> bool {
-        if self.proc.as_ref().map(|p| p.id) != Some(id) || !matches!(role, Role::VoipHost | Role::VoipJoin) {
-            return false;
-        }
-        match ev {
-            TcEvent::Line(line) => {
-                if role == Role::VoipHost {
-                    if let (Some(addr), Some(srv), false) = (tailcat::find_addr(&line), &self.server, tailcat::is_verbose(&line)) {
-                        self.code = Some(code::voip(srv.port, &addr));
+        // Official TailCat TCP tunnel (chat, control, file attachments).
+        if matches!(role, Role::VoipHost | Role::VoipJoin) && self.proc.as_ref().map(|p| p.id) == Some(id) {
+            match ev {
+                TcEvent::Line(line) => {
+                    if role == Role::VoipHost {
+                        if let (Some(addr), Some(srv), false) = (tailcat::find_addr(&line), &self.server, tailcat::is_verbose(&line)) {
+                            self.code = Some(code::voip(srv.port, &addr));
+                        }
+                    }
+                    let changed = self.link.observe(&line);
+                    if !tailcat::is_verbose(&line) || tailcat::keep_verbose(&line) {
+                        self.log.push(line);
+                    }
+                    if changed {
+                        self.report_status();
                     }
                 }
-                let changed = self.link.observe(&line);
-                if !tailcat::is_verbose(&line) || tailcat::keep_verbose(&line) {
-                    self.log.push(line);
-                }
-                if changed {
-                    self.report_status();
+                TcEvent::Exited => {
+                    let why = crate::last_words(&self.log);
+                    self.end(format!("TailCat stopped. {why}"));
                 }
             }
-            TcEvent::Exited => {
-                let why = crate::last_words(&self.log);
-                self.end(format!("TailCat stopped. {why}"));
-            }
+            return true;
         }
-        true
+        // Dedicated kc-voip UDP tunnel (voice & screen share). Failure here is
+        // non-fatal: text chat & file sharing over official TailCat keep working.
+        if matches!(role, Role::VoipMediaHost | Role::VoipMediaJoin) && self.media_proc.as_ref().map(|p| p.id) == Some(id) {
+            match ev {
+                TcEvent::Line(line) => {
+                    if role == Role::VoipMediaHost {
+                        if let (Some(addr), Some(srv), false) = (tailcat::find_addr(&line), &self.server, tailcat::is_verbose(&line)) {
+                            self.media_addr = Some(addr.clone());
+                            srv.set_media(addr);
+                        }
+                    }
+                    self.media_link.observe(&line);
+                    if !tailcat::is_verbose(&line) || tailcat::keep_verbose(&line) {
+                        self.log.push(format!("[UDP] {line}"));
+                    }
+                }
+                TcEvent::Exited => {
+                    self.media_proc = None;
+                    let why = crate::last_words(&self.log);
+                    self.media = "failed";
+                    self.media_error = format!("Voice/video UDP tunnel stopped. {why}");
+                }
+            }
+            return true;
+        }
+        false
     }
 
     pub fn on_event(&mut self, gen: u64, ev: VoipEvent) -> Option<Value> {
@@ -1007,8 +1301,12 @@ impl Voip {
                 self.st = "live";
                 self.me = w["you"].as_u64().unwrap_or(0) as u16;
                 self.my_name = w["name"].as_str().unwrap_or(&self.my_name).to_string();
+                self.my_key = w["key"].as_str().unwrap_or("").to_string();
                 self.room = w["room"].as_str().unwrap_or("Room").to_string();
                 self.is_host = w["host"] == true;
+                self.channels = w["channels"].as_array().cloned().unwrap_or_default();
+                self.text_channels = w["textChannels"].as_array().cloned().unwrap_or_default();
+                self.active_text_channel = server::TEXT_GENERAL;
                 self.chat = w["history"].as_array().cloned().unwrap_or_default().into();
                 for m in self.chat.clone() {
                     self.maybe_preview(&m);
@@ -1016,15 +1314,34 @@ impl Voip {
                 if self.mode == Mode::Joined {
                     // First check right away, then every 30 seconds.
                     self.link.next_ping = Some(Instant::now());
+                    if let (Some(port), Some(addr)) = (w["media"]["port"].as_u64(), w["media"]["addr"].as_str()) {
+                        self.start_join_media(port as u16, addr.to_string());
+                    }
                 }
                 None
             }
             VoipEvent::Message(m) => {
                 match m["t"].as_str().unwrap_or("") {
+                    "media" => {
+                        if let (Some(port), Some(addr)) = (m["port"].as_u64(), m["addr"].as_str()) {
+                            self.start_join_media(port as u16, addr.to_string());
+                        }
+                    }
+                    "media.err" => {
+                        self.media_error = m["error"].as_str().unwrap_or("").to_string();
+                    }
                     "members" => {
+                        if let Some(rname) = m["room"].as_str().filter(|s| !s.is_empty()) {
+                            self.room = rname.to_string();
+                        }
                         self.members = m["members"].as_array().cloned().unwrap_or_default();
-                        // Rooms from before 0.15 have one voice channel and don't list it.
                         self.channels = m["channels"].as_array().cloned().unwrap_or_default();
+                        if let Some(tcs) = m["textChannels"].as_array() {
+                            self.text_channels = tcs.clone();
+                            if !self.text_channels.iter().any(|c| c["id"].as_u64() == Some(self.active_text_channel as u64)) {
+                                self.active_text_channel = server::TEXT_GENERAL;
+                            }
+                        }
                         // Stop watching shares that have ended.
                         let live: Vec<u16> = self.watching.iter().copied().filter(|w| self.members.iter().any(|x| x["id"] == *w && !x["screen"].is_null())).collect();
                         if live.len() != self.watching.len() {
@@ -1055,6 +1372,37 @@ impl Voip {
                             self.chat.pop_front();
                         }
                         self.chat.push_back(m);
+                    }
+                    "chat.edit" => {
+                        let mid = m["id"].as_u64();
+                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
+                            msg["text"] = m["text"].clone();
+                            msg["edited"] = json!(true);
+                        }
+                    }
+                    "chat.delete" => {
+                        let mid = m["id"].as_u64();
+                        self.chat.retain(|c| c["id"].as_u64() != mid);
+                    }
+                    "chat.react" => {
+                        let mid = m["id"].as_u64();
+                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
+                            msg["reactions"] = m["reactions"].clone();
+                        }
+                    }
+                    "chat.pin" => {
+                        let mid = m["id"].as_u64();
+                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
+                            msg["pinned"] = m["pinned"].clone();
+                        }
+                    }
+                    "typing" => {
+                        return Some(json!({
+                            "type": "voipTyping",
+                            "channel": m["channel"],
+                            "id": m["id"],
+                            "name": m["name"],
+                        }));
                     }
                     "notice" => self.room_notice = m["text"].as_str().unwrap_or("").to_string(),
                     // Someone wants us in voice: the page rings and offers to join.
@@ -1149,14 +1497,17 @@ impl Voip {
                 Some(json!({ "type": "shareThumb", "id": id, "img": b(&thumb.image), "icon": b(&thumb.icon) }))
             }
             VoipEvent::Media(state) => {
-                self.media = state;
+                // On host, keep "failed" if the external kc-voip UDP helper failed to start.
+                if !(self.mode == Mode::Hosting && self.media_proc.is_none() && state == "ok") {
+                    self.media = state;
+                }
                 None
             }
             VoipEvent::VideoReport { watcher, report } => {
                 let (Some(rc), true) = (self.rate.as_mut(), self.sharing.is_some()) else { return Some(Value::Null) };
                 match rc.report(watcher, report, Instant::now()) {
                     Some(bitrate) => {
-                        if let Some(m) = self.conn.as_ref().and_then(|c| c.media.as_ref()) {
+                        if let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) {
                             m.set_rate(media::Sender::pace_for(bitrate));
                         }
                         if let Some(n) = &self.native {
@@ -1301,6 +1652,12 @@ impl Voip {
         self.gen = base;
     }
 
+    /// For the end-to-end check: the room's dedicated UDP media address.
+    #[cfg(all(test, target_os = "linux"))]
+    pub fn test_media_addr(&self) -> Option<String> {
+        self.media_addr.clone()
+    }
+
     /// For the end-to-end check: a room message, as the page would send it.
     #[cfg(all(test, target_os = "linux"))]
     pub fn test_send(&self, v: Value) {
@@ -1313,7 +1670,7 @@ impl Voip {
     /// engine hands it to the media sender (there's no microphone here).
     #[cfg(all(test, target_os = "linux"))]
     pub fn test_voice(&self, seq: u32, opus: &[u8]) {
-        if let Some(m) = self.conn.as_ref().and_then(|c| c.media.as_ref()) {
+        if let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) {
             m.urgent(media::voice(seq, opus));
         }
     }
@@ -1322,7 +1679,7 @@ impl Voip {
     /// the capture hands it to the media sender.
     #[cfg(all(test, target_os = "linux"))]
     pub fn test_share_audio(&self, seq: u32, opus: &[u8]) {
-        if let Some(m) = self.conn.as_ref().and_then(|c| c.media.as_ref()) {
+        if let Some(m) = self.conn.as_ref().and_then(|c| c.media_sender()) {
             m.urgent(media::share_audio(seq, opus));
         }
     }
@@ -1345,7 +1702,13 @@ impl Voip {
             "deaf": self.deaf,
             "voiceError": self.voice_error,
             "media": self.media,
+            "mediaLink": self.media_link.json(),
+            "mediaError": self.media_error,
             "devices": self.devices,
+            "inputDevice": self.input_device,
+            "outputDevice": self.output_device,
+            "inputDevices": self.input_devices,
+            "outputDevices": self.output_devices,
             "link": self.link.json(),
             "log": self.log.json(),
             "gen": self.gen,
@@ -1361,6 +1724,8 @@ impl Voip {
             "watching": self.watching,
             "channel": self.channel,
             "channels": self.channels,
+            "textChannels": self.text_channels,
+            "activeTextChannel": self.active_text_channel,
             "uploads": self.uploads.iter().map(|u| json!({
                 "tid": u.tid, "name": u.name, "sent": u.sent, "size": u.size, "error": u.error,
             })).collect::<Vec<_>>(),
