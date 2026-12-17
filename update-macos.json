@@ -2,26 +2,26 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.0",
-      "published": "2026-12-10T02:00:25Z",
-      "notes": "## What's Changed\n* 0.20.0: UDP back through the secondary TailCat copy, VOIP on again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/13\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.19.0...v0.20.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.0",
+      "version": "0.20.1",
+      "published": "2026-12-17T01:32:42Z",
+      "notes": "## What's Changed\n* Discord-style VOIP overhaul & official TailCat TCP + kc-voip UDP transport split by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/14\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.0...v0.20.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.0/KittyConnect-macos.zip",
-        "size": 59712871,
-        "sha256": "49494bd0a24395c5cba546b36ea349cb73bf434299f883cb658db888f00deb69"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.1/KittyConnect-macos.zip",
+        "size": 59811730,
+        "sha256": "d884c9181db37373d301b8b59b6181d9901df05cd323b57070468234ee9f9a86"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "fa3d5d39f1eb5d6933c19ad654d4fbd33b20928958e3f559f3d3f312d98b528e"
+          "sha256": "603e55e2eface63d53c2108987b4daeadfd50059b7c2b99a29ba18c907da9ff5"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 151316704,
-          "sha256": "54d5a26014c27d33d8978374e32e7f8119623a78b1285b11914177f2f9a61a72"
+          "size": 151644832,
+          "sha256": "d1a5a3e31f186100ed377fb3b0f1f3b54baaa9a8a89499e85dbca0bcd58df12e"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -796,26 +796,26 @@
       ]
     },
     "stable": {
-      "version": "0.20.0",
-      "published": "2026-12-10T02:00:25Z",
-      "notes": "## What's Changed\n* 0.20.0: UDP back through the secondary TailCat copy, VOIP on again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/13\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.19.0...v0.20.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.0",
+      "version": "0.20.1",
+      "published": "2026-12-17T01:32:42Z",
+      "notes": "## What's Changed\n* Discord-style VOIP overhaul & official TailCat TCP + kc-voip UDP transport split by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/14\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.0...v0.20.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.0/KittyConnect-macos.zip",
-        "size": 59712871,
-        "sha256": "49494bd0a24395c5cba546b36ea349cb73bf434299f883cb658db888f00deb69"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.1/KittyConnect-macos.zip",
+        "size": 59811730,
+        "sha256": "d884c9181db37373d301b8b59b6181d9901df05cd323b57070468234ee9f9a86"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "fa3d5d39f1eb5d6933c19ad654d4fbd33b20928958e3f559f3d3f312d98b528e"
+          "sha256": "603e55e2eface63d53c2108987b4daeadfd50059b7c2b99a29ba18c907da9ff5"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 151316704,
-          "sha256": "54d5a26014c27d33d8978374e32e7f8119623a78b1285b11914177f2f9a61a72"
+          "size": 151644832,
+          "sha256": "d1a5a3e31f186100ed377fb3b0f1f3b54baaa9a8a89499e85dbca0bcd58df12e"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",

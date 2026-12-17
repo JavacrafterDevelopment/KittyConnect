@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.0",
-      "published": "2026-12-10T02:00:25Z",
-      "notes": "## What's Changed\n* 0.20.0: UDP back through the secondary TailCat copy, VOIP on again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/13\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.19.0...v0.20.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.0",
+      "version": "0.20.1",
+      "published": "2026-12-17T01:32:42Z",
+      "notes": "## What's Changed\n* Discord-style VOIP overhaul & official TailCat TCP + kc-voip UDP transport split by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/14\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.0...v0.20.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.0/KittyConnect-windows-x64.zip",
-        "size": 16962848,
-        "sha256": "3996ed70ba6dca98c2baa42646d76aae6f5191858bf88b2d8ec76e14fd2461c8"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.1/KittyConnect-windows-x64.zip",
+        "size": 17014693,
+        "sha256": "7967a3992a95bdbad9d96f2598c97d4308922fde8c28bcf8d4dfc426f0c67263"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 41980928,
-          "sha256": "7251b45841449119b700c7221df964942d84e26ebf54920fd91c7917146587fc"
+          "size": 42158592,
+          "sha256": "7c147f36c64ae4af52e3268c7c45ccba8b78039b5f4115cf7494adbe09c0350e"
         },
         {
           "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.20.0",
-      "published": "2026-12-10T02:00:25Z",
-      "notes": "## What's Changed\n* 0.20.0: UDP back through the secondary TailCat copy, VOIP on again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/13\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.19.0...v0.20.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.0",
+      "version": "0.20.1",
+      "published": "2026-12-17T01:32:42Z",
+      "notes": "## What's Changed\n* Discord-style VOIP overhaul & official TailCat TCP + kc-voip UDP transport split by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/14\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.0...v0.20.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.0/KittyConnect-windows-x64.zip",
-        "size": 16962848,
-        "sha256": "3996ed70ba6dca98c2baa42646d76aae6f5191858bf88b2d8ec76e14fd2461c8"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.1/KittyConnect-windows-x64.zip",
+        "size": 17014693,
+        "sha256": "7967a3992a95bdbad9d96f2598c97d4308922fde8c28bcf8d4dfc426f0c67263"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 41980928,
-          "sha256": "7251b45841449119b700c7221df964942d84e26ebf54920fd91c7917146587fc"
+          "size": 42158592,
+          "sha256": "7c147f36c64ae4af52e3268c7c45ccba8b78039b5f4115cf7494adbe09c0350e"
         },
         {
           "path": "licenses/kc-voip/github.com_alexbrainman_sspi/LICENSE",
