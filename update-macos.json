@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.3",
-      "published": "2026-12-17T08:48:23Z",
-      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
+      "version": "0.20.4",
+      "published": "2026-12-17T10:03:46Z",
+      "notes": "## What's Changed\n* Harden TailCat library loading and relay map by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/17\n* Keep room files in memory; big files stay on the sender's PC by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/18\n* Fix the v0.20.4 Windows release build (flaky resend test) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/19\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.3...v0.20.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-macos.zip",
-        "size": 17574834,
-        "sha256": "1c1cfe947dc85c1509a85d3346083928edfce85f1672fe74c573db4e4b9224bd"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.4/KittyConnect-macos.zip",
+        "size": 17598420,
+        "sha256": "1860b045eabc4ec6c6456405e6e8d6c8ee0b89c83896e797364af95821f345f1"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
-          "size": 35091120,
-          "sha256": "e400f5d05e168b7bb48fe58095724d5648852b3ce3ddb28ec0557e4eaa326ba2"
+          "size": 35091168,
+          "sha256": "3b129c4ebfbc9707195eaa00d0feb5d77a55379a805224129dd76a36cbebd80e"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "b1de65024ed8a2c41be61380903614e9513a96a18fadabd05dbf4bba9ffe316f"
+          "sha256": "e8a94f6c006e7543867d3f6c88761f0eb3a52c1c40a02deae0dbd87efdf0426e"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 9736080,
-          "sha256": "3189c3f7d59e5f1c36ebccb498aa693ad96b29e11f5c36dc1a722af251ae37f6"
+          "size": 9768944,
+          "sha256": "c039ffbbb4bfbbf95279c9362c8f6f16cef094a86969715275b5b43c7949f515"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "573ba657f15a155ba4de336ffe20de7d1aad92eeaf4358ce0d82d75fc8eda786"
+          "sha256": "d105e2612359e7601653b30ae77a7d1eebe48e1d1d060118edc9600072bec449"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.20.3",
-      "published": "2026-12-17T08:48:23Z",
-      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
+      "version": "0.20.4",
+      "published": "2026-12-17T10:03:46Z",
+      "notes": "## What's Changed\n* Harden TailCat library loading and relay map by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/17\n* Keep room files in memory; big files stay on the sender's PC by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/18\n* Fix the v0.20.4 Windows release build (flaky resend test) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/19\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.3...v0.20.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-macos.zip",
-        "size": 17574834,
-        "sha256": "1c1cfe947dc85c1509a85d3346083928edfce85f1672fe74c573db4e4b9224bd"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.4/KittyConnect-macos.zip",
+        "size": 17598420,
+        "sha256": "1860b045eabc4ec6c6456405e6e8d6c8ee0b89c83896e797364af95821f345f1"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
-          "size": 35091120,
-          "sha256": "e400f5d05e168b7bb48fe58095724d5648852b3ce3ddb28ec0557e4eaa326ba2"
+          "size": 35091168,
+          "sha256": "3b129c4ebfbc9707195eaa00d0feb5d77a55379a805224129dd76a36cbebd80e"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "b1de65024ed8a2c41be61380903614e9513a96a18fadabd05dbf4bba9ffe316f"
+          "sha256": "e8a94f6c006e7543867d3f6c88761f0eb3a52c1c40a02deae0dbd87efdf0426e"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 9736080,
-          "sha256": "3189c3f7d59e5f1c36ebccb498aa693ad96b29e11f5c36dc1a722af251ae37f6"
+          "size": 9768944,
+          "sha256": "c039ffbbb4bfbbf95279c9362c8f6f16cef094a86969715275b5b43c7949f515"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "573ba657f15a155ba4de336ffe20de7d1aad92eeaf4358ce0d82d75fc8eda786"
+          "sha256": "d105e2612359e7601653b30ae77a7d1eebe48e1d1d060118edc9600072bec449"
         },
         {
           "path": "Start KittyConnect.command",

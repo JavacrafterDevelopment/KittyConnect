@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.3",
-      "published": "2026-12-17T08:48:23Z",
-      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
+      "version": "0.20.4",
+      "published": "2026-12-17T10:03:46Z",
+      "notes": "## What's Changed\n* Harden TailCat library loading and relay map by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/17\n* Keep room files in memory; big files stay on the sender's PC by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/18\n* Fix the v0.20.4 Windows release build (flaky resend test) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/19\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.3...v0.20.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-windows-x64.zip",
-        "size": 14871166,
-        "sha256": "560c4fd83ef1f8b8c8e4ffbdc8e519a15ab42a2c1de50fd68e0e210155c65553"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.4/KittyConnect-windows-x64.zip",
+        "size": 14885048,
+        "sha256": "ce502c3ee73359d38efc968534cb27b99f64c21cb81593b8ab52d2d2edabd221"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5319680,
-          "sha256": "4572f64903b6fbe33c570bb31092cfdb86ccb46cc54e9a9090473d6e00802475"
+          "size": 5346304,
+          "sha256": "9b267f4552ac4642cc8233233118bbfa96706ec5c2111c7f68a640271ad13457"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -395,32 +395,32 @@
         },
         {
           "path": "portside_net.dll",
-          "size": 33508699,
-          "sha256": "fc5bcd326dc52c4d98cd5095ceb2032da05988b97f1444a9b58b8a2dbc09c293"
+          "size": 33508743,
+          "sha256": "3c7156811c54c33b426f052357f97f6789d9e81278d5d67d66b31f515af107ef"
         },
         {
           "path": "Start KittyConnect.bat",
-          "size": 359,
-          "sha256": "5ffb002d75fab56ce2cf8c970065cfb15da199612ecee7c730fc9796c78187f3"
+          "size": 399,
+          "sha256": "0f85a06f24dc71421ade20be1f272980f54595fa1237739c5db73f71e9ffb83f"
         }
       ]
     },
     "stable": {
-      "version": "0.20.3",
-      "published": "2026-12-17T08:48:23Z",
-      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
+      "version": "0.20.4",
+      "published": "2026-12-17T10:03:46Z",
+      "notes": "## What's Changed\n* Harden TailCat library loading and relay map by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/17\n* Keep room files in memory; big files stay on the sender's PC by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/18\n* Fix the v0.20.4 Windows release build (flaky resend test) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/19\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.3...v0.20.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-windows-x64.zip",
-        "size": 14871166,
-        "sha256": "560c4fd83ef1f8b8c8e4ffbdc8e519a15ab42a2c1de50fd68e0e210155c65553"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.4/KittyConnect-windows-x64.zip",
+        "size": 14885048,
+        "sha256": "ce502c3ee73359d38efc968534cb27b99f64c21cb81593b8ab52d2d2edabd221"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5319680,
-          "sha256": "4572f64903b6fbe33c570bb31092cfdb86ccb46cc54e9a9090473d6e00802475"
+          "size": 5346304,
+          "sha256": "9b267f4552ac4642cc8233233118bbfa96706ec5c2111c7f68a640271ad13457"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -799,13 +799,13 @@
         },
         {
           "path": "portside_net.dll",
-          "size": 33508699,
-          "sha256": "fc5bcd326dc52c4d98cd5095ceb2032da05988b97f1444a9b58b8a2dbc09c293"
+          "size": 33508743,
+          "sha256": "3c7156811c54c33b426f052357f97f6789d9e81278d5d67d66b31f515af107ef"
         },
         {
           "path": "Start KittyConnect.bat",
-          "size": 359,
-          "sha256": "5ffb002d75fab56ce2cf8c970065cfb15da199612ecee7c730fc9796c78187f3"
+          "size": 399,
+          "sha256": "0f85a06f24dc71421ade20be1f272980f54595fa1237739c5db73f71e9ffb83f"
         }
       ]
     }
