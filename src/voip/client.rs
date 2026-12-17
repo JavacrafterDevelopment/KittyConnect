@@ -1,7 +1,7 @@
 //! A member's connection to a room. The host connects over loopback; everyone
-//! else connects over **official TailCat (TCP)** for names, chat, channels,
-//! control and file attachments, and over **`kc-voip --udp` (UDP)** for voice,
-//! screen share video, screen share audio, NACKs and reports.
+//! else connects over **TailCat (TCP)** for names, chat, channels, control
+//! and file attachments, and over **TailCat (UDP)** for voice, screen share
+//! video, screen share audio, NACKs and reports.
 //!
 //! Two TCP connections per member: the main one (names, chat, control) and one
 //! for attachments, so a download never queues in front of chat. Voice and
@@ -15,7 +15,7 @@ use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ pub struct Conn {
     pub fetches: Arc<Mutex<HashMap<u32, Fetch>>>,
     /// Voice and screen video out (UDP). Populated once the UDP media tunnel is
     /// ready (immediately for the host over loopback; after the room sends its
-    /// `kc-voip --udp` address for joined members).
+    /// TailCat UDP address for joined members).
     media: Arc<Mutex<Option<media::Sender>>>,
     media_started: Arc<AtomicBool>,
     /// What's being watched, shared with the media thread.
@@ -56,6 +56,7 @@ pub struct Conn {
     pub shared_sound: Arc<super::share_audio::ShareAudio>,
     sides: Arc<Sides>,
     alive: Arc<AtomicBool>,
+    keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
 }
 
 impl Conn {
@@ -179,12 +180,37 @@ struct Incoming {
 impl Drop for Conn {
     fn drop(&mut self) {
         self.alive.store(false, Ordering::Relaxed);
+        let (mu, cv) = &*self.keepalive_stop;
+        *mu.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        cv.notify_all();
         self.link.stop();
         if let Some(tx) = self.sides.files.lock().unwrap().take() {
             let _ = tx.try_send(Out::Close);
         }
         let _ = self.tx.try_send(Out::Close);
     }
+}
+
+fn spawn_keepalive(
+    tx: SyncSender<Out>,
+    alive: Arc<AtomicBool>,
+    stop: Arc<(Mutex<bool>, Condvar)>,
+    every: Duration,
+) {
+    let _ = std::thread::Builder::new().name("voip-keepalive".into()).spawn(move || {
+        let (mu, cv) = &*stop;
+        let mut stopped = mu.lock().unwrap_or_else(|e| e.into_inner());
+        while !*stopped && alive.load(Ordering::Relaxed) {
+            let (guard, wait) = cv.wait_timeout(stopped, every).unwrap_or_else(|e| e.into_inner());
+            stopped = guard;
+            if *stopped || !alive.load(Ordering::Relaxed) {
+                break;
+            }
+            if wait.timed_out() {
+                let _ = tx.try_send(Out::Frame(wire::json(&json!({ "t": "ping", "n": 0 }))));
+            }
+        }
+    });
 }
 
 fn emit(proxy: &EventLoopProxy<UserEvent>, gen: u64, ev: VoipEvent) {
@@ -311,7 +337,7 @@ impl Reader {
                         let preview = self.fetches.lock().unwrap().remove(&aid).is_some_and(|f| f.preview);
                         self.emit(VoipEvent::Fetched { aid, result: Err("That file is no longer in the room.".into()), preview });
                     }
-                    "channel.ok" => {}
+                    "channel.ok" | "pong" if is_ignored_frame(&v) => {}
                     t => {
                         let closed = t == "closed";
                         self.emit(VoipEvent::Message(v));
@@ -325,6 +351,11 @@ impl Reader {
         }
         true
     }
+}
+
+fn is_ignored_frame(v: &Value) -> bool {
+    matches!(v["t"].as_str(), Some("channel.ok"))
+        || (v["t"].as_str() == Some("pong") && v["n"].as_u64() == Some(0))
 }
 
 /// Connects to the room over TCP on 127.0.0.1:`tcp_port`, retrying while the
@@ -351,15 +382,18 @@ pub fn connect(
     let shared_sound: Arc<super::share_audio::ShareAudio> = Arc::default();
     let media: Arc<Mutex<Option<media::Sender>>> = Arc::default();
     let media_started = Arc::new(AtomicBool::new(false));
+    let keepalive_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let ss = shared_sound.clone();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port));
-    let (m, a, fx, sd, lk, keys, mslot, mstart) = (
+    let (m, a, fx, sd, lk, keys, ka_tx, ks, mslot, mstart) = (
         mixer.clone(),
         alive.clone(),
         fetches.clone(),
         sides.clone(),
         link.clone(),
         tx.clone(),
+        tx.clone(),
+        keepalive_stop.clone(),
         media.clone(),
         media_started.clone(),
     );
@@ -413,6 +447,10 @@ pub fn connect(
             }
         }
         emit(&proxy, gen, VoipEvent::Welcome(welcome));
+        // Every connected member (especially the room host, who skips UI link
+        // pings, and anyone paused in a modal dialog) keeps the 100s server and
+        // client TCP read timeouts alive while only UDP voice/video is flowing.
+        spawn_keepalive(ka_tx, a.clone(), ks.clone(), Duration::from_secs(25));
 
         // Speaking lights: who the mixer heard lately, sent only on change.
         let (sm, sa, sp) = (m.clone(), a.clone(), proxy.clone());
@@ -446,11 +484,13 @@ pub fn connect(
             }
         }
         a.store(false, Ordering::Relaxed);
+        *ks.0.lock().unwrap_or_else(|e| e.into_inner()) = true;
+        ks.1.notify_all();
         if let Some(tx) = sd.files.lock().unwrap().take() {
             let _ = tx.try_send(Out::Close);
         }
     });
-    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, alive }
+    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, alive, keepalive_stop }
 }
 
 /// Our member id and key, if the room speaks our split TCP/UDP protocol.
@@ -1287,5 +1327,38 @@ mod tests {
         }
         ann_link.stop();
         bo_link.stop();
+    }
+
+    #[test]
+    fn keepalive_pings_idle_room_without_forwarding_pong_events() {
+        let room = RoomServer::start("Keepalive", std::env::temp_dir().join("kc-room-test-ka")).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut s, _) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
+
+        let (tx, rx) = sync_channel::<Out>(16);
+        let alive = Arc::new(AtomicBool::new(true));
+        let stop = Arc::new((Mutex::new(false), Condvar::new()));
+        spawn_keepalive(tx, alive.clone(), stop.clone(), Duration::from_millis(25));
+
+        let frame = rx.recv_timeout(Duration::from_secs(2)).expect("keepalive ping sent");
+        let Out::Frame(bytes) = frame else { panic!("expected wire frame") };
+        assert_eq!(bytes[0], wire::JSON);
+        let ping_json: Value = serde_json::from_slice(&bytes[5..]).unwrap();
+        assert_eq!(ping_json["t"], "ping");
+        assert_eq!(ping_json["n"], 0);
+        // wire::writer flushes subsequent 25ms keepalive pings on the socket; confirm the server answers pong n=0.
+        let w = s.try_clone().unwrap();
+        wire::writer(w, rx);
+        let pong = next_json(&mut s, "pong");
+        assert_eq!(pong["n"], 0);
+
+        // Verify keepalive pong n=0 is filtered while UI link-check pongs (n >= 1) still forward.
+        assert!(is_ignored_frame(&pong));
+        assert!(!is_ignored_frame(&json!({ "t": "pong", "n": 1 })));
+
+        // Signalling stop terminates the keepalive worker cleanly.
+        alive.store(false, Ordering::Relaxed);
+        *stop.0.lock().unwrap() = true;
+        stop.1.notify_all();
     }
 }

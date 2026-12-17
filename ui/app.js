@@ -9,6 +9,52 @@ const BOOT = window.BOOT || { version: 'dev', tailcat: '?', os: /Mac/i.test(navi
 const MAC = BOOT.os === 'macos';
 document.documentElement.dataset.os = BOOT.os || 'windows';
 
+const darkMql = window.matchMedia ? window.matchMedia('(prefers-color-scheme: dark)') : null;
+let themePref = ['auto', 'light', 'dark'].includes(BOOT.theme)
+  ? BOOT.theme
+  : (localStorage.getItem('kc.theme') || 'auto');
+if (!['auto', 'light', 'dark'].includes(themePref)) themePref = 'auto';
+let systemTheme = (BOOT.systemTheme === 'dark' || BOOT.systemTheme === 'light')
+  ? BOOT.systemTheme
+  : (darkMql && darkMql.matches ? 'dark' : 'light');
+
+function applyTheme() {
+  const resolved = themePref === 'auto' ? systemTheme : themePref;
+  document.documentElement.dataset.theme = resolved;
+  document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+    const on = btn.dataset.themeOpt === themePref;
+    btn.classList.toggle('on', on);
+    btn.setAttribute('aria-checked', on ? 'true' : 'false');
+  });
+  const note = $('theme-sys-note');
+  if (note) {
+    const sysLabel = systemTheme === 'dark' ? 'Dark' : 'Light';
+    note.textContent = themePref === 'auto'
+      ? `Auto · currently ${sysLabel}`
+      : `Using ${themePref === 'dark' ? 'Dark' : 'Light'} theme`;
+  }
+}
+
+applyTheme();
+if (darkMql) {
+  const onMqlChange = (e) => {
+    systemTheme = e.matches ? 'dark' : 'light';
+    applyTheme();
+  };
+  if (darkMql.addEventListener) darkMql.addEventListener('change', onMqlChange);
+  else if (darkMql.addListener) darkMql.addListener(onMqlChange);
+}
+document.querySelectorAll('[data-theme-opt]').forEach((btn) => {
+  btn.addEventListener('click', () => {
+    const next = btn.dataset.themeOpt;
+    if (!['auto', 'light', 'dark'].includes(next)) return;
+    themePref = next;
+    try { localStorage.setItem('kc.theme', themePref); } catch (_) {}
+    applyTheme();
+    post({ cmd: 'theme.set', theme: themePref });
+  });
+});
+
 function post(msg) {
   if (window.ipc) window.ipc.postMessage(JSON.stringify(msg));
   else demo(msg);
@@ -201,7 +247,9 @@ document.querySelectorAll('.chip[data-page]').forEach((chip) => {
   chip.addEventListener('click', () => page(chip.dataset.page));
 });
 
+let curPage = 'hub';
 function page(name) {
+  curPage = name;
   document.querySelectorAll('.chip[data-page]').forEach((c) => c.classList.toggle('on', c.dataset.page === name));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('on', p.id === `page-${name}`));
   post({ cmd: 'page', page: name });
@@ -804,9 +852,9 @@ $('hub-saved').addEventListener('click', (e) => {
 /* --------------------------------------------------------- connections */
 
 const VIA = {
-  official: ['TailCat', 'The official TailCat, end-to-end encrypted'],
-  split: ['TailCat (TCP + UDP)', 'Text chat and file sharing use the official TailCat over TCP; voice and screen share use kc-voip over UDP. Both are end-to-end WireGuard encrypted with the hybrid post-quantum handshake.'],
-  voip: ['TailCat (UDP)', 'Portside’s second copy of TailCat (kc-voip), the same version built from TailCat’s own library, so voice and games can go over UDP. End-to-end encrypted the same way, with the post-quantum handshake.'],
+  official: ['TailCat', 'End-to-end WireGuard encrypted with the hybrid post-quantum handshake'],
+  split: ['TailCat (TCP + UDP)', 'Text chat and file sharing use TailCat over TCP; voice and screen share use TailCat over UDP. Both are end-to-end WireGuard encrypted with the hybrid post-quantum handshake.'],
+  voip: ['TailCat (UDP)', 'TailCat over UDP (inside Portside) for low-latency voice and games. End-to-end encrypted with the hybrid post-quantum handshake.'],
 };
 
 function connHtml(c) {
@@ -866,10 +914,23 @@ $('share-files').addEventListener('click', (e) => {
 // The host receives the actual dropped paths; this only lights up the zone.
 const drop = $('share-drop');
 let dragDepth = 0;
-window.addEventListener('dragenter', (e) => { e.preventDefault(); dragDepth++; drop.classList.add('hot'); page('files'); });
-window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; drop.classList.remove('hot'); } });
+const clearDropHot = () => {
+  drop.classList.remove('hot');
+  document.querySelector('.dc-app')?.classList.remove('drag-hot');
+};
+window.addEventListener('dragenter', (e) => {
+  e.preventDefault();
+  dragDepth++;
+  if (curPage === 'voip' && voipState && (voipState.st === 'starting' || voipState.st === 'live')) {
+    document.querySelector('.dc-app')?.classList.add('drag-hot');
+  } else {
+    drop.classList.add('hot');
+    page('files');
+  }
+});
+window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; clearDropHot(); } });
 window.addEventListener('dragover', (e) => e.preventDefault());
-window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; drop.classList.remove('hot'); });
+window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; clearDropHot(); });
 
 $('recv-connect').addEventListener('click', () => post({ cmd: 'recv.connect', code: $('recv-code').value }));
 $('recv-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('recv-connect').click(); });
@@ -1748,7 +1809,9 @@ function renderMembersSidebar(v, speaking) {
   if (inVoice.length) {
     groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">In Voice — ${inVoice.length}</div>${inVoice.map(row).join('')}</div>`);
   }
-  groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">Online — ${online.length || (inVoice.length ? 0 : v.members.length)}</div>${online.map(row).join('')}</div>`);
+  if (online.length) {
+    groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">Online — ${online.length}</div>${online.map(row).join('')}</div>`);
+  }
   setHtml($('voip-members'), groups.join(''));
 }
 
@@ -1779,6 +1842,10 @@ function renderVoip(v) {
     voipLastGen = null;
     voipCenterView = 'chat';
     voipSearchQuery = '';
+    $('voip-search').value = '';
+    hide($('voip-search-clear'), true);
+    hide($('voip-search-panel'), true);
+    mutedBeforeDeaf = false;
     clearReply();
     closeAllVoipPopovers();
     return;
@@ -1881,7 +1948,7 @@ function renderVoip(v) {
   hide($('voip-voice-error'), !v.voiceError);
   const mediaText = v.st !== 'live' ? '' : v.mediaError || {
     lost: 'Voice & screen share UDP tunnel lost its connection. Reconnecting… Text chat & file sharing still work.',
-    failed: 'Voice & screen share UDP tunnel failed to connect. Text chat & file sharing over official TailCat still work.',
+    failed: 'Voice & screen share UDP tunnel failed to connect. Text chat & file sharing over TCP still work.',
   }[v.media] || '';
   $('voip-media-state').textContent = mediaText;
   hide($('voip-media-state'), !mediaText);
@@ -2091,8 +2158,27 @@ document.querySelectorAll('[data-close-modal]').forEach((b) => {
 
 /* ---- Dock, Voice Stage & Header Controls ---- */
 
-const toggleMute = () => { if (voipState) post({ cmd: 'voip.mute', muted: !voipState.muted, deaf: false }); };
-const toggleDeaf = () => { if (voipState) post({ cmd: 'voip.mute', muted: voipState.muted, deaf: !voipState.deaf }); };
+let mutedBeforeDeaf = false;
+const toggleMute = () => {
+  if (!voipState) return;
+  if (voipState.deaf) {
+    mutedBeforeDeaf = false;
+    post({ cmd: 'voip.mute', muted: false, deaf: false });
+  } else {
+    post({ cmd: 'voip.mute', muted: !voipState.muted, deaf: false });
+  }
+};
+const toggleDeaf = () => {
+  if (!voipState) return;
+  if (!voipState.deaf) {
+    mutedBeforeDeaf = !!voipState.muted;
+    post({ cmd: 'voip.mute', muted: true, deaf: true });
+  } else {
+    const muted = mutedBeforeDeaf;
+    mutedBeforeDeaf = false;
+    post({ cmd: 'voip.mute', muted, deaf: false });
+  }
+};
 const leaveVoice = () => post({ cmd: 'voip.voice', on: false });
 
 $('voip-mute').addEventListener('click', toggleMute);
@@ -2682,8 +2768,6 @@ function attachmentHtml(f, v) {
 
 $('voip-attach').addEventListener('click', () => {
   post({ cmd: 'voip.attach', channel: activeTextChannel, text: $('voip-text').value.trim(), replyTo: voipReplyTo ? voipReplyTo.id : null });
-  $('voip-text').value = '';
-  clearReply();
 });
 
 /* -------------------------------------------------------- screen share */
@@ -3532,7 +3616,6 @@ function openMenu(m, x, y) {
   menu.innerHTML = parts.join('');
   menu.dataset.member = m.id;
   menu.dataset.name = m.name;
-  menu.classList.add('dc-dark');
   hide(menu, false);
   const r = menu.getBoundingClientRect();
   menu.style.left = `${Math.min(x, window.innerWidth - r.width - 8)}px`;
@@ -3956,16 +4039,24 @@ window.onHost = (msg) => {
     case 'window':
       document.documentElement.classList.toggle('maximized', msg.maximized);
       break;
+    case 'systemTheme':
+      systemTheme = msg.theme === 'dark' ? 'dark' : 'light';
+      applyTheme();
+      break;
+    case 'voipAttached':
+      $('voip-text').value = '';
+      clearReply();
+      break;
   }
 };
 
 $('data-link').addEventListener('click', () => post({ cmd: 'openData' }));
 $('version').textContent = `v${BOOT.version} · TailCat ${BOOT.tailcat}`;
 
-// Keyboard: Ctrl+1 to 5 (⌘ on a Mac) switch tabs, left to right.
+// Keyboard: Ctrl+1 to 6 (⌘ on a Mac) switch tabs, left to right.
 window.addEventListener('keydown', (e) => {
   if (!(MAC ? e.metaKey : e.ctrlKey)) return;
-  const tab = { 1: 'hub', 2: 'files', 3: 'ports', 4: 'voip', 5: 'mounts' }[e.key];
+  const tab = { 1: 'hub', 2: 'files', 3: 'ports', 4: 'voip', 5: 'mounts', 6: 'settings' }[e.key];
   if (tab) page(tab);
 });
 if (MAC) $('data-link').textContent = 'Portable · KittyConnectData';
@@ -4117,6 +4208,9 @@ function demo(msg) {
     onOverlayConfig(ov);
     return;
   }
+  if (msg.cmd === 'theme.set') {
+    return;
+  }
   if (!demoState || !demoState.voip) return;
   const v = demoState.voip;
   const me = v.members.find((m) => m.id === v.me);
@@ -4220,7 +4314,7 @@ function demo(msg) {
       v.devices = `${v.inputDevice || 'System default mic'} · ${v.outputDevice || 'System default speaker'}`;
       break;
     case 'voip.leave':
-      v.st = 'idle';
+      v.st = 'off';
       v.inVoice = false;
       break;
     case 'voip.host':
@@ -4302,7 +4396,7 @@ if (window.ipc) {
         { id: 5, name: 'Kit', host: false, voice: false, muted: false, deaf: false, smuted: false, path: 'relay', rtt: 64, screen: null, channel: 1 },
       ],
       textChannels: [
-        { id: 1, name: 'general', topic: 'Hangout chat & file drops over official TailCat TCP' },
+        { id: 1, name: 'general', topic: 'Hangout chat & file drops over TailCat TCP' },
         { id: 2, name: 'minecraft', topic: 'SMP coords, seeds & modpacks' },
         { id: 3, name: 'temp', topic: '' },
         { id: 4, name: 'a', topic: '' },
@@ -4311,12 +4405,12 @@ if (window.ipc) {
       chat: [
         { id: 1, channel: 1, system: true, text: 'Alex Rivera joined the room', ts: nowSec - 420 },
         { id: 2, channel: 1, from: 2, name: 'Alex Rivera', text: 'yo @Sam, is the **SMP server** up? Grabbing `modpack-1.2.zip` now!', ts: nowSec - 360, reactions: { '🔥': [1, 2], '👍': [1, 4] }, pinned: false, edited: false },
-        { id: 3, channel: 1, from: 1, name: 'Sam', text: 'yep! Dropping the pack right here over official TailCat TCP — voice & screen share stay on low-latency UDP.', ts: nowSec - 300, replyTo: 2, replyAuthor: 'Alex Rivera', replyText: 'yo @Sam, is the **SMP server** up? Grabbing `modpack-1.2.zip` now!', file: { aid: 7, name: 'modpack-1.2.zip', size: 12582912, image: false }, reactions: { '❤️': [2, 3, 4], '🎉': [2] }, pinned: true, edited: false },
+        { id: 3, channel: 1, from: 1, name: 'Sam', text: 'yep! Dropping the pack right here over TailCat TCP — voice & screen share stay on low-latency UDP.', ts: nowSec - 300, replyTo: 2, replyAuthor: 'Alex Rivera', replyText: 'yo @Sam, is the **SMP server** up? Grabbing `modpack-1.2.zip` now!', file: { aid: 7, name: 'modpack-1.2.zip', size: 12582912, image: false }, reactions: { '❤️': [2, 3, 4], '🎉': [2] }, pinned: true, edited: false },
         { id: 4, channel: 1, from: 1, name: 'Sam', text: 'Ping me once you load in, I pinned the pack above 📌', ts: nowSec - 280, reactions: {}, pinned: false, edited: true },
         { id: 5, channel: 1, system: true, text: 'Alex Rivera started sharing their screen', ts: nowSec - 210 },
         { id: 6, channel: 2, from: 4, name: 'Priya', text: 'Nether portal hub is at `X: -240, Z: 180` — bring *fire resistance*!', ts: nowSec - 190, reactions: { '🫡': [1, 2] }, pinned: true, edited: false },
       ],
-      log: ['# [TCP] Official TailCat tunnel listening on 127.0.0.1:50211', '# [UDP] kc-voip --udp media tunnel ready on 127.0.0.1:50212'],
+      log: ['# [TCP] TailCat TCP tunnel listening on 127.0.0.1:50211', '# [UDP] TailCat UDP media tunnel ready on 127.0.0.1:50212'],
     },
     hostError: '', joinError: '',
     hub: {

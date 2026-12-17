@@ -82,7 +82,19 @@ impl App {
                     }
                 }
             }
-            Role::VoipHost | Role::VoipJoin | Role::VoipMediaHost | Role::VoipMediaJoin => return self.voip.on_tailcat(role, id, ev),
+            Role::VoipHost | Role::VoipJoin | Role::VoipMediaHost | Role::VoipMediaJoin => {
+                let had_code = self.voip.has_code();
+                let prev_err = self.voip.status_error().map(str::to_string);
+                let changed = self.voip.on_tailcat(role, id, ev);
+                if !had_code && self.voip.has_code() {
+                    self.set_status("Room ready — share the invite code", "ok");
+                } else if let Some(err) = self.voip.status_error() {
+                    if prev_err.as_deref() != Some(err) {
+                        self.set_status(err.to_string(), "bad");
+                    }
+                }
+                return changed;
+            }
             Role::HubHost | Role::HubJoin => return self.hub.on_tailcat(role, id, ev),
             Role::GameHost | Role::GameJoin => return self.api.on_tailcat(role, id, ev),
             _ => return false,

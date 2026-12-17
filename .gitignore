@@ -2,9 +2,12 @@
 /dist
 /data
 /Received
+/release
+/vendor/portside_net.dll
+/vendor/portside-net-licenses
+/vendor/macos
+/vendor/linux
 /vendor/tailcat.exe
 /vendor/tailcat.version
-/release
 /vendor/kc-voip.exe
 /vendor/kc-voip-licenses
-/vendor/macos

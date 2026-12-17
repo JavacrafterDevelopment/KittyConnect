@@ -26,8 +26,7 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 }
 
 $vendor = Join-Path $root 'vendor'
-Write-Host "  $(& (Join-Path $root 'tools\fetch-tailcat.ps1'))"
-Write-Host "  $(& (Join-Path $root 'tools\build-voip-helper.ps1'))"
+Write-Host "  $(& (Join-Path $root 'tools\build-tailcat-lib.ps1'))"
 
 $hostTriple = ((& rustc -vV) | Select-String '^host: (.+)$').Matches[0].Groups[1].Value
 $gnu = $hostTriple -like '*-windows-gnu'
@@ -53,12 +52,14 @@ if ($LASTEXITCODE -ne 0) { throw 'cargo build failed' }
 if (Test-Path $dist) { Remove-Item -Recurse -Force $dist }
 New-Item -ItemType Directory -Force $dist | Out-Null
 Copy-Item (Join-Path $root 'target\release\KittyConnect.exe') $dist
+Copy-Item (Join-Path $vendor 'portside_net.dll') $dist
 # Starts the app the same way; for people (and the Launcher) who prefer a .bat.
 Copy-Item (Join-Path $root 'Start KittyConnect.bat') $dist
-Copy-Item (Join-Path $vendor 'TAILCAT-LICENSE') $dist
-# Everything compiled into the VOIP helper, and its licenses.
+# Everything compiled into portside_net.dll, and its licenses.
 New-Item -ItemType Directory -Force (Join-Path $dist 'licenses') | Out-Null
-Copy-Item -Recurse (Join-Path $vendor 'kc-voip-licenses') (Join-Path $dist 'licenses\kc-voip')
+Copy-Item (Join-Path $root 'LICENSE-MIT') (Join-Path $dist 'licenses')
+Copy-Item (Join-Path $root 'LICENSE-APACHE') (Join-Path $dist 'licenses')
+Copy-Item -Recurse (Join-Path $vendor 'portside-net-licenses') (Join-Path $dist 'licenses\portside-net')
 
 if ($gnu) {
     # GNU builds load the WebView2 loader as a DLL, so it travels with the exe.

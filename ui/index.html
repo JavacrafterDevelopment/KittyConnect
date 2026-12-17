@@ -103,11 +103,9 @@
           </div>
           <p class="lib-note">One code for your group. Everyone who joins your hub shows up here, and
             anyone in it can invite the others to a voice room, files, ports, a game server or a
-            folder with one press, so nobody copies a code for each. The hub and its invites go
-            through the encrypted <b>TailCat</b> tunnel, using the official TailCat<span class="mac-only">
-            (on a Mac, built from TailCat's own source, since Tailscale doesn't publish a Mac build)</span>.
-            Voice rooms and game sessions connect through Portside's second copy of TailCat, the
-            one that carries UDP.</p>
+            folder with one press, so nobody copies a code for each. Everything goes through
+            Portside's built-in encrypted <b>TailCat</b> library (TCP for hubs, files, ports and
+            chat; UDP for voice, screen sharing and game sessions).</p>
 
           <!-- Not in a hub: start one or join one. -->
           <div id="hub-lobby">
@@ -513,8 +511,8 @@
           </div>
           <p class="lib-note">A private Discord-style room for you and your friends: text channels,
             voice channels, screen sharing, and file sharing. Text chat and file attachments travel
-            over the <b>official TailCat (TCP)</b> tunnel; voice and screen sharing travel over
-            <b>kc-voip (UDP)</b> — both end-to-end encrypted with one room code, and nothing is kept
+            over the <b>TailCat (TCP)</b> tunnel; voice and screen sharing travel over
+            <b>TailCat (UDP)</b> — both end-to-end encrypted with one room code, and nothing is kept
             once the room ends.</p>
           <div class="panes">
             <div class="card pane">
@@ -786,7 +784,7 @@
                 </div>
                 <div class="dc-composer-wrap">
                   <form class="dc-composer" id="voip-chatform">
-                    <button type="button" class="dc-plus-btn" id="voip-attach" title="Upload files via official TailCat TCP (or drag &amp; drop)">
+                    <button type="button" class="dc-plus-btn" id="voip-attach" title="Upload files via TailCat TCP (or drag &amp; drop)">
                       <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
                     </button>
                     <input id="voip-text" class="dc-input" maxlength="2000" autocomplete="off" placeholder="Message #general">
@@ -891,7 +889,11 @@
           </div>
           <div class="settings">
             <nav class="set-nav" id="set-nav">
-              <button class="set-tab on" data-set="overlay">
+              <button class="set-tab on" data-set="appearance">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                Appearance
+              </button>
+              <button class="set-tab" data-set="overlay">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="10" rx="1.6" stroke="currentColor" stroke-width="1.4"/><rect x="3.5" y="4.5" width="4" height="3" rx=".6" fill="currentColor"/></svg>
                 Overlay
               </button>
@@ -906,7 +908,41 @@
             </nav>
 
             <div class="set-body">
-              <div class="set-pane on" id="set-overlay">
+              <div class="set-pane on" id="set-appearance">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Theme</h3>
+                    <span class="meta" id="theme-sys-note"></span>
+                  </div>
+                  <p class="set-desc">Choose how Portside looks across every screen, including VOIP voice rooms.</p>
+                  <div class="theme-grid" role="radiogroup" aria-label="Color theme">
+                    <button type="button" class="theme-card" data-theme-opt="auto" role="radio" aria-checked="true">
+                      <span class="theme-swatch theme-swatch-auto" aria-hidden="true">
+                        <span class="swatch-half swatch-l"><i></i><u></u></span>
+                        <span class="swatch-half swatch-d"><i></i><u></u></span>
+                      </span>
+                      <span class="theme-card-name">Auto (System)</span>
+                      <span class="theme-card-desc">Follows your computer&apos;s light or dark setting</span>
+                    </button>
+                    <button type="button" class="theme-card" data-theme-opt="light" role="radio" aria-checked="false">
+                      <span class="theme-swatch theme-swatch-light" aria-hidden="true">
+                        <i></i><u></u>
+                      </span>
+                      <span class="theme-card-name">Light</span>
+                      <span class="theme-card-desc">Bright warm paper theme across all tabs and VOIP</span>
+                    </button>
+                    <button type="button" class="theme-card" data-theme-opt="dark" role="radio" aria-checked="false">
+                      <span class="theme-swatch theme-swatch-dark" aria-hidden="true">
+                        <i></i><u></u>
+                      </span>
+                      <span class="theme-card-name">Dark</span>
+                      <span class="theme-card-desc">Comfortable dark palette across all tabs and VOIP</span>
+                    </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-overlay">
                 <div class="card">
                   <div class="card-head">
                     <h3>In-game overlay</h3>
@@ -1304,7 +1340,7 @@
         </div>
         <div class="dc-inv-actions">
           <button type="button" class="dc-btn hide" id="voip-invite-hub" title="Send this room to everyone in your hub">Invite Hub</button>
-          <span class="dc-hint">One code connects both the official TailCat TCP tunnel and the kc-voip UDP tunnel.</span>
+          <span class="dc-hint">One code connects both the TailCat TCP tunnel and the TailCat UDP media tunnel.</span>
         </div>
       </div>
 
@@ -1312,7 +1348,7 @@
         <div class="dc-transport-card">
           <div class="dc-tc-head">
             <span class="dc-tc-name">Text Chat &amp; Files</span>
-            <span class="dc-proto-tag tcp">Official TailCat · TCP</span>
+            <span class="dc-proto-tag tcp">TailCat · TCP</span>
           </div>
           <div class="dc-tc-status" id="voip-tcp-status">
             <span class="pill" id="voip-pill"><span class="dot"></span><span class="pill-text">Connecting</span></span>
@@ -1322,7 +1358,7 @@
         <div class="dc-transport-card">
           <div class="dc-tc-head">
             <span class="dc-tc-name">Voice &amp; Screen Share</span>
-            <span class="dc-proto-tag udp">kc-voip · UDP</span>
+            <span class="dc-proto-tag udp">TailCat · UDP</span>
           </div>
           <div class="dc-tc-status" id="voip-udp-status">
             <span class="pill" id="voip-udp-pill"><span class="dot"></span><span class="pill-text">Connecting</span></span>

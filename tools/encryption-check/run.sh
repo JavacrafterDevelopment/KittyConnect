@@ -36,20 +36,18 @@ trap 'pkill -f "$W/bin/" 2>/dev/null || true; if [ -z "${KC_KEEP:-}" ]; then chm
 mkdir -p "$W/bin"
 VERSION="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' "$ROOT/src/tailcat.rs")"
 
-echo "Building TailCat $VERSION from source, the VOIP helper and a local relay…"
+echo "Building TailCat $VERSION library and local relay…"
 src="$(cd "$ROOT/voip-helper" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
-cp -R "$src" "$W/tailcat" && chmod -R u+w "$W/tailcat"
-TAGS="$(tr -d '\n' < "$W/tailcat/build-tags.txt")"
-(cd "$W/tailcat" && CGO_ENABLED=0 go build -trimpath -tags "$TAGS" -o "$W/bin/tailcat" ./cmd/tailcat)
+TAGS="$(tr -d '\n' < "$src/build-tags.txt")"
 
-cp -R "$ROOT/voip-helper" "$W/kcvoip"
-cp "$HERE/testregion.go.txt" "$W/kcvoip/testregion.go"
-sed -i 's/serve(ctx, logf, port, nil)/serve(ctx, logf, port, testRegion())/' "$W/kcvoip/main.go"
-grep -q 'testRegion()' "$W/kcvoip/main.go" || { echo "Couldn't point the VOIP helper at the test relay." >&2; exit 1; }
-cmp "$ROOT/voip-helper/tunnel.go" "$W/kcvoip/tunnel.go"
-(cd "$W/kcvoip" && CGO_ENABLED=0 go build -trimpath -tags "$TAGS" -o "$W/bin/kc-voip" .)
-mkdir -p "$W/kcvoip/cmd/localrelay" && cp "$HERE/localrelay/main.go" "$W/kcvoip/cmd/localrelay/"
-(cd "$W/kcvoip" && go build -o "$W/bin/localrelay" ./cmd/localrelay)
+cp -R "$ROOT/voip-helper" "$W/netlib"
+cp "$HERE/testregion.go.txt" "$W/netlib/testregion.go"
+sed -i 's/Region:   /Region: /g; s/Key:      req.Key,/Key: req.Key, Region: testRegion(),/' "$W/netlib/ffi.go"
+grep -q 'testRegion()' "$W/netlib/ffi.go" || { echo "Couldn't point portside_net at the test relay." >&2; exit 1; }
+cmp "$ROOT/voip-helper/tunnel.go" "$W/netlib/tunnel.go"
+(cd "$W/netlib" && CGO_ENABLED=1 go build -buildmode=c-shared -trimpath -tags "$TAGS" -o "$W/bin/libportside_net.so" .)
+mkdir -p "$W/netlib/cmd/localrelay" && cp "$HERE/localrelay/main.go" "$W/netlib/cmd/localrelay/"
+(cd "$W/netlib" && go build -o "$W/bin/localrelay" ./cmd/localrelay)
 
 echo "Building the test…"
 (cd "$ROOT" && cargo test --locked --no-run 2>&1 | tail -n 2)
@@ -70,7 +68,7 @@ for mode in direct relay; do
       TAILCAT_DERPMAP_URL="$(sed -n 's/^DERPMAP=//p' "$W/relay.out")" \
       KC_TEST_DERP_REGION="$(sed -n 's/^REGION=//p' "$W/relay.out")" \
       TS_DEBUG_USE_DERP_HTTP=1 \
-      KC_TEST_TAILCAT="$W/bin/tailcat" KC_TEST_KC_VOIP="$W/bin/kc-voip" \
+      KC_TEST_NET_LIB="$W/bin/libportside_net.so" \
       KC_E2E_OUT="$W/$mode.json" "${extra[@]}" \
       xvfb-run -a cargo test --locked e2e:: -- --ignored --nocapture --test-threads=1); then
     echo "The test itself failed ($mode)." >&2

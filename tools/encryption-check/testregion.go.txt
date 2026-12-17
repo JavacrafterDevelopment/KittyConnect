@@ -20,7 +20,7 @@ func testRegion() *tailcfg.DERPRegion {
 	}
 	var r tailcfg.DERPRegion
 	if err := json.Unmarshal([]byte(j), &r); err != nil {
-		fatal(err)
+		panic(err)
 	}
 	return &r
 }
