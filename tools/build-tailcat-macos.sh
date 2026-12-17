@@ -1,20 +1,10 @@
 #!/usr/bin/env bash
-# Builds both TailCat programs for macOS into vendor/macos/, where build.rs
-# embeds them into the KittyConnect binary. Used by build-macos.sh and the
-# release workflow. Needs Go (https://go.dev/dl/).
+# Builds Portside's unified in-process TailCat shared library for macOS
+# (vendor/macos/libportside_net.dylib) from voip-helper/, where it is bundled
+# into KittyConnect.app/Contents/Frameworks/. Used by build-macos.sh and the
+# CI/release workflows. Needs Go (https://go.dev/dl/) and Xcode CLI tools.
 #
 #   tools/build-tailcat-macos.sh [universal|arm64|amd64]     (default: universal)
-#
-# - tailcat: TailCat itself. TailCat publishes no macOS download (Homebrew
-#   builds it from source), so it's built the same way: from TailCat's source
-#   at the pinned version (checked against Go's checksum database), with the
-#   official build tags and flags from its .goreleaser.yaml and build-tags.txt.
-# - kc-voip: the VOIP rooms' helper, from voip-helper/, on the same TailCat.
-#
-# The TailCat versions in tools/fetch-tailcat.ps1, src/tailcat.rs and
-# voip-helper/go.mod must match, or nothing is built. The licenses of
-# everything compiled into each program go to vendor/macos/licenses/.
-# "universal" needs lipo (part of Xcode's command line tools).
 
 set -euo pipefail
 
@@ -22,89 +12,87 @@ ARCH="${1:-universal}"
 case "$ARCH" in universal|arm64|amd64) ;; *) echo "Unknown architecture: $ARCH" >&2; exit 1 ;; esac
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+HELPER="$ROOT/voip-helper"
 OUT="$ROOT/vendor/macos"
 LIC="$OUT/licenses"
 
 command -v go >/dev/null || { echo "Go is not installed. Get it from https://go.dev/dl/" >&2; exit 1; }
+command -v clang >/dev/null || { echo "clang not found (install Xcode's command line tools)." >&2; exit 1; }
 if [ "$ARCH" = universal ] && ! command -v lipo >/dev/null; then
   echo "lipo not found (install Xcode's command line tools), or pass arm64 or amd64." >&2
   exit 1
 fi
 
-# One TailCat version everywhere.
-official="$(sed -n "s/^\$version *= *['\"]\([^'\"]*\)['\"].*/\1/p" "$ROOT/tools/fetch-tailcat.ps1" | head -n1)"
+# Verify src/tailcat.rs VERSION and voip-helper/go.mod TailCat version match.
 app="$(sed -n 's/^pub const VERSION: &str = "\([^"]*\)";/\1/p' "$ROOT/src/tailcat.rs" | head -n1)"
-library="$(sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}github\.com\/tailscale\/tailcat[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$ROOT/voip-helper/go.mod" | head -n1)"
-if [ -z "$library" ] || [ "$official" != "$library" ] || [ "$app" != "$library" ]; then
-  echo "TailCat versions differ: fetch-tailcat.ps1 has '$official', src/tailcat.rs has '$app', voip-helper/go.mod has '$library'. Update them together." >&2
+library="$(sed -n 's/^[[:space:]]*\(require[[:space:]]\{1,\}\)\{0,1\}github\.com\/tailscale\/tailcat[[:space:]]\{1,\}v\([^[:space:]]*\).*/\2/p' "$HELPER/go.mod" | head -n1)"
+if [ -z "$library" ] || [ "$app" != "$library" ]; then
+  echo "TailCat versions differ: src/tailcat.rs has '$app', voip-helper/go.mod has '$library'. Update them together." >&2
   exit 1
 fi
 VERSION="$library"
 
-# TailCat's source at that version. The module cache is read-only, so it's
-# built from a copy.
-src="$(cd "$ROOT/voip-helper" && go mod download -json "github.com/tailscale/tailcat@v$VERSION" | sed -n 's/^[[:space:]]*"Dir": "\(.*\)",$/\1/p')"
+(cd "$HELPER" && go mod download)
+src="$(cd "$HELPER" && go list -m -f '{{.Dir}}' github.com/tailscale/tailcat)"
 [ -d "$src" ] || { echo "Couldn't get TailCat $VERSION's source." >&2; exit 1; }
+TAGS="$(tr -d '\n' < "$src/build-tags.txt")"
+
 work="$(mktemp -d)"
 trap 'chmod -R u+w "$work" 2>/dev/null; rm -rf "$work"' EXIT
-cp -R "$src" "$work/tailcat"
-chmod -R u+w "$work/tailcat"
-TAGS="$(tr -d '\n' < "$work/tailcat/build-tags.txt")"
 
 rm -rf "$OUT"
 mkdir -p "$OUT" "$LIC"
 
-# build <dir> <package> <output> <ldflags> <goarch>
-build() {
-  (cd "$1" && CGO_ENABLED=0 GOOS=darwin GOARCH="$5" go build -trimpath -tags "$TAGS" -ldflags "$4" -o "$3" "$2")
+# build_arch <goarch> <clang_arch> <out_dylib>
+build_arch() {
+  (
+    cd "$HELPER" &&
+      CGO_ENABLED=1 GOOS=darwin GOARCH="$1" \
+      CC="clang -arch $2" \
+      CGO_CFLAGS="-mmacosx-version-min=11.0" \
+      CGO_LDFLAGS="-mmacosx-version-min=11.0" \
+      go build -buildmode=c-shared -trimpath -tags "$TAGS" \
+        -ldflags "-extldflags '-Wl,-install_name,@loader_path/libportside_net.dylib'" \
+        -o "$3" .
+  )
+  rm -f "${3%.dylib}.h"
 }
 
-both() { # <dir> <package> <name> <ldflags>
-  if [ "$ARCH" = universal ]; then
-    build "$1" "$2" "$work/$3-arm64" "$4" arm64
-    build "$1" "$2" "$work/$3-amd64" "$4" amd64
-    lipo -create -output "$OUT/$3" "$work/$3-arm64" "$work/$3-amd64"
-  else
-    build "$1" "$2" "$OUT/$3" "$4" "$ARCH"
-  fi
-  chmod 755 "$OUT/$3"
-  # Apple Silicon only runs signed code. Go signs only its arm64 builds, so
-  # sign the whole (universal) program ad hoc, as Go does. Off a Mac there's
-  # no codesign; the arm64 build is still signed by Go.
-  if command -v codesign >/dev/null 2>&1; then
-    codesign --force --sign - "$OUT/$3"
-  fi
-}
+if [ "$ARCH" = universal ]; then
+  build_arch arm64 arm64 "$work/libportside_net-arm64.dylib"
+  build_arch amd64 x86_64 "$work/libportside_net-amd64.dylib"
+  lipo -create -output "$OUT/libportside_net.dylib" \
+    "$work/libportside_net-arm64.dylib" \
+    "$work/libportside_net-amd64.dylib"
+elif [ "$ARCH" = arm64 ]; then
+  build_arch arm64 arm64 "$OUT/libportside_net.dylib"
+else
+  build_arch amd64 x86_64 "$OUT/libportside_net.dylib"
+fi
 
-both "$work/tailcat" ./cmd/tailcat tailcat "-s -w -X main.version=v$VERSION"
-both "$ROOT/voip-helper" . kc-voip "-s -w"
+chmod 755 "$OUT/libportside_net.dylib"
+if command -v codesign >/dev/null 2>&1; then
+  codesign --force --sign - "$OUT/libportside_net.dylib"
+fi
 
-# licenses <dir> <package> <name> <include main module>
-licenses() {
-  local to="$LIC/$3" mods
-  mkdir -p "$to"
-  if [ "$4" = yes ]; then
-    mods="$(cd "$1" && GOOS=darwin go list -tags "$TAGS" -deps -f '{{with .Module}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}' "$2")"
-  else
-    mods="$(cd "$1" && GOOS=darwin go list -tags "$TAGS" -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' "$2")"
-  fi
-  mods="$(printf '%s\ngo|%s|%s\n' "$mods" "$(go env GOVERSION)" "$(go env GOROOT)" | sed '/^$/d' | sort -u)"
-  while IFS='|' read -r path ver dir; do
-    local dest="$to/$(printf '%s' "$path" | tr '/\\:' '___')" found=0
-    mkdir -p "$dest"
-    for f in "$dir"/*; do
-      case "$(basename "$f")" in
-        LICENSE|LICENSE.txt|LICENSE.md|LICENCE|LICENCE.txt|LICENCE.md|COPYING|COPYING.txt|COPYING.md|NOTICE|NOTICE.txt|NOTICE.md|PATENTS|PATENTS.txt|PATENTS.md)
-          cp "$f" "$dest/"; found=1 ;;
-      esac
-    done
-    [ "$found" = 1 ] || { echo "No license file found for $path $ver in $dir" >&2; exit 1; }
-    printf '%s %s\n' "$path" "${ver:-v$VERSION}" > "$dest/VERSION.txt"
-  done <<< "$mods"
-}
-
-licenses "$work/tailcat" ./cmd/tailcat tailcat yes
-licenses "$ROOT/voip-helper" . kc-voip no
+# Collect licenses for everything compiled into libportside_net.dylib + Go stdlib.
+to="$LIC/portside-net"
+mkdir -p "$to"
+mods="$(cd "$HELPER" && CGO_ENABLED=1 GOOS=darwin go list -tags "$TAGS" -deps -f '{{with .Module}}{{if not .Main}}{{.Path}}|{{.Version}}|{{.Dir}}{{end}}{{end}}' .)"
+mods="$(printf '%s\ngo|%s|%s\n' "$mods" "$(go env GOVERSION)" "$(go env GOROOT)" | sed '/^$/d' | sort -u)"
+while IFS='|' read -r path ver dir; do
+  dest="$to/$(printf '%s' "$path" | tr '/\\:' '___')"
+  found=0
+  mkdir -p "$dest"
+  for f in "$dir"/*; do
+    case "$(basename "$f")" in
+      LICENSE|LICENSE.txt|LICENSE.md|LICENCE|LICENCE.txt|LICENCE.md|COPYING|COPYING.txt|COPYING.md|NOTICE|NOTICE.txt|NOTICE.md|PATENTS|PATENTS.txt|PATENTS.md)
+        cp "$f" "$dest/"; found=1 ;;
+    esac
+  done
+  [ "$found" = 1 ] || { echo "No license file found for $path $ver in $dir" >&2; exit 1; }
+  printf '%s %s\n' "$path" "${ver:-v$VERSION}" > "$dest/VERSION.txt"
+done <<< "$mods"
 
 printf '%s\n' "$VERSION" > "$OUT/tailcat.version"
-echo "Built TailCat $VERSION for macOS ($ARCH) -> vendor/macos/tailcat and vendor/macos/kc-voip"
+echo "Built portside_net (TailCat $VERSION) for macOS ($ARCH) -> vendor/macos/libportside_net.dylib"

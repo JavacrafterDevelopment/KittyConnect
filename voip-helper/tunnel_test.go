@@ -6,10 +6,10 @@ import (
 	"crypto/tls"
 	"io"
 	"net"
-	"net/http"
 	"net/http/httptest"
 	"net/netip"
-	"strconv"
+	"os"
+	"path/filepath"
 	"sync"
 	"testing"
 	"time"
@@ -32,11 +32,7 @@ func localRelay(t *testing.T) *tailcfg.DERPRegion {
 	if err != nil {
 		t.Fatal(err)
 	}
-	srv := httptest.NewUnstartedServer(derpserver.Handler(d))
-	srv.Listener = ln
-	srv.Config.TLSNextProto = make(map[string]func(*http.Server, *tls.Conn, http.Handler))
-	srv.StartTLS()
-	t.Cleanup(srv.Close)
+	t.Cleanup(func() { ln.Close() })
 
 	uln, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
 	if err != nil {
@@ -55,17 +51,19 @@ func localRelay(t *testing.T) *tailcfg.DERPRegion {
 			}
 		}
 	}()
+
+	hs := httptest.NewUnstartedServer(derpserver.Handler(d))
+	hs.Listener = ln
+	hs.TLS = &tls.Config{NextProtos: []string{"http/1.1"}}
+	hs.StartTLS()
+	t.Cleanup(hs.Close)
+
 	return &tailcfg.DERPRegion{
 		RegionID:   1,
 		RegionCode: "D",
 		Nodes: []*tailcfg.DERPNode{{
-			Name:     "t1",
-			RegionID: 1,
-			// Named by its loopback address: since TailCat 0.8.0, relay
-			// connections go through HTTPS_PROXY (or ALL_PROXY) when one
-			// is set, except to localhost and loopback addresses. Under
-			// any other name, a machine with a proxy would send this
-			// relay's connections there, and the proxy can't reach it.
+			Name:             "t1",
+			RegionID:         1,
 			HostName:         "127.0.0.1",
 			IPv4:             "127.0.0.1",
 			IPv6:             "none",
@@ -152,8 +150,7 @@ func freePort(t *testing.T) uint16 {
 	return 0
 }
 
-// udpEcho sends msg from c until it comes back (the first packets are dropped
-// while the tunnel comes up, as KittyConnect's registration expects).
+// udpEcho sends msg from c until it comes back.
 func udpEcho(t *testing.T, c *net.UDPConn, msg []byte) {
 	t.Helper()
 	deadline := time.Now().Add(45 * time.Second)
@@ -172,15 +169,45 @@ func udpEcho(t *testing.T, c *net.UDPConn, msg []byte) {
 	t.Fatalf("no UDP echo of %d bytes through the tunnel", len(msg))
 }
 
-// A room's TCP and UDP both cross the tunnel, datagram boundaries survive,
-// and two members' UDP sockets reach the room as two different sources.
+func tcpEcho(t *testing.T, local uint16, msg string) {
+	t.Helper()
+	var tc net.Conn
+	var err error
+	deadline := time.Now().Add(45 * time.Second)
+	for {
+		tc, err = net.Dial("tcp4", net.JoinHostPort("127.0.0.1", itoa(local)))
+		if err == nil {
+			tc.SetDeadline(time.Now().Add(5 * time.Second))
+			if _, err = tc.Write([]byte(msg)); err == nil {
+				got := make([]byte, len(msg))
+				if _, err = io.ReadFull(tc, got); err == nil && string(got) == msg {
+					tc.Close()
+					return
+				}
+			}
+			tc.Close()
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no TCP echo through the tunnel: %v", err)
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+}
+
+// TCP and UDP both cross the tunnel, datagram boundaries survive, and two
+// members' UDP sockets reach the room as two different sources.
 func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	region := localRelay(t)
 	room := newEchoRoom(t)
 
-	s, addr, err := serve(ctx, t.Logf, room.port, region)
+	s, addr, err := serveTunnels(ctx, t.Logf, nil, serveOpts{
+		Key:      "new",
+		TCPPorts: []uint16{room.port},
+		UDPPorts: []uint16{room.port},
+		Region:   region,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -197,41 +224,24 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	}
 
 	local := freePort(t)
-	f, err := forward(ctx, t.Logf, addr, local, room.port)
+	f, err := forwardTunnels(ctx, t.Logf, nil, forwardOpts{
+		Addr: addr,
+		TCP:  []portMap{{Local: local, Remote: room.port}},
+		UDP:  []portMap{{Local: local, Remote: room.port}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if ip := f.tcp.Addr().(*net.TCPAddr).IP; !ip.Equal(net.IPv4(127, 0, 0, 1)) {
+	if ip := f.tcps[0].Addr().(*net.TCPAddr).IP; !ip.Equal(net.IPv4(127, 0, 0, 1)) {
 		t.Fatalf("TCP listens on %v, want 127.0.0.1 only", ip)
 	}
-	if ip := f.udp.LocalAddr().(*net.UDPAddr).IP; !ip.Equal(net.IPv4(127, 0, 0, 1)) {
+	if ip := f.udps[0].LocalAddr().(*net.UDPAddr).IP; !ip.Equal(net.IPv4(127, 0, 0, 1)) {
 		t.Fatalf("UDP listens on %v, want 127.0.0.1 only", ip)
 	}
 
-	// TCP: chat, names, attachments.
-	var tc net.Conn
-	deadline := time.Now().Add(45 * time.Second)
-	for {
-		tc, err = net.Dial("tcp4", net.JoinHostPort("127.0.0.1", itoa(local)))
-		if err == nil {
-			tc.SetDeadline(time.Now().Add(5 * time.Second))
-			if _, err = tc.Write([]byte("hello room")); err == nil {
-				got := make([]byte, 10)
-				if _, err = io.ReadFull(tc, got); err == nil && string(got) == "hello room" {
-					break
-				}
-			}
-			tc.Close()
-		}
-		if time.Now().After(deadline) {
-			t.Fatalf("no TCP echo through the tunnel: %v", err)
-		}
-		time.Sleep(200 * time.Millisecond)
-	}
-	tc.Close()
+	tcpEcho(t, local, "hello room")
 
-	// UDP: voice-sized and full-size screen pieces, boundaries kept.
 	dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(local)}
 	a, err := net.DialUDP("udp4", nil, dst)
 	if err != nil {
@@ -253,8 +263,8 @@ func TestTunnelCarriesTCPAndUDP(t *testing.T) {
 	}
 }
 
-// forward refuses an address without a pre-shared key (hybrid or not), and
-// a classic address that has one: rooms are hybrid only.
+// forwardTunnels refuses an address without a pre-shared key (hybrid or not),
+// and a classic address that has one: all tunnels are hybrid only.
 func TestForwardNeedsHybridWithAPresharedKey(t *testing.T) {
 	priv := key.NewNode()
 	for _, tc := range []struct {
@@ -274,11 +284,14 @@ func TestForwardNeedsHybridWithAPresharedKey(t *testing.T) {
 			RegionID:          1,
 		}
 		local := freePort(t)
-		if f, err := forward(context.Background(), t.Logf, ci.Addr(), local, 5000); err == nil {
+		if f, err := forwardTunnels(context.Background(), t.Logf, nil, forwardOpts{
+			Addr: ci.Addr(),
+			TCP:  []portMap{{Local: local, Remote: 5000}},
+			UDP:  []portMap{{Local: local, Remote: 5000}},
+		}); err == nil {
 			f.Close()
 			t.Fatalf("%s: forward took the address", tc.name)
 		}
-		// Nothing was left listening.
 		if l, err := net.Listen("tcp4", net.JoinHostPort("127.0.0.1", itoa(local))); err != nil {
 			t.Fatalf("%s: the local port is still taken: %v", tc.name, err)
 		} else {
@@ -294,7 +307,11 @@ func TestUDPOnlyTunnel(t *testing.T) {
 	region := localRelay(t)
 	room := newEchoRoom(t)
 
-	s, addr, err := serveMode(ctx, t.Logf, room.port, region, true)
+	s, addr, err := serveTunnels(ctx, t.Logf, nil, serveOpts{
+		Key:      "new",
+		UDPPorts: []uint16{room.port},
+		Region:   region,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,12 +321,15 @@ func TestUDPOnlyTunnel(t *testing.T) {
 	}
 
 	local := freePort(t)
-	f, err := forwardMode(ctx, t.Logf, addr, local, room.port, true)
+	f, err := forwardTunnels(ctx, t.Logf, nil, forwardOpts{
+		Addr: addr,
+		UDP:  []portMap{{Local: local, Remote: room.port}},
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer f.Close()
-	if f.tcp != nil {
+	if len(f.tcps) != 0 {
 		t.Fatal("UDP-only forwarder must not open a TCP listener")
 	}
 
@@ -322,43 +342,99 @@ func TestUDPOnlyTunnel(t *testing.T) {
 	udpEcho(t, c, []byte("voice packet"))
 }
 
-func TestArgsAreStrict(t *testing.T) {
-	if p, udp, err := parseServeArgs([]string{"--key=new", "5000"}); err != nil || p != 5000 || udp {
-		t.Fatalf("serve: %v %v %v", p, udp, err)
+// Multi-port TCP serve + multi-mapping TCP forward, and Close frees the local
+// port synchronously for immediate re-bind (retry_join invariant).
+func TestMultiPortTCPAndImmediateCloseRebind(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	region := localRelay(t)
+	roomA := newEchoRoom(t)
+	roomB := newEchoRoom(t)
+
+	s, addr, err := serveTunnels(ctx, t.Logf, nil, serveOpts{
+		Key:      "new",
+		TCPPorts: []uint16{roomA.port, roomB.port},
+		Region:   region,
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	if p, udp, err := parseServeArgs([]string{"--udp", "--key=new", "5000"}); err != nil || p != 5000 || !udp {
-		t.Fatalf("serve --udp: %v %v %v", p, udp, err)
+	defer s.Close()
+
+	localA := freePort(t)
+	localB := freePort(t)
+	f, err := forwardTunnels(ctx, t.Logf, nil, forwardOpts{
+		Addr: addr,
+		TCP:  []portMap{{Local: localA, Remote: roomA.port}, {Local: localB, Remote: roomB.port}},
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
-	for _, bad := range [][]string{
-		{"5000"},
-		{"--psk=false", "--key=new", "5000"},
-		{"--key=default", "5000"},
-		{"--key=new", "5000,5001"},
-		{"--key=new", "0"},
-		{"--udp", "5000"},
-	} {
-		if _, _, err := parseServeArgs(bad); err == nil {
-			t.Errorf("serve %v: want an error", bad)
-		}
+	tcpEcho(t, localA, "portA")
+	tcpEcho(t, localB, "portB")
+
+	if err := f.Close(); err != nil {
+		t.Fatal(err)
 	}
-	addr := "tc" + string(bytes.Repeat([]byte("a"), 60))
-	if _, l, r, udp, err := parseForwardArgs([]string{addr, "4000:5000"}); err != nil || l != 4000 || r != 5000 || udp {
-		t.Fatalf("forward: %v %v %v %v", l, r, udp, err)
+	f2, err := forwardTunnels(ctx, t.Logf, nil, forwardOpts{
+		Addr: addr,
+		TCP:  []portMap{{Local: localA, Remote: roomA.port}},
+	})
+	if err != nil {
+		t.Fatalf("couldn't immediately re-bind after Close: %v", err)
 	}
-	if _, l, r, udp, err := parseForwardArgs([]string{"--udp", addr, "4000:5000"}); err != nil || l != 4000 || r != 5000 || !udp {
-		t.Fatalf("forward --udp: %v %v %v %v", l, r, udp, err)
-	}
-	for _, bad := range [][]string{
-		{"--bind=0.0.0.0", addr, "4000:5000"},
-		{addr, "4000"},
-		{addr, "4000:5000", "4001:5001"},
-		{"nottc", "4000:5000"},
-		{"--udp", addr, "4000"},
-	} {
-		if _, _, _, _, err := parseForwardArgs(bad); err == nil {
-			t.Errorf("forward %v: want an error", bad)
-		}
-	}
+	f2.Close()
 }
 
-func itoa(p uint16) string { return strconv.Itoa(int(p)) }
+// genKeyFile writes a saved hub key and serves the same identity with hybrid + PSK.
+func TestGenKeyFileAndServeSavedKey(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	region := localRelay(t)
+	room := newEchoRoom(t)
+	keyPath := filepath.Join(t.TempDir(), "hub.key.json")
+
+	savedAddr, err := genKeyFile(ctx, keyPath, "", region)
+	if err != nil {
+		t.Fatal(err)
+	}
+	savedCI, err := tailcat.ParseAddr(savedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if savedCI.PresharedKey.IsZero() {
+		t.Fatal("generated key missing PSK")
+	}
+
+	s, servedAddr, err := serveTunnels(ctx, t.Logf, nil, serveOpts{
+		Key:      keyPath,
+		TCPPorts: []uint16{room.port},
+		Region:   region,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+
+	servedCI, err := tailcat.ParseAddr(servedAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !servedCI.Hybrid || !servedCI.PresharedKey.Equal(savedCI.PresharedKey.ForHybrid()) {
+		t.Fatalf("served address doesn't match saved key's hybrid form")
+	}
+
+	// Refuse a saved key that has an all-zero PSK.
+	noPskPath := filepath.Join(t.TempDir(), "nopsk.key.json")
+	if err := os.WriteFile(noPskPath, []byte(`{"Private":"`+"nodekey:0000000000000000000000000000000000000000000000000000000000000001"+`","Public":{}}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if s2, _, err := serveTunnels(ctx, t.Logf, nil, serveOpts{
+		Key:      noPskPath,
+		TCPPorts: []uint16{room.port},
+		Region:   region,
+	}); err == nil {
+		s2.Close()
+		t.Fatal("refused expected for key file without pre-shared key")
+	}
+}

@@ -39,6 +39,9 @@ import time
 from collections import Counter, defaultdict
 
 TUNNEL_PROGRAMS = {"tailcat", "kc-voip"}
+
+def is_tunnel_proc(comm):
+    return comm in TUNNEL_PROGRAMS or comm.lower().startswith("kittyconnect")
 DISCO_MAGIC = "TS\U0001f4ac".encode()  # 'TS' + speech balloon, 6 bytes
 DERP_MAGIC = "DERP\U0001f511".encode()
 
@@ -221,8 +224,8 @@ def check(cap_path, report_path, derp_port, label):
     derp_port = int(derp_port)
 
     def tunnel_socket(proto, port):
-        """A TailCat program's network socket: bound to every address."""
-        return proto == "udp" and any(c in TUNNEL_PROGRAMS and wild for c, wild in owners.get((proto, port), ()))
+        """Portside's/TailCat's network socket: bound to every address."""
+        return proto == "udp" and any(is_tunnel_proc(c) and wild for c, wild in owners.get((proto, port), ()))
 
     def relay_socket(proto, port):
         return any(c == "localrelay" for c, _ in owners.get((proto, port), ())) or (proto == "tcp" and port == derp_port)

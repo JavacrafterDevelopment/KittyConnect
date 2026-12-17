@@ -1032,7 +1032,7 @@ const REGISTER_EVERY: Duration = Duration::from_secs(5);
 /// No answer to registration for this long: the media link is lost.
 const LINK_LOST: Duration = Duration::from_secs(15);
 /// Never answered this long after joining: it isn't going to work.
-const LINK_FAILED: Duration = Duration::from_secs(20);
+const LINK_FAILED: Duration = Duration::from_secs(40);
 
 /// A member's UDP to and from the room, after the welcome: registers and keeps
 /// registering (the keepalive), feeds voice to the mixer, reassembles each share

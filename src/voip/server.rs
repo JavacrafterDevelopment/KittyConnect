@@ -604,7 +604,7 @@ struct Upload {
 }
 
 /// A chunk of an upload. Written outside the room lock.
-fn file_chunk(uploads: &mut HashMap<u32, Upload>, body: &[u8], reply: &SyncSender<Out>) {
+fn file_chunk(room: &Mutex<Room>, uploads: &mut HashMap<u32, Upload>, body: &[u8], reply: &SyncSender<Out>) {
     if body.len() < 4 {
         return;
     }
@@ -620,7 +620,13 @@ fn file_chunk(uploads: &mut HashMap<u32, Upload>, body: &[u8], reply: &SyncSende
     }
     if let Some(why) = failed {
         if let Some(u) = uploads.remove(&tid) {
-            let _ = std::fs::remove_file(&u.path);
+            let path = u.path;
+            let size = u.size;
+            drop(u.file);
+            let _ = std::fs::remove_file(&path);
+            if let Ok(mut r) = room.lock() {
+                r.stored = r.stored.saturating_sub(size);
+            }
         }
         send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": why })));
     }
@@ -833,7 +839,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
 
         // Attachments from a member without a files connection.
         if kind == wire::FILE {
-            file_chunk(&mut uploads, &body, &tx);
+            file_chunk(room, &mut uploads, &body, &tx);
             continue;
         }
 
@@ -1294,7 +1300,7 @@ fn serve_side(mut reader: TcpStream, hello: &Value, room: &Arc<Mutex<Room>>) {
             Err(_) => break,
         };
         if kind == wire::FILE {
-            file_chunk(&mut uploads, &body, &tx);
+            file_chunk(room, &mut uploads, &body, &tx);
             continue;
         }
         let mut r = room.lock().unwrap();

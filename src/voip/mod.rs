@@ -371,6 +371,24 @@ impl Voip {
         self.st == "live"
     }
 
+    pub fn has_code(&self) -> bool {
+        self.code.is_some()
+    }
+
+    pub fn is_host(&self) -> bool {
+        self.is_host
+    }
+
+    pub fn status_error(&self) -> Option<&str> {
+        if !self.error.is_empty() {
+            Some(&self.error)
+        } else if self.st == "ended" && !self.notice.is_empty() {
+            Some(&self.notice)
+        } else {
+            None
+        }
+    }
+
     pub fn active_text_channel(&self) -> u16 {
         self.active_text_channel
     }

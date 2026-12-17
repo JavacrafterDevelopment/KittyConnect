@@ -26,18 +26,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch TailCat
-        shell: pwsh
-        run: ./tools/fetch-tailcat.ps1
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: voip-helper/go.mod
           cache-dependency-path: voip-helper/go.sum
 
-      - name: Build the VOIP helper
+      - name: Build the in-process TailCat library
         shell: pwsh
-        run: ./tools/build-voip-helper.ps1
+        run: ./tools/build-tailcat-lib.ps1
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,10 +53,10 @@ jobs:
           $dir = 'dist/KittyConnect'
           New-Item -ItemType Directory -Force "$dir/licenses" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/KittyConnect.exe $dir
+          Copy-Item vendor/portside_net.dll $dir
           Copy-Item 'Start KittyConnect.bat' $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE "$dir/licenses/"
-          Copy-Item vendor/TAILCAT-LICENSE "$dir/licenses/TailCat-LICENSE.txt"
-          Copy-Item -Recurse vendor/kc-voip-licenses "$dir/licenses/kc-voip"
+          Copy-Item -Recurse vendor/portside-net-licenses "$dir/licenses/portside-net"
 
       - uses: actions/upload-artifact@v4
         with:
@@ -80,13 +76,13 @@ jobs:
           go-version-file: voip-helper/go.mod
           cache-dependency-path: voip-helper/go.sum
 
-      - name: Test the VOIP helper
+      - name: Test the TailCat library
         working-directory: voip-helper
         run: |
           go vet ./...
           go test ./...
 
-      - name: Build both TailCat programs for macOS
+      - name: Build the in-process TailCat library for macOS
         run: ./tools/build-tailcat-macos.sh universal
 
       - uses: dtolnay/rust-toolchain@stable
@@ -118,16 +114,12 @@ jobs:
       - name: Check the app
         run: |
           app=dist/KittyConnect/KittyConnect.app
+          lib="$app/Contents/Frameworks/libportside_net.dylib"
           plutil -lint "$app/Contents/Info.plist"
           codesign --verify --deep --strict "$app"
           lipo -archs "$app/Contents/MacOS/KittyConnect"
-          # Both TailCat programs it embeds, for both chips, signed.
-          for b in vendor/macos/tailcat vendor/macos/kc-voip; do
-            lipo -archs "$b"
-            codesign --verify "$b"
-            "$b" --help >/dev/null 2>&1 || "$b" help >/dev/null 2>&1 || true
-          done
-          vendor/macos/tailcat --version || true
+          lipo -archs "$lib"
+          codesign --verify "$lib"
 
       - uses: actions/upload-artifact@v4
         with:

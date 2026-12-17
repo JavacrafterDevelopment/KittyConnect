@@ -293,56 +293,32 @@ share kills its code for good, and the next start gets a new one.
 
 ## Portable
 
-- Two copies of TailCat 0.8.0 (the newest release, the first with the hybrid
-  post-quantum handshake) are embedded in the exe and unpacked to
-  `data\bin\` on first use. Everything TCP runs the official one; whatever
-  needs UDP runs the second:
-  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward, Mounts, and
-    VOIP text chat, channels, presence and file attachments, so all TCP traffic
-    runs through the official binary and gets TailCat's security updates by
-    bumping one version. On Windows it's **the official build**, pinned by
-    SHA-256 twice: the release zip by `tools\fetch-tailcat.ps1`, and the
-    `tailcat.exe` inside it by `build.rs` (`OFFICIAL_SHA256` in
-    `src\tailcat.rs`), so a build can't embed anything else. TailCat publishes
-    no macOS build, so on a Mac it's built from TailCat's source at the same
-    version, with the official build tags and flags, the way Homebrew builds it
-    (`tools/build-tailcat-macos.sh`).
-  - **`kc-voip`**, the UDP helper, for VOIP voice/screen share (`--udp`,
-    admitting UDP only) and Game API multiplayer sessions (UDP + TCP). It's
-    built from `voip-helper\` on the TailCat *library*, the same version 0.8.0,
-    and takes the same `serve` and `forward` commands. The official command line
-    only forwards TCP; `kc-voip` carries the UDP flows that low-latency voice,
-    screen share and games need. It's built with the same Go build tags as
-    the official binaries, listens only on `127.0.0.1`, always uses a new key,
-    the WireGuard pre-shared key and TailCat's hybrid post-quantum
-    (ML-KEM-768) handshake, and has no other options. It joins only room and
-    game codes that use the hybrid handshake, so a code from an older
-    Portside is refused with a note to update. When the
-    official tailcat can serve UDP itself, voice/screen share can move to it and
-    `voip-helper\` can be deleted.
-  - Before each run, the unpacked file is checked to be exactly the one
-    embedded (other versions' `kc-voip` copies are deleted at start).
-    TailCat's Windows builds aren't Authenticode-signed, and Microsoft
-    Defender has flagged TailCat 0.8.0 as a threat before (Tailscale calls it
-    a false positive, tailscale/tailcat#205). If Windows Security takes either
-    copy away, Portside says which and how to restore it from Protection
-    history instead of showing a raw error. Portside 0.19 ran everything on
-    the official copy, with UDP inside TCP, and had VOIP off; 0.20 brings
-    `kc-voip` and VOIP back.
+- **TailCat 0.8.0 runs in-process** through a single C-shared Go library
+  (`portside_net.dll` on Windows, `libportside_net.dylib` on macOS) built from
+  `voip-helper/` (`github.com/tailscale/tailcat`), instead of extracting and
+  spawning external `tailcat.exe` and `kc-voip.exe` subprocesses at runtime:
+  - **Everything TCP and UDP** (the Hub, File Share, Port Forward, Mounts, VOIP
+    text chat/files, VOIP voice/screen share over `--udp`, and Game API
+    sessions) runs inside the Portside process through `portside_net`.
+  - Every server and client still listens only on loopback (`127.0.0.1` /
+    `::1`), enforces a non-zero WireGuard pre-shared key, and enforces
+    TailCat's hybrid post-quantum (`ML-KEM-768`) handshake at both ends. Codes
+    without the pre-shared key or hybrid handshake are rejected with a clear
+    message.
+  - On Windows, `build.rs` embeds the SHA-256 of `vendor\portside_net.dll`
+    (`PORTSIDE_NET_SHA256`) at compile time and `KittyConnect.exe` verifies
+    the DLL beside it before calling `LoadLibraryExW`. On macOS, universal
+    `libportside_net.dylib` lives in `Contents/Frameworks/` and is signed inside
+    the `.app`. Any legacy `data\bin\` executables or `data\run\*.pids` files
+    from older versions are cleaned up at startup.
 - Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
   or `ALL_PROXY`, or Windows' own proxy settings), as TailCat does since 0.8.0,
   so they work behind a proxy too. The proxy only sees the relay connection,
   and everything in it is WireGuard-encrypted.
-- Each has its own home and config folder, `data\tailcat-home\` and
-  `data\voip-home\`, so no keys or settings go into your user profile, and the
-  two never share any.
-- The WebView2 profile lives in `data\webview\`.
-- Every TailCat process is tied to a Windows job object, so they all close when
-  Portside does, even if it crashes. macOS has no job objects, so a small
-  watchdog (`sh`, in its own process group) waits for Portside to exit,
-  however it exits, and then ends the TailCat programs it started. Only
-  programs in `data/bin/` are ever ended. Leftovers from a run whose watchdog
-  was stopped too are ended at the next start.
+- TailCat relay cache files stay inside `data\tailcat-cache\`, and WebView2
+  profile data lives in `data\webview\`, so nothing is written into your
+  user profile. Because tunnels run inside the Portside process, every listener
+  and WireGuard peer exits immediately when Portside closes.
 - **On a Mac**, the data folder is `KittyConnectData` beside `KittyConnect.app`
   (writing inside the app would break its signature), or wherever the Launcher
   says. When there's nowhere writable beside it, such as when macOS runs an app
@@ -545,41 +521,39 @@ runtime into a `WebView2\` folder beside the exe.
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
-It needs [Rust](https://rustup.rs) and [Go](https://go.dev/dl/). It downloads
-and verifies the official TailCat into `vendor\` if it's missing, builds the
-VOIP helper (`kc-voip.exe`, with the licenses of everything in it) from
-`voip-helper\` with `tools\build-voip-helper.ps1`, then builds
-`dist\KittyConnect\` and `dist\KittyConnect-windows-x64.zip`. `cargo test` runs
-the unit tests; `go test ./...` in `voip-helper\` runs the helper's, including
-a real tunnel through a local relay.
+It needs [Rust](https://rustup.rs), [Go](https://go.dev/dl/), and MinGW-w64 `gcc`.
+It builds `vendor\portside_net.dll` (and collects the licenses of everything in
+it) from `voip-helper\` with `tools\build-tailcat-lib.ps1`, compiles
+`KittyConnect.exe`, then builds `dist\KittyConnect\` (including
+`portside_net.dll`) and `dist\KittyConnect-windows-x64.zip`. `cargo test` runs
+the unit tests; `go test ./...` in `voip-helper\` runs the Go library tests,
+including a real tunnel through a local relay.
 
 **macOS**: `./build-macos.sh` (this Mac's chip) or `./build-macos.sh
 universal` (Apple Silicon and Intel in one app). It needs Rust, Go and Xcode's
-command line tools (`xcode-select --install`). It builds both TailCat programs
-from source with `tools/build-tailcat-macos.sh`, the app, and
-`dist/KittyConnect/` (KittyConnect.app, `Start KittyConnect.command`,
-licenses) with `dist/KittyConnect-macos.zip` and a `.dmg`. The Mac icon is
-`assets/KittyConnect.icns`, drawn by `tools/make-icns.py` (the same cat as
-`src/icon.rs`).
+command line tools (`xcode-select --install`). It builds universal
+`libportside_net.dylib` from source with `tools/build-tailcat-macos.sh`, builds
+the app, and assembles `dist/KittyConnect/` (`KittyConnect.app`,
+`Start KittyConnect.command`, `licenses`) with `dist/KittyConnect-macos.zip` and
+a `.dmg`. The Mac icon is `assets/KittyConnect.icns`, drawn by `tools/make-icns.py`
+(the same cat as `src/icon.rs`).
 
-To move to a newer TailCat, change the version and hash in
-`tools\fetch-tailcat.ps1`, `VERSION` and `OFFICIAL_SHA256` (the SHA-256 of
-the `tailcat.exe` in the new zip) in `src\tailcat.rs`, and run
+To move to a newer TailCat, update `VERSION` in `src\tailcat.rs` and run
 `go get github.com/tailscale/tailcat@v<version>` then `go mod tidy` in
-`voip-helper\`. The build refuses to run if the three disagree.
+`voip-helper\`. The build scripts refuse to run if the two disagree.
 
 ### Encryption check
 
 `tools/encryption-check/run.sh` (Linux, as root) runs two copies of the app, a
-host and a friend, through real tunnels: the official TailCat for the Hub,
-File Share, Port Forward (and a wrong port) and Mounts, and the VOIP helper
-for a room (chat, an attachment, voice, screen video and its sound) and a
-game API session (UDP, TCP, a message and an activity through the hub). It
+host and a friend, through real tunnels: the Hub, File Share, Port Forward (and
+a wrong port), Mounts, a VOIP room (chat, an attachment, voice, screen video
+and its sound) and a game API session (UDP, TCP, a message and an activity
+through the hub). It
 also opens a Minecraft port, announces a LAN world on the host and waits for
 it to reach the friend's Minecraft. It uses the app's own code for each
 (`src/e2e.rs`) and sends random markers through all of it, while every
 packet on the machine is captured. It passes only if no marker and no code
-ever appears in traffic between the TailCat programs or through the relay,
+ever appears in network traffic or through the relay,
 or in any other packet that isn't between two loopback addresses (or
 multicast held to this PC: loopback interface, TTL 0); if every packet there is WireGuard, TailCat's encrypted path
 finding, STUN or TailCat's public-key introduction ("meow"); and if the
@@ -593,9 +567,8 @@ the capture sees exactly what a relay operator would.
 Portside is listed in the Javacrafter Launcher, which installs and updates
 it. To publish a version:
 
-1. Bump `version` in `Cargo.toml` (e.g. `0.1.1`) and commit.
-2. Tag that commit `v0.1.1` as an annotated tag and push. GitHub Desktop pushes
-   annotated tags along with the commits.
+1. Bump `version` in `Cargo.toml` (e.g. `0.1.1`) and open/merge a PR to `main`
+   (or tag that commit `v0.1.1`).
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) then builds
 both on GitHub, attaches `KittyConnect-windows-x64.zip` and
@@ -603,8 +576,8 @@ both on GitHub, attaches `KittyConnect-windows-x64.zip` and
 `Portside-macos.dmg` to the release, and updates `update.json` and
 `update-macos.json` on the `updates` branch, which is where the Launcher looks
 for new versions. [`check.yml`](.github/workflows/check.yml) builds and tests
-both on every push to a work branch, and keeps the Mac app as a download.
+both on every push/PR, and keeps test artifacts as downloads.
 
-TailCat is © Tailscale Inc & contributors, BSD 3-Clause (`TAILCAT-LICENSE`).
-The licenses of everything compiled into `kc-voip` (TailCat, Tailscale,
-WireGuard, gVisor, Go and the rest) ship in `licenses\kc-voip\`.
+TailCat is © Tailscale Inc & contributors, BSD 3-Clause.
+The licenses of everything compiled into `portside_net` (TailCat, Tailscale,
+WireGuard, gVisor, Go and the rest) ship in `licenses\portside-net\`.

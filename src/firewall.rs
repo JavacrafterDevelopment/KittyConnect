@@ -6,18 +6,17 @@
 //! receiving anything directly, and TailCat can only use a relay. Windows
 //! never asks again while those rules exist.
 //!
-//! This removes the rules Windows has for KittyConnect.exe and the TailCat
-//! programs it unpacked into `data\bin` (after a UAC prompt, since firewall
-//! rules need an administrator), so Windows asks again the next time each one
-//! starts listening. Nothing is added: what to allow stays the user's answer.
+//! This removes the rules Windows has for KittyConnect.exe and any legacy
+//! TailCat executables left in `data\bin` from earlier versions (after a UAC
+//! prompt, since firewall rules need an administrator), so Windows asks again
+//! the next time KittyConnect listens. Nothing is added: what to allow stays
+//! the user's answer.
 
 use std::path::{Path, PathBuf};
 
-/// The TailCat programs Portside unpacks into `data\bin`: the official
-/// `tailcat-<version>.exe` and `kc-voip-<version>.exe`, the copy that
-/// carries UDP (every version still there, so rules left by older ones go
-/// too; other versions' helpers are deleted at start). Nothing else in that
-/// folder counts.
+/// Legacy TailCat programs older versions unpacked into `data\bin`
+/// (`tailcat-<version>.exe` and `kc-voip-<version>.exe`), so firewall rules
+/// left by earlier versions still get cleared alongside `KittyConnect.exe`.
 pub fn is_ours(file_name: &str) -> bool {
     let n = file_name.to_ascii_lowercase();
     n.ends_with(".exe") && (n.starts_with("tailcat-") || n.starts_with("kc-voip-"))
@@ -90,8 +89,6 @@ pub fn command(programs: &[PathBuf]) -> String {
 /// UI thread. Err if the UAC prompt was declined or it couldn't run.
 #[cfg(windows)]
 pub fn reset() -> Result<usize, String> {
-    // Both TailCat programs unpacked, even if this is pressed the moment the app opens.
-    let _ = crate::tailcat::prepare();
     let programs = programs();
     let command = command(&programs);
     if command.is_empty() {

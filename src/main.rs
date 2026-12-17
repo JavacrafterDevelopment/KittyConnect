@@ -45,10 +45,10 @@ use tao::event_loop::{ControlFlow, EventLoopBuilder, EventLoopProxy};
 use tao::platform::macos::WindowBuilderExtMacOS;
 #[cfg(windows)]
 use tao::platform::windows::WindowBuilderExtWindows;
-use tao::window::{Icon, ResizeDirection, Window, WindowBuilder};
+use tao::window::{Icon, ResizeDirection, Theme as WinTheme, Window, WindowBuilder};
 use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 #[cfg(windows)]
-use wry::WebViewBuilderExtWindows;
+use wry::{Theme as WryTheme, WebViewBuilderExtWindows, WebViewExtWindows};
 
 use code::Kind;
 use peers::{Heard, PortCheck, Peers, Report};
@@ -562,6 +562,7 @@ fn main() {
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
+    let initial_theme = saved_theme();
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(unused_mut))]
     let mut window_builder = WindowBuilder::new()
         .with_title("Portside")
@@ -569,6 +570,7 @@ fn main() {
         .with_min_inner_size(LogicalSize::new(760.0, 520.0))
         .with_decorations(false)
         .with_visible(false)
+        .with_theme(tao_theme(&initial_theme))
         .with_window_icon(Icon::from_rgba(icon::rgba(64), 64, 64).ok());
     #[cfg(windows)]
     {
@@ -590,6 +592,8 @@ fn main() {
     #[cfg(target_os = "macos")]
     let menu = menu_bar(proxy.clone());
 
+    let sys_theme = (initial_theme == "auto").then(|| system_theme_str(&window));
+    let resolved_init = resolved_theme(&initial_theme, sys_theme.unwrap_or("light"));
     let mut web_context = WebContext::new(Some(data_dir().join("webview")));
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
@@ -600,12 +604,12 @@ fn main() {
     // https://kc.localhost: a secure origin, which screen capture and the
     // browser's video encoder and decoder require. Nothing here is fetched
     // from the network; the handler answers from memory and the preview cache.
-    let html = std::sync::Arc::new(page_html());
+    let html = std::sync::Arc::new(page_html(&initial_theme, sys_theme));
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
         .with_custom_protocol("kc".into(), move |_id, req| serve_page(&html, req.uri().path()))
         .with_url("kc://localhost/")
-        .with_background_color((255, 255, 255, 255))
+        .with_background_color(theme_bg(resolved_init))
         .with_devtools(cfg!(debug_assertions))
         .with_ipc_handler(move |req| {
             let _ = ipc_proxy.send_event(UserEvent::Ipc(req.into_body()));
@@ -618,7 +622,10 @@ fn main() {
         });
     #[cfg(windows)]
     {
-        webview_builder = webview_builder.with_browser_accelerator_keys(false).with_https_scheme(true);
+        webview_builder = webview_builder
+            .with_browser_accelerator_keys(false)
+            .with_https_scheme(true)
+            .with_theme(wry_theme(&initial_theme));
     }
     let webview = match webview_builder.build(&window) {
         Ok(w) => w,
@@ -716,6 +723,14 @@ fn main() {
                 send(&webview, json!({ "type": "window", "maximized": window.is_maximized() }));
                 false
             }
+            Event::WindowEvent { event: WindowEvent::ThemeChanged(t), .. } => {
+                if saved_theme() == "auto" {
+                    let sys = if matches!(t, WinTheme::Dark) { "dark" } else { "light" };
+                    let _ = webview.set_background_color(theme_bg(sys));
+                    send(&webview, json!({ "type": "systemTheme", "theme": sys }));
+                }
+                false
+            }
             Event::UserEvent(UserEvent::Ipc(body)) => match serde_json::from_str::<Value>(&body) {
                 Ok(msg) => {
                     if app.on_message(&msg, &window, &webview) {
@@ -725,8 +740,8 @@ fn main() {
                     if msg["cmd"] == "ready" {
                         send(&webview, overlay.config_json());
                     }
-                    // Screen video chunks, typing pings, and tab switches change nothing in the full snapshot.
-                    !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page"))
+                    // Screen video chunks, typing pings, theme changes, and tab switches change nothing in the full snapshot.
+                    !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page" | "theme.set"))
                 }
                 Err(_) => false,
             },
@@ -802,20 +817,36 @@ fn main() {
                 send(&webview, json!({ "type": "firewall", "ok": app.status.1 == "ok" }));
                 true
             }
-            Event::UserEvent(UserEvent::Voip(gen, ev)) => match app.voip.on_event(gen, ev) {
-                // Talking lights and the mic meter go on their own, many times a second.
-                Some(live) => {
-                    if live["type"] == "voipLive" {
-                        app.api.speaking(&live["speaking"]);
+            Event::UserEvent(UserEvent::Voip(gen, ev)) => {
+                let was_live = app.voip.is_live();
+                let prev_err = app.voip.status_error().map(str::to_string);
+                let dirty = match app.voip.on_event(gen, ev) {
+                    // Talking lights and the mic meter go on their own, many times a second.
+                    Some(live) => {
+                        if live["type"] == "voipLive" {
+                            app.api.speaking(&live["speaking"]);
+                        }
+                        if !live.is_null() {
+                            overlay.forward(&live);
+                            send(&webview, live);
+                        }
+                        false
                     }
-                    if !live.is_null() {
-                        overlay.forward(&live);
-                        send(&webview, live);
+                    None => true,
+                };
+                if !was_live && app.voip.is_live() {
+                    if app.voip.has_code() && !app.voip.is_host() {
+                        app.set_status("Connected to room", "ok");
+                    } else if app.voip.has_code() {
+                        app.set_status("Room ready — share the invite code", "ok");
                     }
-                    false
+                } else if let Some(err) = app.voip.status_error() {
+                    if prev_err.as_deref() != Some(err) {
+                        app.set_status(err.to_string(), "bad");
+                    }
                 }
-                None => true,
-            },
+                dirty
+            }
             _ => false,
         };
         if changed {
@@ -901,7 +932,84 @@ fn save_name(name: &str) {
     }
 }
 
-fn page_html() -> String {
+fn normalize_theme(raw: &str) -> &'static str {
+    match raw.trim() {
+        "light" => "light",
+        "dark" => "dark",
+        _ => "auto",
+    }
+}
+
+fn saved_theme() -> String {
+    std::fs::read_to_string(data_dir().join("theme.txt"))
+        .map(|s| normalize_theme(&s).to_string())
+        .unwrap_or_else(|_| "auto".to_string())
+}
+
+fn save_theme(pref: &str) {
+    let pref = normalize_theme(pref);
+    let dir = data_dir();
+    let _ = std::fs::create_dir_all(&dir);
+    let path = dir.join("theme.txt");
+    let tmp = dir.join("theme.txt.part");
+    if std::fs::write(&tmp, pref).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
+    }
+}
+
+fn tao_theme(pref: &str) -> Option<WinTheme> {
+    match normalize_theme(pref) {
+        "light" => Some(WinTheme::Light),
+        "dark" => Some(WinTheme::Dark),
+        _ => None,
+    }
+}
+
+#[cfg(windows)]
+fn wry_theme(pref: &str) -> WryTheme {
+    match normalize_theme(pref) {
+        "light" => WryTheme::Light,
+        "dark" => WryTheme::Dark,
+        _ => WryTheme::Auto,
+    }
+}
+
+fn system_theme_str(window: &Window) -> &'static str {
+    match window.theme() {
+        WinTheme::Dark => "dark",
+        _ => "light",
+    }
+}
+
+fn resolved_theme<'a>(pref: &'a str, sys: &'a str) -> &'a str {
+    match normalize_theme(pref) {
+        "light" => "light",
+        "dark" => "dark",
+        _ => sys,
+    }
+}
+
+fn theme_bg(resolved: &str) -> (u8, u8, u8, u8) {
+    if resolved == "dark" {
+        (20, 22, 27, 255)
+    } else {
+        (248, 246, 242, 255)
+    }
+}
+
+fn apply_native_theme(window: &Window, webview: &WebView, pref: &str) {
+    let pref = normalize_theme(pref);
+    window.set_theme(tao_theme(pref));
+    let sys = system_theme_str(window);
+    let resolved = resolved_theme(pref, sys);
+    #[cfg(windows)]
+    let _ = webview.set_theme(wry_theme(pref));
+    let _ = webview.set_background_color(theme_bg(resolved));
+}
+
+fn page_html(theme: &str, sys_theme: Option<&str>) -> String {
+    let pref = normalize_theme(theme);
+    let resolved = resolved_theme(pref, sys_theme.unwrap_or("light"));
     let boot = json!({
         "version": VERSION,
         "tailcat": tailcat::VERSION,
@@ -909,10 +1017,12 @@ fn page_html() -> String {
         "os": OS,
         // The name from last time: used without asking again.
         "name": saved_name(),
+        "theme": pref,
+        "systemTheme": sys_theme,
     });
     INDEX_HTML
         .replace("/*{{CSS}}*/", APP_CSS)
-        .replace("/*{{BOOT}}*/", &format!("window.BOOT = {boot};"))
+        .replace("/*{{BOOT}}*/", &format!("window.BOOT = {boot}; document.documentElement.dataset.theme = '{resolved}';"))
         .replace("/*{{JS}}*/", APP_JS)
 }
 
@@ -1158,6 +1268,14 @@ impl App {
                     let _ = window.drag_resize_window(dir);
                 }
             }
+            "theme.set" => {
+                let pref = normalize_theme(&s("theme"));
+                save_theme(pref);
+                apply_native_theme(window, webview, pref);
+                if pref == "auto" {
+                    send(webview, json!({ "type": "systemTheme", "theme": system_theme_str(window) }));
+                }
+            }
 
             // ------------------------------------------------ file share
             "share.addFiles" => {
@@ -1345,11 +1463,19 @@ impl App {
             }
             "voip.host" => {
                 self.voip.host(&s("room"), &self.name, &self.proxy);
-                self.set_status("Opening your room…", "busy");
+                if let Some(err) = self.voip.status_error() {
+                    self.set_status(err.to_string(), "bad");
+                } else {
+                    self.set_status("Opening your room…", "busy");
+                }
             }
             "voip.join" => {
                 self.voip.join(&s("code"), &self.name, &self.proxy);
-                self.set_status("Joining the room through TailCat…", "busy");
+                if let Some(err) = self.voip.status_error() {
+                    self.set_status(err.to_string(), "bad");
+                } else {
+                    self.set_status("Joining the room through TailCat…", "busy");
+                }
             }
             "voip.leave" => {
                 self.voip.leave();
@@ -1432,7 +1558,10 @@ impl App {
                 let ch = msg["channel"].as_u64().unwrap_or(self.voip.active_text_channel() as u64) as u16;
                 let reply_to = msg["replyTo"].as_u64();
                 if let Some(files) = rfd::FileDialog::new().set_title("Send files in chat").set_parent(window).pick_files() {
-                    self.voip.attach(files, ch, s("text"), reply_to, &self.proxy);
+                    if !files.is_empty() && self.voip.is_live() {
+                        self.voip.attach(files, ch, s("text"), reply_to, &self.proxy);
+                        send(webview, json!({ "type": "voipAttached" }));
+                    }
                 }
             }
             "voip.download" => self.voip.download(msg["aid"].as_u64().unwrap_or(0) as u32, self.recv.inbox.clone()),

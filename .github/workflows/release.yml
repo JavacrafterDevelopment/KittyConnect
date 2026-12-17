@@ -9,13 +9,11 @@
 # Cargo.toml). Either way a version is only ever released once.
 #
 # Windows: the MSVC build links the C runtime and the WebView2 loader
-# statically, so the folder is just KittyConnect.exe, Start KittyConnect.bat
-# and licenses. The official tailcat.exe (hash-pinned) and kc-voip.exe, built
-# here from voip-helper/ on the same TailCat version, are embedded in the exe.
+# statically, so the folder is KittyConnect.exe, portside_net.dll (built here
+# from voip-helper/ on TailCat 0.8.0), Start KittyConnect.bat and licenses.
 #
-# macOS: one universal app (Apple Silicon and Intel). TailCat publishes no Mac
-# build, so both TailCat programs are built here from source at the same
-# version (tools/build-tailcat-macos.sh) and embedded in the app.
+# macOS: one universal app (Apple Silicon and Intel) with universal
+# libportside_net.dylib built from voip-helper/ and bundled inside Frameworks/.
 #
 # The release carries KittyConnect-windows-x64.zip and KittyConnect-macos.zip
 # (each the program folder plus a manifest of every file's SHA-256) and a
@@ -82,25 +80,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Fetch TailCat
-        shell: pwsh
-        run: ./tools/fetch-tailcat.ps1
-
       - uses: actions/setup-go@v5
         with:
           go-version-file: voip-helper/go.mod
           cache-dependency-path: voip-helper/go.sum
 
-      - name: Test the VOIP helper
-        working-directory: voip-helper
-        shell: bash
-        run: |
-          go vet ./...
-          go test ./...
-
-      - name: Build the VOIP helper
+      - name: Build the in-process TailCat library
         shell: pwsh
-        run: ./tools/build-voip-helper.ps1
+        run: ./tools/build-tailcat-lib.ps1
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -120,10 +107,10 @@ jobs:
           $dir = 'dist/KittyConnect'
           New-Item -ItemType Directory -Force "$dir/licenses" | Out-Null
           Copy-Item target/x86_64-pc-windows-msvc/release/KittyConnect.exe $dir
+          Copy-Item vendor/portside_net.dll $dir
           Copy-Item 'Start KittyConnect.bat' $dir
           Copy-Item LICENSE-MIT, LICENSE-APACHE "$dir/licenses/"
-          Copy-Item vendor/TAILCAT-LICENSE "$dir/licenses/TailCat-LICENSE.txt"
-          Copy-Item -Recurse vendor/kc-voip-licenses "$dir/licenses/kc-voip"
+          Copy-Item -Recurse vendor/portside-net-licenses "$dir/licenses/portside-net"
 
       - name: Package
         shell: pwsh
@@ -149,13 +136,13 @@ jobs:
           go-version-file: voip-helper/go.mod
           cache-dependency-path: voip-helper/go.sum
 
-      - name: Test the VOIP helper
+      - name: Test the TailCat library
         working-directory: voip-helper
         run: |
           go vet ./...
           go test ./...
 
-      - name: Build both TailCat programs for macOS
+      - name: Build the in-process TailCat library for macOS
         run: ./tools/build-tailcat-macos.sh universal
 
       - uses: dtolnay/rust-toolchain@stable

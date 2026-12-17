@@ -1,15 +1,15 @@
 #!/usr/bin/env bash
-# Assembles the macOS release package from a built KittyConnect binary (which
-# already embeds both TailCat programs; see tools/build-tailcat-macos.sh).
+# Assembles the macOS release package from a built KittyConnect binary and
+# vendor/macos/libportside_net.dylib (see tools/build-tailcat-macos.sh).
 # Run by build-macos.sh and the release workflow. Adapted from the Javacrafter
 # Launcher's own, so the Launcher installs and updates it the same way.
 #
 #   tools/package-macos.sh <path/to/KittyConnect> <OutDir>
 #
 # Writes:
-#   <Out>/KittyConnect/KittyConnect.app           the application bundle
+#   <Out>/KittyConnect/KittyConnect.app           the application bundle (with Contents/Frameworks/libportside_net.dylib)
 #   <Out>/KittyConnect/Start KittyConnect.command  starts it, like the .bat on Windows
-#   <Out>/KittyConnect/licenses/                    KittyConnect's, and everything in both TailCat programs
+#   <Out>/KittyConnect/licenses/                    KittyConnect's, and everything in portside_net
 #   <Out>/KittyConnect/launcher-manifest.json      every file with its size and SHA-256
 #   <Out>/KittyConnect-macos.zip                   what the Launcher downloads
 #   <Out>/Portside-macos.dmg                       for installing by hand (when hdiutil is there)
@@ -94,11 +94,14 @@ CFBundleDisplayName = "Portside";
 CFBundleName = "Portside";
 STRINGS
 
+mkdir -p "$APP/Contents/Frameworks"
+cp "$ROOT/vendor/macos/libportside_net.dylib" "$APP/Contents/Frameworks/libportside_net.dylib"
+chmod 755 "$APP/Contents/Frameworks/libportside_net.dylib"
+
 cp "$ROOT/Start KittyConnect.command" "$FOLDER/Start KittyConnect.command"
 chmod 755 "$FOLDER/Start KittyConnect.command"
 cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$FOLDER/licenses/"
-cp -R "$ROOT/vendor/macos/licenses/tailcat" "$FOLDER/licenses/tailcat"
-cp -R "$ROOT/vendor/macos/licenses/kc-voip" "$FOLDER/licenses/kc-voip"
+cp -R "$ROOT/vendor/macos/licenses/portside-net" "$FOLDER/licenses/portside-net"
 
 # Ad-hoc sign the bundle BEFORE hashing, so _CodeSignature and the signed
 # binary match the hashes in launcher-manifest.json.
