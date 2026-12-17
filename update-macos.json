@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.2",
-      "published": "2026-12-17T05:09:29Z",
-      "notes": "## What's Changed\n* v0.20.2: Light VOIP & Auto/Dark themes, VOIP keepalive fix, in-process TailCat library by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/15\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.1...v0.20.2",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.2",
+      "version": "0.20.3",
+      "published": "2026-12-17T08:48:23Z",
+      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.2/KittyConnect-macos.zip",
-        "size": 17574261,
-        "sha256": "ec2c299f02d079a53bfe504677af6c477cfe89c7ed889de206fea04d3cd7e3e2"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-macos.zip",
+        "size": 17574834,
+        "sha256": "1c1cfe947dc85c1509a85d3346083928edfce85f1672fe74c573db4e4b9224bd"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091120,
-          "sha256": "fa4f3b41392bb004fb499b348b6d3024d0634b4b46ea57e9d3e3570995b278a5"
+          "sha256": "e400f5d05e168b7bb48fe58095724d5648852b3ce3ddb28ec0557e4eaa326ba2"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "8d7e2529026e9102f962666453f94c8784c803925364cc2199ba81c3a4b3a23e"
+          "sha256": "b1de65024ed8a2c41be61380903614e9513a96a18fadabd05dbf4bba9ffe316f"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 9736080,
-          "sha256": "7546264659be9fa27583c4062bba35a538da2021b53a5cb783e72711028a0492"
+          "sha256": "3189c3f7d59e5f1c36ebccb498aa693ad96b29e11f5c36dc1a722af251ae37f6"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "bb7b2a7bd6ef657031e45c49a8f0ec71a3b690965f0697671eb5c918d39133dc"
+          "sha256": "573ba657f15a155ba4de336ffe20de7d1aad92eeaf4358ce0d82d75fc8eda786"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.20.2",
-      "published": "2026-12-17T05:09:29Z",
-      "notes": "## What's Changed\n* v0.20.2: Light VOIP & Auto/Dark themes, VOIP keepalive fix, in-process TailCat library by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/15\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.1...v0.20.2",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.2",
+      "version": "0.20.3",
+      "published": "2026-12-17T08:48:23Z",
+      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.2/KittyConnect-macos.zip",
-        "size": 17574261,
-        "sha256": "ec2c299f02d079a53bfe504677af6c477cfe89c7ed889de206fea04d3cd7e3e2"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-macos.zip",
+        "size": 17574834,
+        "sha256": "1c1cfe947dc85c1509a85d3346083928edfce85f1672fe74c573db4e4b9224bd"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091120,
-          "sha256": "fa4f3b41392bb004fb499b348b6d3024d0634b4b46ea57e9d3e3570995b278a5"
+          "sha256": "e400f5d05e168b7bb48fe58095724d5648852b3ce3ddb28ec0557e4eaa326ba2"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "8d7e2529026e9102f962666453f94c8784c803925364cc2199ba81c3a4b3a23e"
+          "sha256": "b1de65024ed8a2c41be61380903614e9513a96a18fadabd05dbf4bba9ffe316f"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 9736080,
-          "sha256": "7546264659be9fa27583c4062bba35a538da2021b53a5cb783e72711028a0492"
+          "sha256": "3189c3f7d59e5f1c36ebccb498aa693ad96b29e11f5c36dc1a722af251ae37f6"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "bb7b2a7bd6ef657031e45c49a8f0ec71a3b690965f0697671eb5c918d39133dc"
+          "sha256": "573ba657f15a155ba4de336ffe20de7d1aad92eeaf4358ce0d82d75fc8eda786"
         },
         {
           "path": "Start KittyConnect.command",

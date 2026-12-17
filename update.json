@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.2",
-      "published": "2026-12-17T05:09:29Z",
-      "notes": "## What's Changed\n* v0.20.2: Light VOIP & Auto/Dark themes, VOIP keepalive fix, in-process TailCat library by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/15\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.1...v0.20.2",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.2",
+      "version": "0.20.3",
+      "published": "2026-12-17T08:48:23Z",
+      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.2/KittyConnect-windows-x64.zip",
-        "size": 14871211,
-        "sha256": "46c988aa120cf735de7e96b5187124146d0de152325efa88cd4a6c9bb67082d0"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-windows-x64.zip",
+        "size": 14871166,
+        "sha256": "560c4fd83ef1f8b8c8e4ffbdc8e519a15ab42a2c1de50fd68e0e210155c65553"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5318656,
-          "sha256": "add6afdcfaabbed484e3324cef62bc2c30cfa11be7f5b3e50749fd4adf3a1d1e"
+          "size": 5319680,
+          "sha256": "4572f64903b6fbe33c570bb31092cfdb86ccb46cc54e9a9090473d6e00802475"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508699,
-          "sha256": "21a6ee225db7690a9de980b9689e234ffda63d1baaf92f3392f43a0e667fbb2f"
+          "sha256": "fc5bcd326dc52c4d98cd5095ceb2032da05988b97f1444a9b58b8a2dbc09c293"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.20.2",
-      "published": "2026-12-17T05:09:29Z",
-      "notes": "## What's Changed\n* v0.20.2: Light VOIP & Auto/Dark themes, VOIP keepalive fix, in-process TailCat library by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/15\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.1...v0.20.2",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.2",
+      "version": "0.20.3",
+      "published": "2026-12-17T08:48:23Z",
+      "notes": "## What's Changed\n* v0.20.3: Fix the Windows crash on hubs, rooms and every tunnel, and \"Invalid port\" for game servers by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/16\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.2...v0.20.3",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.3",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.2/KittyConnect-windows-x64.zip",
-        "size": 14871211,
-        "sha256": "46c988aa120cf735de7e96b5187124146d0de152325efa88cd4a6c9bb67082d0"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.3/KittyConnect-windows-x64.zip",
+        "size": 14871166,
+        "sha256": "560c4fd83ef1f8b8c8e4ffbdc8e519a15ab42a2c1de50fd68e0e210155c65553"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5318656,
-          "sha256": "add6afdcfaabbed484e3324cef62bc2c30cfa11be7f5b3e50749fd4adf3a1d1e"
+          "size": 5319680,
+          "sha256": "4572f64903b6fbe33c570bb31092cfdb86ccb46cc54e9a9090473d6e00802475"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508699,
-          "sha256": "21a6ee225db7690a9de980b9689e234ffda63d1baaf92f3392f43a0e667fbb2f"
+          "sha256": "fc5bcd326dc52c4d98cd5095ceb2032da05988b97f1444a9b58b8a2dbc09c293"
         },
         {
           "path": "Start KittyConnect.bat",
