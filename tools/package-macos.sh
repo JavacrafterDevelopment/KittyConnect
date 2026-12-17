@@ -104,10 +104,17 @@ cp "$ROOT/LICENSE-MIT" "$ROOT/LICENSE-APACHE" "$FOLDER/licenses/"
 cp -R "$ROOT/vendor/macos/licenses/portside-net" "$FOLDER/licenses/portside-net"
 
 # Ad-hoc sign the bundle BEFORE hashing, so _CodeSignature and the signed
-# binary match the hashes in launcher-manifest.json.
+# binary match the hashes in launcher-manifest.json. Not --deep: the library
+# is already signed (tools/build-tailcat-macos.sh) and must stay byte for byte
+# the one the app was built with, since the app checks its SHA-256 before
+# loading it.
 if command -v codesign >/dev/null 2>&1; then
-  codesign --force --deep --sign - "$APP"
+  codesign --force --sign - "$APP"
 fi
+cmp -s "$ROOT/vendor/macos/libportside_net.dylib" "$APP/Contents/Frameworks/libportside_net.dylib" || {
+  echo "The bundled libportside_net.dylib differs from vendor/macos's, so the app would refuse it." >&2
+  exit 1
+}
 
 python3 - "$FOLDER" "$VERSION" "$EXE_REL" "$MANIFEST" "$ZIP_PATH" "$OUT/release-entry-macos.json" <<'PY'
 import hashlib

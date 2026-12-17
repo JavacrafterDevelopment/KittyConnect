@@ -13,7 +13,9 @@
 //! - On Windows, `portside_net.dll` is shipped beside `KittyConnect.exe` and
 //!   checked against its build-time SHA-256 (`PORTSIDE_NET_SHA256`) before it
 //!   is loaded; on macOS, `libportside_net.dylib` is bundled in
-//!   `Contents/Frameworks/` and ad-hoc signed with the `.app`.
+//!   `Contents/Frameworks/` and checked the same way before it is loaded.
+//! - Release builds only load the library from beside the app (or its
+//!   `Frameworks/`), never from the folder Portside was built in.
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, CStr, CString};
@@ -84,6 +86,13 @@ pub fn library_file_name() -> &'static str {
 /// Shown when Windows Security blocks, quarantines, or tampers with `portside_net.dll`.
 pub fn blocked() -> String {
     "Windows Security blocked or removed Portside's networking library (portside_net.dll), or it failed Portside's integrity check. Portside only loads the exact library it was built with. Open Windows Security → Virus & threat protection → Protection history to allow or restore portside_net.dll (or re-extract Portside), then try again.".into()
+}
+
+/// Shown when the macOS app's networking library is missing, changed or
+/// replaced (it failed Portside's integrity check).
+#[cfg(target_os = "macos")]
+fn mac_blocked() -> String {
+    "Portside's networking library (libportside_net.dylib in KittyConnect.app/Contents/Frameworks) is missing or isn't the one Portside was built with, so Portside won't load it. Download Portside again and replace KittyConnect.app, then try again.".into()
 }
 
 /// Which part of the app a TailCat tunnel belongs to.
@@ -186,31 +195,46 @@ fn library_candidates() -> Vec<(PathBuf, bool)> {
             out.push((dir.join(name), false));
         }
     }
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    #[cfg(windows)]
-    out.push((manifest.join("vendor").join(name), false));
-    #[cfg(target_os = "macos")]
-    out.push((manifest.join("vendor").join("macos").join(name), false));
-    #[cfg(not(any(windows, target_os = "macos")))]
-    out.push((manifest.join("vendor").join("linux").join(name), false));
+    // The folder Portside was built in (its vendor/ copy) is for tests and
+    // `cargo run` only: a release build never looks outside its own folder.
+    #[cfg(any(test, debug_assertions))]
+    {
+        let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        #[cfg(windows)]
+        out.push((manifest.join("vendor").join(name), false));
+        #[cfg(target_os = "macos")]
+        out.push((manifest.join("vendor").join("macos").join(name), false));
+        #[cfg(not(any(windows, target_os = "macos")))]
+        out.push((manifest.join("vendor").join("linux").join(name), false));
+    }
     out
 }
 
-#[cfg(windows)]
-fn verify_windows_sha256(path: &Path, is_test_override: bool) -> Result<(), String> {
+/// Checks the library against the SHA-256 build.rs recorded for it
+/// (`PORTSIDE_NET_SHA256`), on Windows and macOS, so only the exact library
+/// Portside was built with is ever loaded.
+#[cfg(any(windows, target_os = "macos"))]
+fn verify_sha256(path: &Path, is_test_override: bool) -> Result<(), String> {
     if is_test_override {
         return Ok(());
     }
+    #[cfg(windows)]
+    let refused = blocked;
+    #[cfg(target_os = "macos")]
+    let refused = mac_blocked;
     let Some(pin) = option_env!("PORTSIDE_NET_SHA256").filter(|s| !s.is_empty()) else {
-        return Ok(());
+        return Err(refused());
     };
     let bytes = std::fs::read(path).map_err(|e| match e.raw_os_error() {
-        Some(2 | 3 | 225 | 226) => blocked(),
+        #[cfg(windows)]
+        Some(2 | 3 | 225 | 226) => refused(),
+        #[cfg(target_os = "macos")]
+        Some(2) => refused(),
         _ => format!("Couldn't read {}: {e}", library_file_name()),
     })?;
     let got = crate::api::sha256::hex(&bytes);
     if got != pin {
-        return Err(blocked());
+        return Err(refused());
     }
     Ok(())
 }
@@ -242,7 +266,7 @@ unsafe fn open_net_lib(path: &Path, is_test_override: bool) -> Result<NetLib, St
         GetProcAddress, LoadLibraryExW, LOAD_WITH_ALTERED_SEARCH_PATH,
     };
 
-    verify_windows_sha256(path, is_test_override)?;
+    verify_sha256(path, is_test_override)?;
 
     let wide: Vec<u16> = path.as_os_str().encode_wide_win();
     let module = LoadLibraryExW(wide.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH);
@@ -284,9 +308,14 @@ impl EncodeWideExt for std::ffi::OsStr {
 }
 
 #[cfg(unix)]
-unsafe fn open_net_lib(path: &Path, _is_test_override: bool) -> Result<NetLib, String> {
+unsafe fn open_net_lib(path: &Path, is_test_override: bool) -> Result<NetLib, String> {
     use std::ffi::c_void;
     use std::os::unix::ffi::OsStrExt;
+
+    #[cfg(target_os = "macos")]
+    verify_sha256(path, is_test_override)?;
+    #[cfg(not(target_os = "macos"))]
+    let _ = is_test_override;
 
     extern "C" {
         fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
@@ -342,11 +371,12 @@ unsafe fn open_net_lib(path: &Path, _is_test_override: bool) -> Result<NetLib, S
 fn load_and_init() -> Result<NetLib, String> {
     let candidates = library_candidates();
     let Some((path, is_override)) = candidates.into_iter().find(|(p, _)| p.is_file()) else {
-        return Err(if cfg!(windows) {
-            blocked()
-        } else {
-            format!("{} is missing. Rebuild Portside with its TailCat library.", library_file_name())
-        });
+        #[cfg(windows)]
+        return Err(blocked());
+        #[cfg(target_os = "macos")]
+        return Err(mac_blocked());
+        #[cfg(not(any(windows, target_os = "macos")))]
+        return Err(format!("{} is missing. Rebuild Portside with its TailCat library.", library_file_name()));
     };
     #[cfg(windows)]
     check_windows_version()?;

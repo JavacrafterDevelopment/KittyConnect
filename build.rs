@@ -4,8 +4,9 @@
 //
 // - Windows: vendor/portside_net.dll (built by tools/build-tailcat-lib.ps1,
 //   bundled beside KittyConnect.exe and verified by SHA-256 at load time).
-// - macOS: vendor/macos/libportside_net.dylib (built universal by
-//   tools/build-tailcat-macos.sh and bundled into Contents/Frameworks/).
+// - macOS: vendor/macos/libportside_net.dylib (built universal and signed by
+//   tools/build-tailcat-macos.sh, bundled unchanged into Contents/Frameworks/
+//   and verified by SHA-256 at load time the same way).
 //
 // Other systems aren't shipped and embed/require nothing (tests load
 // vendor/<os>/libportside_net.* when present).
@@ -33,10 +34,14 @@ fn main() {
             panic!("{path} is missing. {fix}");
         }
     }
-    if target_os.as_deref() == Ok("windows") {
-        let dll = std::fs::read("vendor/portside_net.dll").expect("vendor/portside_net.dll");
-        let got = sha256::hex(&dll);
+    // The library's SHA-256, checked before it's loaded: Portside only loads
+    // the exact library it was built with (src/tailcat.rs).
+    if let Some((lib, _)) = need.first() {
+        let bytes = std::fs::read(lib).unwrap_or_else(|e| panic!("{lib}: {e}"));
+        let got = sha256::hex(&bytes);
         println!("cargo:rustc-env=PORTSIDE_NET_SHA256={got}");
+    }
+    if target_os.as_deref() == Ok("windows") {
 
         // The app manifest (Windows 10/11 support): without it the library's
         // Go code panics and takes the app down. See the file's comment.

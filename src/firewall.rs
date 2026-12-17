@@ -46,7 +46,7 @@ fn spellings(p: PathBuf) -> [PathBuf; 2] {
     [plain(p), resolved]
 }
 
-/// KittyConnect.exe and its TailCat programs, each once.
+/// KittyConnect.exe and any legacy TailCat programs left in `data\bin`, each once.
 pub fn programs() -> Vec<PathBuf> {
     let mut out: Vec<PathBuf> = std::env::current_exe().into_iter().collect();
     if let Ok(entries) = std::fs::read_dir(crate::portable::data_dir().join("bin")) {
@@ -190,7 +190,7 @@ mod tests {
         let progs = programs();
         let me = plain(std::env::current_exe().unwrap());
         assert_eq!(progs.iter().filter(|p| **p == me).count(), 1);
-        // Everything listed is KittyConnect.exe itself or one of its TailCat programs.
+        // Everything listed is KittyConnect.exe itself or a legacy TailCat program.
         let exe_name = me.file_name().unwrap().to_owned();
         assert!(progs.iter().all(|p| {
             let n = p.file_name().unwrap();
