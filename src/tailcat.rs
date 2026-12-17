@@ -215,6 +215,27 @@ fn verify_windows_sha256(path: &Path, is_test_override: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// The library's Go code (Tailscale's wingoes, from its proxy lookup) panics,
+/// ending the whole app, unless Windows reports version 10.0 to the app. It
+/// does once assets/KittyConnect.exe.manifest is embedded (build.rs), unless
+/// KittyConnect.exe is set to run in compatibility mode for an older Windows.
+/// Refuse to load the library then, saying how to fix it, rather than crash
+/// as the first hub, room or port opens.
+#[cfg(windows)]
+fn check_windows_version() -> Result<(), String> {
+    use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // wingoes also carries on quietly when Windows won't say.
+    if unsafe { GetVersionExW(&mut info) } == 0 || (info.dwMajorVersion, info.dwMinorVersion) == (10, 0) {
+        return Ok(());
+    }
+    Err(format!(
+        "Windows told Portside it's running on Windows {}.{}, which usually means KittyConnect.exe is set to run in compatibility mode, and Portside's networking can't run that way. Right-click KittyConnect.exe, choose Properties, open the Compatibility tab, untick \"Run this program in compatibility mode for\", then restart Portside.",
+        info.dwMajorVersion, info.dwMinorVersion
+    ))
+}
+
 #[cfg(windows)]
 unsafe fn open_net_lib(path: &Path, is_test_override: bool) -> Result<NetLib, String> {
     use windows_sys::Win32::System::LibraryLoader::{
@@ -327,6 +348,8 @@ fn load_and_init() -> Result<NetLib, String> {
             format!("{} is missing. Rebuild Portside with its TailCat library.", library_file_name())
         });
     };
+    #[cfg(windows)]
+    check_windows_version()?;
     let lib = unsafe { open_net_lib(&path, is_override)? };
     let cache_dir = data_dir().join("tailcat-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -1030,6 +1053,14 @@ mod tests {
     fn blocked_message_mentions_portside_net_and_protection_history() {
         let msg = blocked();
         assert!(msg.contains("portside_net.dll") && msg.contains("Protection history"));
+    }
+
+    /// The test binary gets the app's manifest too (build.rs), so this fails
+    /// if KittyConnect.exe would go without it and crash on its first tunnel.
+    #[cfg(windows)]
+    #[test]
+    fn manifest_lets_windows_report_version_10() {
+        assert_eq!(check_windows_version(), Ok(()));
     }
 
     #[test]

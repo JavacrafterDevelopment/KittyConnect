@@ -37,5 +37,12 @@ fn main() {
         let dll = std::fs::read("vendor/portside_net.dll").expect("vendor/portside_net.dll");
         let got = sha256::hex(&dll);
         println!("cargo:rustc-env=PORTSIDE_NET_SHA256={got}");
+
+        // The app manifest (Windows 10/11 support): without it the library's
+        // Go code panics and takes the app down. See the file's comment.
+        // Cargo gives it to the exe and to its unit-test binary alike.
+        const MANIFEST: &str = "assets/KittyConnect.exe.manifest";
+        println!("cargo:rerun-if-changed={MANIFEST}");
+        embed_manifest::embed_manifest_file(MANIFEST).expect("couldn't embed the Windows app manifest");
     }
 }
