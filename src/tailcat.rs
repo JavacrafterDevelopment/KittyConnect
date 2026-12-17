@@ -215,6 +215,27 @@ fn verify_windows_sha256(path: &Path, is_test_override: bool) -> Result<(), Stri
     Ok(())
 }
 
+/// The library's Go code (Tailscale's wingoes, from its proxy lookup) panics,
+/// ending the whole app, unless Windows reports version 10.0 to the app. It
+/// does once assets/KittyConnect.exe.manifest is embedded (build.rs), unless
+/// KittyConnect.exe is set to run in compatibility mode for an older Windows.
+/// Refuse to load the library then, saying how to fix it, rather than crash
+/// as the first hub, room or port opens.
+#[cfg(windows)]
+fn check_windows_version() -> Result<(), String> {
+    use windows_sys::Win32::System::SystemInformation::{GetVersionExW, OSVERSIONINFOW};
+    let mut info: OSVERSIONINFOW = unsafe { std::mem::zeroed() };
+    info.dwOSVersionInfoSize = std::mem::size_of::<OSVERSIONINFOW>() as u32;
+    // wingoes also carries on quietly when Windows won't say.
+    if unsafe { GetVersionExW(&mut info) } == 0 || (info.dwMajorVersion, info.dwMinorVersion) == (10, 0) {
+        return Ok(());
+    }
+    Err(format!(
+        "Windows told Portside it's running on Windows {}.{}, which usually means KittyConnect.exe is set to run in compatibility mode, and Portside's networking can't run that way. Right-click KittyConnect.exe, choose Properties, open the Compatibility tab, untick \"Run this program in compatibility mode for\", then restart Portside.",
+        info.dwMajorVersion, info.dwMinorVersion
+    ))
+}
+
 #[cfg(windows)]
 unsafe fn open_net_lib(path: &Path, is_test_override: bool) -> Result<NetLib, String> {
     use windows_sys::Win32::System::LibraryLoader::{
@@ -327,6 +348,8 @@ fn load_and_init() -> Result<NetLib, String> {
             format!("{} is missing. Rebuild Portside with its TailCat library.", library_file_name())
         });
     };
+    #[cfg(windows)]
+    check_windows_version()?;
     let lib = unsafe { open_net_lib(&path, is_override)? };
     let cache_dir = data_dir().join("tailcat-cache");
     let _ = std::fs::create_dir_all(&cache_dir);
@@ -467,14 +490,19 @@ fn parse_request(role: Role, args: &[String]) -> Result<StartRequest, String> {
                 } else if arg.starts_with('-') {
                     return Err(format!("Unsupported TailCat serve flag: {arg}"));
                 } else {
-                    let port = parse_port(arg)?;
-                    if udp_flag || matches!(role, Role::VoipMediaHost) {
-                        udp_ports.push(port);
-                    } else if matches!(role, Role::GameHost) {
-                        tcp_ports.push(port);
-                        udp_ports.push(port);
-                    } else {
-                        tcp_ports.push(port);
+                    // A list, as the TailCat command line took it: Port
+                    // Forward and Mounts serve "25565,47474" (the ports
+                    // and the beacon's).
+                    for spec in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let port = parse_port(spec)?;
+                        if udp_flag || matches!(role, Role::VoipMediaHost) {
+                            udp_ports.push(port);
+                        } else if matches!(role, Role::GameHost) {
+                            tcp_ports.push(port);
+                            udp_ports.push(port);
+                        } else {
+                            tcp_ports.push(port);
+                        }
                     }
                 }
             }
@@ -1027,6 +1055,14 @@ mod tests {
         assert!(msg.contains("portside_net.dll") && msg.contains("Protection history"));
     }
 
+    /// The test binary gets the app's manifest too (build.rs), so this fails
+    /// if KittyConnect.exe would go without it and crash on its first tunnel.
+    #[cfg(windows)]
+    #[test]
+    fn manifest_lets_windows_report_version_10() {
+        assert_eq!(check_windows_version(), Ok(()));
+    }
+
     #[test]
     fn in_process_library_loads_and_reports_version() {
         let Some((path, is_override)) = library_candidates().into_iter().find(|(p, _)| p.is_file()) else {
@@ -1111,6 +1147,17 @@ mod tests {
         let voip_fwd = parse_request(Role::VoipMediaJoin, &v(&["forward", "--udp", HYBRID_08, "5001:9001"])).unwrap();
         assert!(voip_fwd.tcp.is_empty());
         assert_eq!(voip_fwd.udp, vec![(5001, 9001)]);
+
+        // Port Forward and Mounts serve their ports and the beacon's as one
+        // list, as the TailCat command line took them.
+        let ports = parse_request(Role::PortHost, &v(&["serve", "--key=new", "25565,47474"])).unwrap();
+        assert_eq!(ports.tcp_ports, vec![25565, 47474]);
+        assert!(ports.udp_ports.is_empty());
+        let several = parse_request(Role::PortHost, &v(&["serve", "--key=new", "27015, 27016,,47474"])).unwrap();
+        assert_eq!(several.tcp_ports, vec![27015, 27016, 47474]);
+        for bad in ["25565,x", "25565,0", "25565,70000", ","] {
+            assert!(parse_request(Role::PortHost, &v(&["serve", "--key=new", bad])).is_err(), "{bad}");
+        }
 
         // Game sessions expose both TCP and UDP on the same port
         let game_srv = parse_request(Role::GameHost, &v(&["serve", "--key=new", "7777"])).unwrap();
