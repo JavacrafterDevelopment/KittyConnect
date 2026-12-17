@@ -28,11 +28,21 @@ use super::VoipEvent;
 use crate::UserEvent;
 
 /// Where an attachment being fetched should go: the user's folder (a download)
-/// or the image cache (an inline preview).
+/// or memory (an inline preview, never written to disk).
 #[derive(Clone)]
 pub struct Fetch {
     pub dir: PathBuf,
     pub preview: bool,
+}
+
+/// Files over the host's limit that this member has posted: they stay on this
+/// PC and are streamed to the room each time someone downloads one.
+#[derive(Default)]
+pub struct Offers {
+    /// By upload id: the file and the size it had when it was posted.
+    files: Mutex<HashMap<u32, (PathBuf, u64)>>,
+    /// Streams the room has called off (their downloader left).
+    cancelled: Mutex<std::collections::HashSet<u32>>,
 }
 
 /// The files connection's sender, while it's up.
@@ -55,6 +65,9 @@ pub struct Conn {
     /// The sound of the share being watched.
     pub shared_sound: Arc<super::share_audio::ShareAudio>,
     sides: Arc<Sides>,
+    offers: Arc<Offers>,
+    /// The room keeps big files on their senders' PCs (newer hosts say so in their welcome).
+    room_offers: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -124,6 +137,7 @@ impl Conn {
         proxy: EventLoopProxy<UserEvent>,
     ) {
         let tx = self.files_tx();
+        let (offers, room_offers) = (self.offers.clone(), self.room_offers.load(Ordering::Relaxed));
         std::thread::spawn(move || {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let fail = |e: String| emit(&proxy, gen, VoipEvent::Upload { tid, name: name.clone(), sent: 0, size: 0, error: Some(e) });
@@ -133,7 +147,25 @@ impl Conn {
             };
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
             if size > super::server::MAX_ATTACHMENT {
-                return fail(format!("{name} is too big. Files up to {} MB can be sent in chat.", super::server::MAX_ATTACHMENT / 1024 / 1024));
+                if !room_offers {
+                    return fail(format!(
+                        "{name} is too big. This room's host has an older Portside, which takes files up to {} MB.",
+                        super::server::MAX_ATTACHMENT / 1024 / 1024
+                    ));
+                }
+                // Too big for the host's memory: only its name and size are
+                // posted, and it's sent from here when someone downloads it.
+                drop(f);
+                offers.files.lock().unwrap().insert(tid, (path.clone(), size));
+                let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": name, "size": size, "channel": channel, "text": text });
+                if let Some(rid) = reply_to {
+                    offer["replyTo"] = json!(rid);
+                }
+                if tx.send(Out::Frame(wire::json(&offer))).is_err() {
+                    offers.files.lock().unwrap().remove(&tid);
+                    return fail("Not connected to the room.".into());
+                }
+                return emit(&proxy, gen, VoipEvent::Upload { tid, name, sent: size, size, error: None });
             }
             let begin = json!({ "t": "attach.begin", "tid": tid, "name": name, "size": size });
             if tx.send(Out::Frame(wire::json(&begin))).is_err() {
@@ -168,13 +200,71 @@ impl Conn {
 
 /// An attachment arriving from the room.
 struct Incoming {
-    file: File,
-    part: PathBuf,
-    target: PathBuf,
+    sink: Sink,
     size: u64,
     got: u64,
     preview: bool,
     last: Instant,
+}
+
+/// Where an arriving attachment goes.
+enum Sink {
+    /// A download the user asked for: a part file next to where it'll be saved.
+    Disk { file: File, part: PathBuf, target: PathBuf },
+    /// An inline image preview: memory only.
+    Memory(Vec<u8>),
+}
+
+impl Sink {
+    fn write(&mut self, bytes: &[u8], size: u64) -> bool {
+        match self {
+            Sink::Disk { file, .. } => file.write_all(bytes).is_ok(),
+            Sink::Memory(buf) => {
+                if (buf.len() + bytes.len()) as u64 > size {
+                    return false;
+                }
+                buf.extend_from_slice(bytes);
+                true
+            }
+        }
+    }
+
+    /// Throws away what arrived.
+    fn discard(self) {
+        if let Sink::Disk { file, part, .. } = self {
+            drop(file);
+            let _ = std::fs::remove_file(&part);
+        }
+    }
+}
+
+/// Streams a file kept on this PC to the room, for download `rid`.
+fn push_offer(file: Option<(PathBuf, u64)>, rid: u32, out: SyncSender<Out>, offers: Arc<Offers>) {
+    let fail = |out: &SyncSender<Out>| {
+        let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.err", "rid": rid }))));
+    };
+    let Some((path, size)) = file else { return fail(&out) };
+    let f = match File::open(&path) {
+        Ok(f) if f.metadata().map(|m| m.len()).unwrap_or(0) == size => f,
+        // Gone, or changed since it was posted.
+        _ => return fail(&out),
+    };
+    let mut f = f.take(size);
+    let mut buf = vec![0u8; wire::FILE_CHUNK];
+    loop {
+        if offers.cancelled.lock().unwrap().remove(&rid) {
+            return;
+        }
+        let n = match f.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(_) => return fail(&out),
+        };
+        if out.send(Out::Frame(wire::binary(wire::RELAY, &rid.to_be_bytes(), &buf[..n]))).is_err() {
+            return;
+        }
+    }
+    let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.done", "rid": rid }))));
 }
 
 impl Drop for Conn {
@@ -188,6 +278,7 @@ impl Drop for Conn {
             let _ = tx.try_send(Out::Close);
         }
         let _ = self.tx.try_send(Out::Close);
+        self.offers.files.lock().unwrap().clear();
     }
 }
 
@@ -259,6 +350,9 @@ fn attach_media_inner(
 struct Reader {
     fetches: Arc<Mutex<HashMap<u32, Fetch>>>,
     incoming: HashMap<u32, Incoming>,
+    offers: Arc<Offers>,
+    sides: Arc<Sides>,
+    main: SyncSender<Out>,
     proxy: EventLoopProxy<UserEvent>,
     gen: u64,
 }
@@ -266,8 +360,7 @@ struct Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         for inc in self.incoming.drain().map(|(_, i)| i) {
-            drop(inc.file);
-            let _ = std::fs::remove_file(&inc.part);
+            inc.sink.discard();
         }
     }
 }
@@ -284,10 +377,9 @@ impl Reader {
                 let aid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 if let Some(inc) = self.incoming.get_mut(&aid) {
                     inc.got += (body.len() - 4) as u64;
-                    if inc.file.write_all(&body[4..]).is_err() {
+                    if !inc.sink.write(&body[4..], inc.size) {
                         let inc = self.incoming.remove(&aid).unwrap();
-                        drop(inc.file);
-                        let _ = std::fs::remove_file(&inc.part);
+                        inc.sink.discard();
                         self.emit(VoipEvent::Fetched { aid, result: Err("Couldn't write the file.".into()), preview: inc.preview });
                     } else if !inc.preview && inc.last.elapsed() > Duration::from_millis(200) {
                         inc.last = Instant::now();
@@ -304,30 +396,43 @@ impl Reader {
                         let Some(to) = self.fetches.lock().unwrap().remove(&aid) else { return true };
                         let name = v["name"].as_str().unwrap_or("file");
                         let size = v["size"].as_u64().unwrap_or(0);
-                        let target = if to.preview {
-                            to.dir.join(format!("a{aid}"))
-                        } else {
-                            let rel = crate::share::safe_relative(name).and_then(|p| p.file_name().map(PathBuf::from));
-                            crate::share::unique(&to.dir.join(rel.unwrap_or_else(|| PathBuf::from("attachment"))))
-                        };
+                        let new = |sink| Incoming { sink, size, got: 0, preview: to.preview, last: Instant::now() };
+                        if to.preview {
+                            if size > super::PREVIEW_MAX {
+                                self.emit(VoipEvent::Fetched { aid, result: Err("Too big to preview.".into()), preview: true });
+                                return true;
+                            }
+                            self.incoming.insert(aid, new(Sink::Memory(Vec::with_capacity(size as usize))));
+                            return true;
+                        }
+                        let rel = crate::share::safe_relative(name).and_then(|p| p.file_name().map(PathBuf::from));
+                        let target = crate::share::unique(&to.dir.join(rel.unwrap_or_else(|| PathBuf::from("attachment"))));
                         let _ = std::fs::create_dir_all(&to.dir);
                         let part = target.with_extension("kcpart");
                         match File::create(&part) {
                             Ok(file) => {
-                                self.incoming.insert(aid, Incoming { file, part, target, size, got: 0, preview: to.preview, last: Instant::now() });
+                                self.incoming.insert(aid, new(Sink::Disk { file, part, target }));
                             }
-                            Err(e) => self.emit(VoipEvent::Fetched { aid, result: Err(format!("Couldn't save: {e}")), preview: to.preview }),
+                            Err(e) => self.emit(VoipEvent::Fetched { aid, result: Err(format!("Couldn't save: {e}")), preview: false }),
                         }
                     }
                     "attach.done" => {
                         let aid = v["aid"].as_u64().unwrap_or(0) as u32;
                         if let Some(inc) = self.incoming.remove(&aid) {
-                            drop(inc.file);
-                            let result = if inc.got == inc.size {
-                                std::fs::rename(&inc.part, &inc.target).map(|_| inc.target.clone()).map_err(|e| e.to_string())
-                            } else {
-                                let _ = std::fs::remove_file(&inc.part);
+                            let result = if inc.got != inc.size {
+                                inc.sink.discard();
                                 Err("The download was cut short.".into())
+                            } else {
+                                match inc.sink {
+                                    Sink::Disk { file, part, target } => {
+                                        drop(file);
+                                        std::fs::rename(&part, &target).map(|_| target).map_err(|e| e.to_string())
+                                    }
+                                    Sink::Memory(data) => {
+                                        super::keep_preview(self.gen, aid, data);
+                                        Ok(PathBuf::new())
+                                    }
+                                }
                             };
                             self.emit(VoipEvent::Fetched { aid, result, preview: inc.preview });
                         }
@@ -335,7 +440,21 @@ impl Reader {
                     "attach.missing" => {
                         let aid = v["aid"].as_u64().unwrap_or(0) as u32;
                         let preview = self.fetches.lock().unwrap().remove(&aid).is_some_and(|f| f.preview);
-                        self.emit(VoipEvent::Fetched { aid, result: Err("That file is no longer in the room.".into()), preview });
+                        let why = v["error"].as_str().unwrap_or("That file is no longer in the room.").to_string();
+                        self.emit(VoipEvent::Fetched { aid, result: Err(why), preview });
+                    }
+                    "attach.pull" => {
+                        // Someone is downloading a file kept on this PC.
+                        let tid = v["tid"].as_u64().unwrap_or(0) as u32;
+                        let rid = v["rid"].as_u64().unwrap_or(0) as u32;
+                        let file = self.offers.files.lock().unwrap().get(&tid).cloned();
+                        let out = self.sides.files.lock().unwrap().clone().unwrap_or_else(|| self.main.clone());
+                        let offers = self.offers.clone();
+                        std::thread::spawn(move || push_offer(file, rid, out, offers));
+                    }
+                    "attach.cancel" => {
+                        let rid = v["rid"].as_u64().unwrap_or(0) as u32;
+                        self.offers.cancelled.lock().unwrap().insert(rid);
                     }
                     "channel.ok" | "pong" if is_ignored_frame(&v) => {}
                     t => {
@@ -378,6 +497,9 @@ pub fn connect(
     let alive = Arc::new(AtomicBool::new(true));
     let fetches: Arc<Mutex<HashMap<u32, Fetch>>> = Arc::default();
     let sides: Arc<Sides> = Arc::default();
+    let offers: Arc<Offers> = Arc::default();
+    let room_offers = Arc::new(AtomicBool::new(false));
+    let (of, ro, main_tx) = (offers.clone(), room_offers.clone(), tx.clone());
     let link: Arc<media::Link> = Arc::default();
     let shared_sound: Arc<super::share_audio::ShareAudio> = Arc::default();
     let media: Arc<Mutex<Option<media::Sender>>> = Arc::default();
@@ -426,13 +548,22 @@ pub fn connect(
             ));
             return;
         };
+        ro.store(welcome["offers"] == true, Ordering::Relaxed);
         let Ok(w) = stream.try_clone() else { return };
         wire::writer(w, rx);
 
         // The files connection, before the room shows, so even the first
         // image previews come on it.
         if let Some(s) = open_side(addr, id as u64, key, "files") {
-            let reader = Reader { fetches: fx.clone(), incoming: HashMap::new(), proxy: proxy.clone(), gen };
+            let reader = Reader {
+                fetches: fx.clone(),
+                incoming: HashMap::new(),
+                offers: of.clone(),
+                sides: sd.clone(),
+                main: main_tx.clone(),
+                proxy: proxy.clone(),
+                gen,
+            };
             side(s, 64, &sd.files, reader, a.clone(), sd.clone());
         }
 
@@ -467,7 +598,7 @@ pub fn connect(
         });
 
         stream.set_read_timeout(Some(Duration::from_secs(100))).ok();
-        let mut reader = Reader { fetches: fx, incoming: HashMap::new(), proxy: proxy.clone(), gen };
+        let mut reader = Reader { fetches: fx, incoming: HashMap::new(), offers: of, sides: sd.clone(), main: main_tx, proxy: proxy.clone(), gen };
         loop {
             match wire::read(&mut stream) {
                 Ok((kind, body)) => {
@@ -490,7 +621,7 @@ pub fn connect(
             let _ = tx.try_send(Out::Close);
         }
     });
-    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, alive, keepalive_stop }
+    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, offers, room_offers, alive, keepalive_stop }
 }
 
 /// Our member id and key, if the room speaks our split TCP/UDP protocol.
@@ -643,7 +774,7 @@ mod tests {
     /// older version, still get every frame.
     #[test]
     fn a_slow_watcher_gets_fewer_frames_and_no_one_else_does() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join(format!("kc-room-thin-{}", std::process::id()))).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut sam, ws) = try_join(addr, &hello("Sam", Some(&room.host_token))).unwrap();
         let (mut fast, wf) = try_join(addr, &hello("Fast", None)).unwrap();
@@ -737,7 +868,7 @@ mod tests {
     /// relayed from one to the other over UDP.
     #[test]
     fn room_end_to_end() {
-        let room = RoomServer::start("Test room", std::env::temp_dir().join("kc-room-test-a")).unwrap();
+        let room = RoomServer::start("Test room").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut a, wa) = try_join(addr, &hello("Ann", Some(&room.host_token))).unwrap();
         let (mut b, wb) = try_join(addr, &hello("Ann", None)).unwrap();
@@ -784,7 +915,7 @@ mod tests {
     /// someone into voice, and sharers' preview pictures.
     #[test]
     fn channels_several_streams_rings_and_previews() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-015")).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut h, wh) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
         let (mut a, wa) = try_join(addr, &hello("Ann", None)).unwrap();
@@ -883,7 +1014,7 @@ mod tests {
     /// away with a clear message telling them to update.
     #[test]
     fn old_clients_are_told_to_update() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-old")).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         for v in 1..PROTOCOL {
             let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
@@ -897,7 +1028,7 @@ mod tests {
     /// member key; anything else on the PC is ignored.
     #[test]
     fn udp_needs_registering_with_the_members_key() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-reg")).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.udp_port));
         let (mut a, wa) = try_join(addr, &hello("Ann", None)).unwrap();
@@ -925,8 +1056,7 @@ mod tests {
     /// and the host's mute and kick.
     #[test]
     fn room_files_screen_and_host_controls() {
-        let dir = std::env::temp_dir().join(format!("kc-room-test-{}", std::process::id()));
-        let room = RoomServer::start("Test", dir.clone()).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut host, wh) = try_join(addr, &hello("Hana", Some(&room.host_token))).unwrap();
         let (mut ben, wb) = try_join(addr, &hello("Ben", None)).unwrap();
@@ -1072,17 +1202,115 @@ mod tests {
         ub.send(&media::voice(3, &[5; 40])).unwrap();
         assert!(no_udp(&uc, media::VOICE), "a kicked member's UDP is ignored");
 
-        drop(room);
-        assert!(!dir.join(format!("room-{}", addr.port())).exists(), "attachments are removed with the room");
-        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A file over the host's memory limit stays on its sender's PC: only its
+    /// name and size are posted, and it's streamed through the room only when
+    /// someone downloads it. Nobody else can feed that stream, and the file
+    /// goes when its sender leaves.
+    #[test]
+    fn big_files_stay_with_their_sender() {
+        let room = RoomServer::start("Test").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
+        let (mut bo, wb) = try_join(addr, &hello("Bo", None)).unwrap();
+        assert_eq!(wa["offers"], true);
+        let ann_id = wa["you"].as_u64().unwrap();
+        let bo_id = wb["you"].as_u64().unwrap();
+        let mut ann_files = open_side(addr, ann_id, wa["key"].as_str().unwrap(), "files").unwrap();
+        let mut bo_files = open_side(addr, bo_id, wb["key"].as_str().unwrap(), "files").unwrap();
+
+        // Claimed size over the limit: nothing is sent up front.
+        let size = super::super::server::MAX_ATTACHMENT + 1;
+        ann_files.write_all_frame(&json!({ "t": "attach.offer", "tid": 7, "name": "big.mkv", "size": size, "text": "movie" })).unwrap();
+        assert_eq!(next_json(&mut ann_files, "attach.ok")["tid"], 7);
+        let mut msg = next_json(&mut bo, "chat");
+        while msg["file"].is_null() {
+            msg = next_json(&mut bo, "chat");
+        }
+        assert_eq!((msg["file"]["size"].as_u64(), msg["file"]["onSender"].clone()), (Some(size), json!(true)));
+        let aid = msg["file"]["aid"].as_u64().unwrap();
+
+        // Bo clicks Download: Ann's PC is asked for it.
+        bo.write_all_frame(&json!({ "t": "attach.get", "aid": aid })).unwrap();
+        assert_eq!(next_json(&mut bo_files, "attach.start")["size"].as_u64(), Some(size));
+        let pull = next_json(&mut ann_files, "attach.pull");
+        assert_eq!(pull["tid"], 7);
+        let rid = pull["rid"].as_u64().unwrap() as u32;
+
+        // Bo can't feed his own download.
+        send_raw(&mut bo_files, wire::binary(wire::RELAY, &rid.to_be_bytes(), b"forged"));
+        // A short stand-in for the file; done early, Bo sees it cut short.
+        let payload: Vec<u8> = (0..70_000u32).map(|i| (i % 253) as u8).collect();
+        for chunk in payload.chunks(wire::FILE_CHUNK) {
+            send_raw(&mut ann_files, wire::binary(wire::RELAY, &rid.to_be_bytes(), chunk));
+        }
+        ann_files.write_all_frame(&json!({ "t": "attach.push.done", "rid": rid })).unwrap();
+        let mut got = Vec::new();
+        loop {
+            let (kind, body) = wire::read(&mut bo_files).unwrap();
+            if kind == wire::FILE {
+                assert_eq!(u32::from_be_bytes([body[0], body[1], body[2], body[3]]) as u64, aid);
+                got.extend_from_slice(&body[4..]);
+            } else if kind == wire::JSON && serde_json::from_slice::<Value>(&body).unwrap()["t"] == "attach.done" {
+                break;
+            }
+        }
+        assert_eq!(got, payload, "only Ann's bytes, in order");
+
+        // Ann leaves: her file goes with her.
+        drop(ann_files);
+        drop(ann);
+        let mut sys = next_json(&mut bo, "chat");
+        while !sys["text"].as_str().unwrap_or("").contains("left") {
+            sys = next_json(&mut bo, "chat");
+        }
+        bo.write_all_frame(&json!({ "t": "attach.get", "aid": aid })).unwrap();
+        assert_eq!(next_json(&mut bo_files, "attach.missing")["aid"].as_u64(), Some(aid));
+    }
+
+    /// The sender's side streams the file as it was posted, and stops when
+    /// the room calls it off; a file that changed since isn't sent.
+    #[test]
+    fn offered_files_stream_from_the_sender() {
+        let path = std::env::temp_dir().join(format!("kc-offer-{}.bin", std::process::id()));
+        let data: Vec<u8> = (0..100_000u32).map(|i| (i % 249) as u8).collect();
+        std::fs::write(&path, &data).unwrap();
+        let offers: Arc<Offers> = Arc::default();
+        let (tx, rx) = sync_channel::<Out>(1024);
+        push_offer(Some((path.clone(), data.len() as u64)), 9, tx.clone(), offers.clone());
+        let mut got = Vec::new();
+        let mut done = false;
+        while let Ok(Out::Frame(f)) = rx.try_recv() {
+            match f[0] {
+                wire::RELAY => {
+                    assert_eq!(&f[5..9], &9u32.to_be_bytes());
+                    got.extend_from_slice(&f[9..]);
+                }
+                wire::JSON => done = serde_json::from_slice::<Value>(&f[5..]).unwrap()["t"] == "attach.push.done",
+                _ => {}
+            }
+        }
+        assert!(done);
+        assert_eq!(got, data);
+
+        // Changed since it was posted: refused rather than sent.
+        push_offer(Some((path.clone(), 5)), 10, tx.clone(), offers.clone());
+        let Ok(Out::Frame(f)) = rx.try_recv() else { panic!("a reply") };
+        assert_eq!(serde_json::from_slice::<Value>(&f[5..]).unwrap()["t"], "attach.push.err");
+
+        // Called off: nothing more is sent.
+        offers.cancelled.lock().unwrap().insert(11);
+        push_offer(Some((path.clone(), data.len() as u64)), 11, tx, offers);
+        assert!(rx.try_recv().is_err());
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Discord-style text channels, replies, edits, deletes, reactions, pins,
     /// typing indicators, room rename, and dedicated UDP media announcement.
     #[test]
     fn discord_chat_channels_and_media_announcement() {
-        let dir = std::env::temp_dir().join(format!("kc-room-discord-{}", std::process::id()));
-        let room = RoomServer::start("Link share", dir.clone()).unwrap();
+        let room = RoomServer::start("Link share").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut host, wh) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
         let (mut peer, wp) = try_join(addr, &hello("Alex", None)).unwrap();
@@ -1187,14 +1415,13 @@ mod tests {
         }
 
         drop(room);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A new member joining a room hosted by an older Portside is told why it
     /// can't work, instead of joining a silent room.
     #[test]
     fn an_old_host_is_detected() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-udp")).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let (_, w) = try_join(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port)), &hello("Ann", None)).unwrap();
         assert!(udp_room(&w).is_some());
         // What a 0.5 room says: no "udp".
@@ -1247,7 +1474,7 @@ mod tests {
     /// the sharer with the loss in them.
     #[test]
     fn a_screen_share_survives_a_lossy_link() {
-        let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-share")).unwrap();
+        let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.udp_port));
         let (mut ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
@@ -1331,7 +1558,7 @@ mod tests {
 
     #[test]
     fn keepalive_pings_idle_room_without_forwarding_pong_events() {
-        let room = RoomServer::start("Keepalive", std::env::temp_dir().join("kc-room-test-ka")).unwrap();
+        let room = RoomServer::start("Keepalive").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let (mut s, _) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
 

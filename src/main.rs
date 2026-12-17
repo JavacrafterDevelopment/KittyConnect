@@ -597,13 +597,14 @@ fn main() {
     let mut web_context = WebContext::new(Some(data_dir().join("webview")));
     let ipc_proxy = proxy.clone();
     let drop_proxy = proxy.clone();
-    // Old room files and image previews from a run that didn't close cleanly.
-    let _ = std::fs::remove_dir_all(voip::rooms_dir());
+    // Room files and image previews are kept in memory now; these folders
+    // are left over from older versions or a run that didn't close cleanly.
+    let _ = std::fs::remove_dir_all(data_dir().join("rooms"));
     let _ = std::fs::remove_dir_all(data_dir().join("cache"));
     // The page is served from kc://localhost, which WebView2 loads as
     // https://kc.localhost: a secure origin, which screen capture and the
     // browser's video encoder and decoder require. Nothing here is fetched
-    // from the network; the handler answers from memory and the preview cache.
+    // from the network; the handler answers from memory.
     let html = std::sync::Arc::new(page_html(&initial_theme, sys_theme));
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
@@ -1027,7 +1028,7 @@ fn page_html(theme: &str, sys_theme: Option<&str>) -> String {
 }
 
 /// Answers the page's own requests: the app itself, and inline image previews
-/// of room attachments (already fetched through the tunnel into the cache).
+/// of room attachments (already fetched through the tunnel into memory).
 fn serve_page(html: &str, path: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     use wry::http::Response;
     let reply = |status: u16, mime: &str, body: Vec<u8>| {
@@ -1041,11 +1042,11 @@ fn serve_page(html: &str, path: &str) -> wry::http::Response<std::borrow::Cow<'s
     if path == "/" || path == "/index.html" {
         return reply(200, "text/html; charset=utf-8", html.as_bytes().to_vec());
     }
-    // /att/<room generation>/<attachment id>: numbers only, so nothing outside the cache is reachable.
+    // /att/<room generation>/<attachment id>: numbers only, looked up in the in-memory previews.
     let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
     if let ["att", gen, aid] = parts[..] {
         if let (Ok(gen), Ok(aid)) = (gen.parse::<u64>(), aid.parse::<u32>()) {
-            if let Ok(bytes) = std::fs::read(voip::preview_dir(gen).join(format!("a{aid}"))) {
+            if let Some(bytes) = voip::preview(gen, aid) {
                 let mime = match bytes.get(..12) {
                     Some([0x89, b'P', b'N', b'G', ..]) => "image/png",
                     Some([0xFF, 0xD8, ..]) => "image/jpeg",
@@ -1054,7 +1055,7 @@ fn serve_page(html: &str, path: &str) -> wry::http::Response<std::borrow::Cow<'s
                     Some([b'B', b'M', ..]) => "image/bmp",
                     _ => "application/octet-stream",
                 };
-                return reply(200, mime, bytes);
+                return reply(200, mime, bytes.to_vec());
             }
         }
     }

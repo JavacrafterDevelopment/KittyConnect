@@ -15,6 +15,9 @@
 //! kind 1: a JSON control message ({"t": "hello" | "chat" | ...}).
 //! kind 3: a file chunk. Member → room: [upload id u32][bytes].
 //!         Room → member: [attachment id u32][bytes].
+//! kind 5: a chunk of a file kept on its sender's PC (one over 100 MB),
+//!         streamed when someone downloads it. Sender → room only:
+//!         [relay id u32][bytes]; the room passes it on as kind 3.
 //!
 //! (Kinds 2 and 4 were voice and video before 0.6, when they moved to UDP.)
 
@@ -22,6 +25,7 @@ use std::io::{self, Read, Write};
 
 pub const JSON: u8 = 1;
 pub const FILE: u8 = 3;
+pub const RELAY: u8 = 5;
 /// Bigger than any control message or file chunk.
 pub const MAX_FRAME: usize = 1024 * 1024;
 /// File chunks stay small so a transfer interleaves with chat.
@@ -66,7 +70,7 @@ pub fn read(r: &mut impl Read) -> io::Result<(u8, Vec<u8>)> {
     let mut head = [0u8; 5];
     r.read_exact(&mut head)?;
     let len = u32::from_be_bytes([head[1], head[2], head[3], head[4]]) as usize;
-    if len > MAX_FRAME || !matches!(head[0], JSON | FILE) {
+    if len > MAX_FRAME || !matches!(head[0], JSON | FILE | RELAY) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "not a Portside room"));
     }
     let mut payload = vec![0u8; len];
