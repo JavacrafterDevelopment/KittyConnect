@@ -1128,10 +1128,20 @@ mod tests {
         nack.extend_from_slice(&(ben_id as u16).to_be_bytes());
         nack.extend_from_slice(&5u32.to_be_bytes());
         nack.extend_from_slice(&1u16.to_be_bytes());
-        uc.send(&nack).unwrap();
-        let again = next_udp(&uc, media::VIDEO).expect("resent");
+        // Asked again if nothing comes, as a real watcher does: on a busy
+        // Windows machine a single loopback datagram (the NACK or its answer)
+        // can be dropped, which once failed a release build.
+        let again = (0..5)
+            .find_map(|_| {
+                uc.send(&nack).unwrap();
+                udp_within(&uc, media::VIDEO, Duration::from_secs(1))
+            })
+            .expect("resent");
         assert_eq!(media::u16_at(&again, 2 + 5), 1, "piece 1");
-        assert!(no_udp(&uc, media::VIDEO), "only what was asked for");
+        // Only what was asked for (a late answer to an earlier ask is piece 1 too).
+        while let Some(more) = udp_within(&uc, media::VIDEO, Duration::from_millis(500)) {
+            assert_eq!(media::u16_at(&more, 2 + 5), 1, "only what was asked for");
+        }
         // The host isn't watching Ben, so the room won't resend to them.
         uh.send(&nack).unwrap();
         assert!(no_udp(&uh, media::VIDEO));
