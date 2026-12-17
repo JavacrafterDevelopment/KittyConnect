@@ -467,14 +467,19 @@ fn parse_request(role: Role, args: &[String]) -> Result<StartRequest, String> {
                 } else if arg.starts_with('-') {
                     return Err(format!("Unsupported TailCat serve flag: {arg}"));
                 } else {
-                    let port = parse_port(arg)?;
-                    if udp_flag || matches!(role, Role::VoipMediaHost) {
-                        udp_ports.push(port);
-                    } else if matches!(role, Role::GameHost) {
-                        tcp_ports.push(port);
-                        udp_ports.push(port);
-                    } else {
-                        tcp_ports.push(port);
+                    // A list, as the TailCat command line took it: Port
+                    // Forward and Mounts serve "25565,47474" (the ports
+                    // and the beacon's).
+                    for spec in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
+                        let port = parse_port(spec)?;
+                        if udp_flag || matches!(role, Role::VoipMediaHost) {
+                            udp_ports.push(port);
+                        } else if matches!(role, Role::GameHost) {
+                            tcp_ports.push(port);
+                            udp_ports.push(port);
+                        } else {
+                            tcp_ports.push(port);
+                        }
                     }
                 }
             }
@@ -1111,6 +1116,17 @@ mod tests {
         let voip_fwd = parse_request(Role::VoipMediaJoin, &v(&["forward", "--udp", HYBRID_08, "5001:9001"])).unwrap();
         assert!(voip_fwd.tcp.is_empty());
         assert_eq!(voip_fwd.udp, vec![(5001, 9001)]);
+
+        // Port Forward and Mounts serve their ports and the beacon's as one
+        // list, as the TailCat command line took them.
+        let ports = parse_request(Role::PortHost, &v(&["serve", "--key=new", "25565,47474"])).unwrap();
+        assert_eq!(ports.tcp_ports, vec![25565, 47474]);
+        assert!(ports.udp_ports.is_empty());
+        let several = parse_request(Role::PortHost, &v(&["serve", "--key=new", "27015, 27016,,47474"])).unwrap();
+        assert_eq!(several.tcp_ports, vec![27015, 27016, 47474]);
+        for bad in ["25565,x", "25565,0", "25565,70000", ","] {
+            assert!(parse_request(Role::PortHost, &v(&["serve", "--key=new", bad])).is_err(), "{bad}");
+        }
 
         // Game sessions expose both TCP and UDP on the same port
         let game_srv = parse_request(Role::GameHost, &v(&["serve", "--key=new", "7777"])).unwrap();
