@@ -110,9 +110,17 @@ func (c derpMapCache) Put(rawURL string, data []byte, etag string) error {
 	return os.WriteFile(etagPath, []byte(etag), 0644)
 }
 
+// allowDERPMapOverride lets TAILCAT_DERPMAP_URL replace Tailscale's relay
+// map. Shipped builds leave it off, so nothing in the environment can steer
+// Portside's tunnels to other relays; only the encryption check's test build
+// (tools/encryption-check/testregion.go.txt) turns it on for its local relay.
+var allowDERPMapOverride = false
+
 func derpMapURL() string {
-	if u := strings.TrimSpace(os.Getenv("TAILCAT_DERPMAP_URL")); u != "" {
-		return u
+	if allowDERPMapOverride {
+		if u := strings.TrimSpace(os.Getenv("TAILCAT_DERPMAP_URL")); u != "" {
+			return u
+		}
 	}
 	return tailcat.DefaultDERPMapURL
 }

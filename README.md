@@ -267,7 +267,7 @@ their own.
 - **Network permission** (bottom bar): if Windows' "allow on your network?"
   question for TailCat was cancelled or missed, Windows blocks direct
   connections and never asks again by itself. This makes Windows forget its
-  answer for Portside and its TailCat programs (after an administrator's
+  answer for Portside, and for any TailCat programs older versions left behind (after an administrator's
   OK), so it asks again when you reconnect. Press **Allow**. Portside checks every 30 seconds through the tunnel,
 and when the other side stops sharing, closes the port or ends the room, your
 side disconnects by itself and says so. Downloads show their speed.
@@ -305,11 +305,14 @@ share kills its code for good, and the next start gets a new one.
     TailCat's hybrid post-quantum (`ML-KEM-768`) handshake at both ends. Codes
     without the pre-shared key or hybrid handshake are rejected with a clear
     message.
-  - On Windows, `build.rs` embeds the SHA-256 of `vendor\portside_net.dll`
-    (`PORTSIDE_NET_SHA256`) at compile time and `KittyConnect.exe` verifies
-    the DLL beside it before calling `LoadLibraryExW`. On macOS, universal
-    `libportside_net.dylib` lives in `Contents/Frameworks/` and is signed inside
-    the `.app`. Any legacy `data\bin\` executables or `data\run\*.pids` files
+  - `build.rs` embeds the library's SHA-256 (`PORTSIDE_NET_SHA256`) at
+    compile time, and Portside verifies it before loading the library: on
+    Windows `portside_net.dll` beside `KittyConnect.exe`, on macOS the
+    universal `libportside_net.dylib` in `Contents/Frameworks/` (signed when
+    it's built and bundled unchanged). Release builds only look beside the
+    app, never in the folder they were built in, and always use Tailscale's
+    own relay map (`TAILCAT_DERPMAP_URL` only works in the encryption check's
+    test build). Any legacy `data\bin\` executables or `data\run\*.pids` files
     from older versions are cleaned up at startup.
 - Both reach TailCat's relays through a proxy when one is set (`HTTPS_PROXY`
   or `ALL_PROXY`, or Windows' own proxy settings), as TailCat does since 0.8.0,
