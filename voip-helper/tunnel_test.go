@@ -287,9 +287,47 @@ func TestForwardNeedsHybridWithAPresharedKey(t *testing.T) {
 	}
 }
 
-func TestArgsAreStrict(t *testing.T) {
-	if _, err := parseServeArgs([]string{"--key=new", "5000"}); err != nil {
+// UDP-only mode carries voice/video datagrams without opening any TCP listener.
+func TestUDPOnlyTunnel(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	region := localRelay(t)
+	room := newEchoRoom(t)
+
+	s, addr, err := serveMode(ctx, t.Logf, room.port, region, true)
+	if err != nil {
 		t.Fatal(err)
+	}
+	defer s.Close()
+	if len(s.ServedTCPPorts) != 0 {
+		t.Fatalf("UDP-only server admitted TCP ports: %v", s.ServedTCPPorts)
+	}
+
+	local := freePort(t)
+	f, err := forwardMode(ctx, t.Logf, addr, local, room.port, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	if f.tcp != nil {
+		t.Fatal("UDP-only forwarder must not open a TCP listener")
+	}
+
+	dst := &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(local)}
+	c, err := net.DialUDP("udp4", nil, dst)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	udpEcho(t, c, []byte("voice packet"))
+}
+
+func TestArgsAreStrict(t *testing.T) {
+	if p, udp, err := parseServeArgs([]string{"--key=new", "5000"}); err != nil || p != 5000 || udp {
+		t.Fatalf("serve: %v %v %v", p, udp, err)
+	}
+	if p, udp, err := parseServeArgs([]string{"--udp", "--key=new", "5000"}); err != nil || p != 5000 || !udp {
+		t.Fatalf("serve --udp: %v %v %v", p, udp, err)
 	}
 	for _, bad := range [][]string{
 		{"5000"},
@@ -297,22 +335,27 @@ func TestArgsAreStrict(t *testing.T) {
 		{"--key=default", "5000"},
 		{"--key=new", "5000,5001"},
 		{"--key=new", "0"},
+		{"--udp", "5000"},
 	} {
-		if _, err := parseServeArgs(bad); err == nil {
+		if _, _, err := parseServeArgs(bad); err == nil {
 			t.Errorf("serve %v: want an error", bad)
 		}
 	}
 	addr := "tc" + string(bytes.Repeat([]byte("a"), 60))
-	if _, l, r, err := parseForwardArgs([]string{addr, "4000:5000"}); err != nil || l != 4000 || r != 5000 {
-		t.Fatalf("forward: %v %v %v", l, r, err)
+	if _, l, r, udp, err := parseForwardArgs([]string{addr, "4000:5000"}); err != nil || l != 4000 || r != 5000 || udp {
+		t.Fatalf("forward: %v %v %v %v", l, r, udp, err)
+	}
+	if _, l, r, udp, err := parseForwardArgs([]string{"--udp", addr, "4000:5000"}); err != nil || l != 4000 || r != 5000 || !udp {
+		t.Fatalf("forward --udp: %v %v %v %v", l, r, udp, err)
 	}
 	for _, bad := range [][]string{
 		{"--bind=0.0.0.0", addr, "4000:5000"},
 		{addr, "4000"},
 		{addr, "4000:5000", "4001:5001"},
 		{"nottc", "4000:5000"},
+		{"--udp", addr, "4000"},
 	} {
-		if _, _, _, err := parseForwardArgs(bad); err == nil {
+		if _, _, _, _, err := parseForwardArgs(bad); err == nil {
 			t.Errorf("forward %v: want an error", bad)
 		}
 	}

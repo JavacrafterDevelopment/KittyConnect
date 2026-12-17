@@ -805,6 +805,7 @@ $('hub-saved').addEventListener('click', (e) => {
 
 const VIA = {
   official: ['TailCat', 'The official TailCat, end-to-end encrypted'],
+  split: ['TailCat (TCP + UDP)', 'Text chat and file sharing use the official TailCat over TCP; voice and screen share use kc-voip over UDP. Both are end-to-end WireGuard encrypted with the hybrid post-quantum handshake.'],
   voip: ['TailCat (UDP)', 'Portside’s second copy of TailCat (kc-voip), the same version built from TailCat’s own library, so voice and games can go over UDP. End-to-end encrypted the same way, with the post-quantum handshake.'],
 };
 
@@ -1293,68 +1294,122 @@ $('voip-join').addEventListener('click', () => {
 });
 $('voip-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('voip-join').click(); });
 $('voip-room-name').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('voip-host').click(); });
-$('voip-leave').addEventListener('click', () => post({ cmd: 'voip.leave' }));
-$('voip-chatform').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const text = $('voip-text').value.trim();
-  if (!text) return;
-  post({ cmd: 'voip.chat', text });
-  $('voip-text').value = '';
+$('voip-leave').addEventListener('click', () => {
+  hide($('voip-invite-modal'), true);
+  post({ cmd: 'voip.leave' });
 });
-$('voip-voice-join').addEventListener('click', () => post({ cmd: 'voip.voice', on: true, channel: (voipState && voipState.channel) || 1 }));
-$('voip-voice-leave').addEventListener('click', () => post({ cmd: 'voip.voice', on: false }));
+
 let voipState = null;
-$('voip-mute').addEventListener('click', () => {
-  if (voipState) post({ cmd: 'voip.mute', muted: !voipState.muted, deaf: false });
-});
-$('voip-deaf').addEventListener('click', () => {
-  if (voipState) post({ cmd: 'voip.mute', muted: voipState.muted, deaf: !voipState.deaf });
-});
+let activeTextChannel = 1;
+let voipCenterView = 'chat'; // 'chat' | 'stage'
+let voipMembersOpen = true;
+let voipReplyTo = null; // { id, name, text }
+let voipEditingId = null;
+let voipLastGen = null;
+let voipLastTypingSent = 0;
+let voipSearchQuery = '';
+let voipEmojiTarget = null; // { kind: 'composer' } | { kind: 'react', channel, id }
+let voipDevKind = null; // 'input' | 'output'
+let voipTcMode = null; // { action: 'add' } | { action: 'edit', id }
+let voipVcMode = null; // { action: 'add' } | { action: 'edit', id }
+const voipSeenMsg = new Map(); // channelId -> max seen message id
+const voipTyping = new Map(); // `${ch}:${id}` -> { channel, name, until }
 
 const VOIP_PILL = { starting: ['busy', 'Connecting'], live: ['ok', 'Connected'] };
-const ICON_MUTED = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2M2 2l12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
-const ICON_DEAF = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 10V8a5.5 5.5 0 0 1 11 0v2" stroke="currentColor" stroke-width="1.4"/><rect x="1.8" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="11.2" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><path d="M2 2l12 12" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
+const ICON_MIC = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.45"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>';
+const ICON_MUTED = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="1.5" width="5" height="8.5" rx="2.5" stroke="currentColor" stroke-width="1.45"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2M2 2l12 12" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>';
+const ICON_HEADPHONE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 10V8a5.5 5.5 0 0 1 11 0v2" stroke="currentColor" stroke-width="1.45"/><rect x="1.8" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.45"/><rect x="11.2" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.45"/></svg>';
+const ICON_DEAF = '<svg width="15" height="15" viewBox="0 0 16 16" fill="none"><path d="M2.5 10V8a5.5 5.5 0 0 1 11 0v2" stroke="currentColor" stroke-width="1.45"/><rect x="1.8" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.45"/><rect x="11.2" y="9.5" width="3" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.45"/><path d="M2 2l12 12" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>';
+const ICON_VC_SPEAKER = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.5 6h2.5l3.5-3v10l-3.5-3H2.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.8a6 6 0 0 1 0 8.4" stroke="currentColor" stroke-width="1.35" stroke-linecap="round"/></svg>';
+const ICON_CROWN = '<svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-label="Host"><path d="M2 12.2 1.2 5l3.5 2.7L8 3.2l3.3 4.5L14.8 5 14 12.2H2z"/></svg>';
+const ICON_INVITE_SM = '<svg width="13" height="13" viewBox="0 0 20 20" fill="none"><circle cx="8" cy="6.5" r="3" stroke="currentColor" stroke-width="1.7"/><path d="M2.5 16.5c0-2.8 2.4-4.5 5.5-4.5s5.5 1.7 5.5 4.5M15.5 6.5v5M13 9h5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>';
+const ICON_GEAR_SM = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M13.2 8H15M2.8 8H1M10.6 12.5l.9 1.56M5.4 3.5l-.9-1.56M10.6 3.5l.9-1.56M5.4 12.5l-.9 1.56" stroke="currentColor" stroke-width="2" stroke-linecap="butt"/><circle cx="8" cy="8" r="3.8" stroke="currentColor" stroke-width="2.1"/></svg>';
+const ICON_PENCIL_SM = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M11.4 2.2 13.8 4.6 5.6 12.8 2.5 13.5l.7-3.1 8.2-8.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+const ICON_REPLY_SM = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M6.5 4 2.5 7.5 6.5 11M3 7.5h6.5a4 4 0 0 1 4 4V13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_PIN_SM = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M6 1.8h4l-.6 4 2.6 2.4v1.3H4V8.2l2.6-2.4zM8 9.5v4.7" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round" stroke-linecap="round"/></svg>';
+const ICON_TRASH_SM = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M3 4.5h10M6 4.5V3a1 1 0 0 1 1-1h2a1 1 0 0 1 1 1v1.5M4.5 4.5l.6 8.5a1 1 0 0 0 1 .9h3.8a1 1 0 0 0 1-.9l.6-8.5" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_EYE = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>';
+
+const QUICK_EMOJIS = ['👍', '😂', '❤️', '🔥'];
+const EMOJI_PALETTE = [
+  '😀', '😂', '🥹', '😍', '😎', '🤔', '😭', '🤯',
+  '👍', '👎', '👏', '🙌', '🙏', '🔥', '💯', '✨',
+  '❤️', '🧡', '💛', '💚', '💙', '💜', '🎉', '🎊',
+  '🎮', '🕹️', '🎧', '🎤', '🖥️', '⚡', '🚀', '🏆',
+  '💀', '👀', '🫡', '🤝', '🫶', '😈', '🤡', '🐱',
+  '✅', '❌', '⚠️', '📌', '💬', '📎', '🔊', '🛡️',
+];
 
 function initials(name) {
-  const parts = name.trim().split(/\s+/);
+  const parts = String(name || '?').trim().split(/\s+/);
   return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
 }
 
 function hue(name) {
   let h = 0;
-  for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0;
-  return 200 + (h % 50); // blues and teals
+  for (const c of String(name || '')) h = (h * 31 + c.charCodeAt(0)) >>> 0;
+  return 195 + (h % 140);
 }
 
-function person(m, v, speaking) {
-  const you = m.id === v.me;
-  const tags = [];
-  if (m.host) tags.push('<span class="tag-sm">Host</span>');
-  if (you) tags.push('<span class="tag-sm you">You</span>');
-  if (m.smuted) tags.push('<span class="tag-sm bad" title="Muted for everyone by the host">Muted by host</span>');
-  if (m.screen) tags.push('<span class="tag-sm live">LIVE</span>');
-  const link = m.host ? '' : linkPill({ path: m.path, rtt: m.rtt }, m.name);
-  const icons = m.deaf ? `<span class="ico" title="Deafened">${ICON_DEAF}</span>` : m.muted ? `<span class="ico" title="Muted">${ICON_MUTED}</span>` : '';
-  const g = v.gains[m.id];
-  const mine = !you && g != null && g !== 1 ? `<span class="ico soft" title="Your volume for ${esc(m.name)}">${g === 0 ? ICON_MUTED : `${Math.round(g * 100)}%`}</span>` : '';
-  const watching = (v.watching || []).includes(m.id);
-  const watch = m.screen && !you
-    ? `<button class="btn small ${watching ? '' : 'primary'}" data-watch="${m.id}" title="${watching ? 'Stop watching' : 'Watch (you can watch several at once)'}">${watching ? 'Watching' : 'Watch'}</button>`
-    : '';
-  // Ask someone who isn't in voice to come in: they hear a ring.
-  const ring = !you && !m.voice && v.inVoice ? `<button class="btn small ghost" data-ring="${m.id}" title="Ring ${esc(m.name)} into voice">Ring</button>` : '';
-  const chan = m.voice && (v.channels || []).length > 1 ? `<span class="meta">${esc(channelName(v, m.channel))}</span>` : '';
-  return `
-    <div class="person" data-member="${m.id}" title="Right-click for options">
-      <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
-      <span class="person-name">${esc(m.name)}</span>
-      ${tags.join('')}${icons}${mine}${chan}
-      <span class="grow"></span>
-      ${ring}${watch}${link}
-    </div>`;
+function channelName(v, id) {
+  const c = (v.channels || []).find((x) => x.id === id);
+  return c ? c.name : 'General';
 }
 
-const ICON_EYE = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.5 8s2.4-4.5 6.5-4.5S14.5 8 14.5 8 12.1 12.5 8 12.5 1.5 8 1.5 8z" stroke="currentColor" stroke-width="1.4"/><circle cx="8" cy="8" r="2" fill="currentColor"/></svg>';
+function textChannels(v) {
+  return v.textChannels && v.textChannels.length ? v.textChannels : [{ id: 1, name: 'general', topic: '' }];
+}
+
+function activeChannelObj(v) {
+  const list = textChannels(v);
+  return list.find((c) => c.id === activeTextChannel) || list[0];
+}
+
+function time(ts) {
+  const d = new Date(ts * 1000);
+  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+}
+
+function fullTime(ts) {
+  const d = new Date(ts * 1000);
+  const now = new Date();
+  const sameDay = d.toDateString() === now.toDateString();
+  const t = d.toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+  return sameDay ? `Today at ${t}` : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${t}`;
+}
+
+/* Safe Discord-style markdown formatting: HTML-escapes everything first, then
+   formats fenced code blocks, inline code, bold, italic, strike and @mentions. */
+function formatMarkdown(raw, members) {
+  if (!raw) return '';
+  const blocks = [];
+  let s = String(raw).replace(/```(?:\w*\n)?([\s\S]*?)```/g, (_, code) => {
+    const idx = blocks.push(`<pre class="dc-codeblock">${esc(code.replace(/\n$/, ''))}</pre>`) - 1;
+    return `\u0000B${idx}\u0000`;
+  });
+  s = esc(s);
+  const inlines = [];
+  s = s.replace(/`([^`\n]+)`/g, (_, code) => {
+    const idx = inlines.push(`<code class="dc-inline-code">${code}</code>`) - 1;
+    return `\u0000I${idx}\u0000`;
+  });
+  s = s.replace(/\*\*([^*\n]+)\*\*/g, '<strong>$1</strong>');
+  s = s.replace(/(^|[^*])\*([^*\n]+)\*(?!\*)/g, '$1<em>$2</em>');
+  s = s.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+  // Highlight @everyone and @MemberName mentions
+  const names = ['everyone', 'here', ...(members || []).map((m) => m.name)].filter(Boolean);
+  if (names.length) {
+    const pat = names
+      .slice()
+      .sort((a, b) => b.length - a.length)
+      .map((n) => esc(n).replace(/[.*+?^${}()|[\]\\]/g, '\\$&'))
+      .join('|');
+    s = s.replace(new RegExp(`@(${pat})(?=\\b|\\s|$|[.,!?:;])`, 'gi'), '<span class="dc-mention">@$1</span>');
+  }
+  s = s.replace(/\u0000I(\d+)\u0000/g, (_, i) => inlines[Number(i)] || '');
+  s = s.replace(/\u0000B(\d+)\u0000/g, (_, i) => blocks[Number(i)] || '');
+  return s;
+}
 
 /* Sharers' latest previews (blob URLs), sent by the room every few seconds. */
 const memberThumbs = new Map();
@@ -1366,25 +1421,18 @@ function onMemberThumb(msg) {
   if (voipState) renderVoip(voipState);
 }
 
-function channelName(v, id) {
-  const c = (v.channels || []).find((x) => x.id === id);
-  return c ? c.name : 'General';
-}
-
-/* Someone in voice, as a tile: their initials big, name and mic state at the
-   bottom, LIVE and Watch at the top when they're sharing. */
+/* Voice Stage participant tile */
 function tile(m, v, speaking) {
   const you = m.id === v.me;
   const icons = m.deaf ? `<span class="ico" title="Deafened">${ICON_DEAF}</span>` : m.muted || m.smuted ? `<span class="ico" title="${m.smuted ? 'Muted by the host' : 'Muted'}">${ICON_MUTED}</span>` : '';
   const top = [];
   if (m.screen) top.push('<span class="tag-sm live">LIVE</span>');
-  if (m.host) top.push('<span class="tag-sm">Host</span>');
+  if (m.host) top.push(`<span class="dc-crown" title="Room Host">${ICON_CROWN}</span>`);
   top.push('<span class="grow"></span>');
   const watching = (v.watching || []).includes(m.id);
   if (m.screen && !you) {
     top.push(`<button class="btn small ${watching ? '' : 'primary'}" data-watch="${m.id}">${watching ? 'Watching' : 'Watch'}</button>`);
   }
-  // A sharer's tile shows their stream's latest picture and how many watch it.
   const thumb = m.screen && memberThumbs.get(m.id);
   const seen = m.screen ? `<span class="tile-viewers" title="${m.watchers || 0} watching">${ICON_EYE}${m.watchers || 0}</span>` : '';
   return `
@@ -1397,62 +1445,458 @@ function tile(m, v, speaking) {
     </div>`;
 }
 
-function time(ts) {
-  const d = new Date(ts * 1000);
-  return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+function setVoipView(mode) {
+  voipCenterView = mode === 'stage' ? 'stage' : 'chat';
+  if (voipState) renderVoip(voipState);
+}
+
+function selectTextChannel(chId) {
+  activeTextChannel = chId;
+  voipCenterView = 'chat';
+  voipEditingId = null;
+  if (voipReplyTo && voipReplyTo.channel !== chId) clearReply();
+  if (voipState) {
+    const msgs = voipState.chat.filter((m) => (m.channel || 1) === chId);
+    const maxId = msgs.reduce((a, m) => Math.max(a, m.id || 0), 0);
+    voipSeenMsg.set(chId, maxId);
+  }
+  chatPinned = true;
+  post({ cmd: 'voip.selectTextChannel', channel: chId });
+  if (voipState) renderVoip(voipState);
+  renderTyping();
+  $('voip-text').focus();
+}
+
+function setReply(msg) {
+  voipReplyTo = { id: msg.id, channel: msg.channel || 1, name: msg.name, text: msg.text || (msg.file ? `Attachment: ${msg.file.name}` : '') };
+  $('voip-reply-who').textContent = msg.name;
+  $('voip-reply-preview').textContent = voipReplyTo.text;
+  hide($('voip-reply-bar'), false);
+  $('voip-text').focus();
+}
+
+function clearReply() {
+  voipReplyTo = null;
+  hide($('voip-reply-bar'), true);
+}
+
+function renderChannelTree(v, speaking) {
+  const tcs = textChannels(v);
+  if (!tcs.some((c) => c.id === activeTextChannel)) activeTextChannel = tcs[0].id;
+  // Mark active channel as read
+  const activeMsgs = v.chat.filter((m) => (m.channel || 1) === activeTextChannel);
+  const activeMax = activeMsgs.reduce((a, m) => Math.max(a, m.id || 0), 0);
+  if (voipCenterView === 'chat') voipSeenMsg.set(activeTextChannel, activeMax);
+
+  hide($('voip-tc-add'), !v.isHost || v.st !== 'live' || tcs.length >= 12);
+  setHtml($('voip-tchannels'), tcs.map((c) => {
+    const active = voipCenterView === 'chat' && c.id === activeTextChannel;
+    const seen = voipSeenMsg.get(c.id);
+    const unread = !active && seen != null
+      ? v.chat.filter((m) => (m.channel || 1) === c.id && !m.system && (m.id || 0) > seen).length
+      : 0;
+    const editBtn = v.isHost
+      ? `<button type="button" class="dc-ch-act" data-tc-edit="${c.id}" title="Edit Channel">${ICON_GEAR_SM}</button>`
+      : '';
+    return `
+      <div class="dc-ch-item${active ? ' active' : ''}${unread ? ' unread' : ''}" data-tc="${c.id}" title="${esc(c.topic || `#${c.name}`)}">
+        <span class="dc-ch-ico">#</span>
+        <span class="dc-ch-name">${esc(c.name)}</span>
+        ${unread ? `<span class="dc-unread-pill">${unread > 99 ? '99+' : unread}</span>` : ''}
+        <span class="dc-ch-acts">
+          <button type="button" class="dc-ch-act" data-ch-invite="1" title="Invite People">${ICON_INVITE_SM}</button>
+          ${editBtn}
+        </span>
+      </div>`;
+  }).join(''));
+
+  const vcs = v.channels && v.channels.length ? v.channels : [{ id: 1, name: 'General' }];
+  hide($('voip-vc-add'), !v.isHost || v.st !== 'live' || vcs.length >= 8);
+  const mine = v.channel || 1;
+  setHtml($('voip-vchannels'), vcs.map((c) => {
+    const people = v.members.filter((m) => m.voice && (m.channel || 1) === c.id);
+    const here = v.inVoice && c.id === mine;
+    const activeStage = voipCenterView === 'stage' && here;
+    const editBtn = v.isHost
+      ? `<button type="button" class="dc-ch-act" data-vc-edit="${c.id}" title="Edit Voice Channel">${ICON_GEAR_SM}</button>`
+      : '';
+    const nested = people.length ? `<div class="dc-vc-members">${people.map((m) => {
+      const icons = m.deaf ? `<span class="ico" title="Deafened">${ICON_DEAF}</span>`
+        : m.muted || m.smuted ? `<span class="ico" title="${m.smuted ? 'Muted by host' : 'Muted'}">${ICON_MUTED}</span>` : '';
+      const watching = (v.watching || []).includes(m.id);
+      const live = m.screen
+        ? `<button type="button" class="dc-vc-live${watching ? ' watching' : ''}" data-watch="${m.id}" title="${watching ? 'Watching stream' : `Watch ${esc(m.name)}'s stream`}">LIVE</button>`
+        : '';
+      return `
+        <div class="dc-vc-member" data-member="${m.id}" title="Right-click for options">
+          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+          <span class="dc-vc-mname">${esc(m.name)}</span>
+          ${icons}${live}
+        </div>`;
+    }).join('')}</div>` : '';
+    return `
+      <div class="dc-vc-group">
+        <div class="dc-ch-item${here ? ' in-vc' : ''}${activeStage ? ' active' : ''}" data-vc="${c.id}" title="${here ? 'Open Voice & Streams view' : `Join ${esc(c.name)}`}">
+          <span class="dc-ch-ico">${ICON_VC_SPEAKER}</span>
+          <span class="dc-ch-name">${esc(c.name)}</span>
+          <span class="dc-ch-acts">
+            <button type="button" class="dc-ch-act" data-ch-invite="1" title="Invite People">${ICON_INVITE_SM}</button>
+            ${editBtn}
+          </span>
+        </div>
+        ${nested}
+      </div>`;
+  }).join(''));
+}
+
+function renderDock(v, speaking) {
+  hide($('voip-voice-panel'), !v.inVoice);
+  if (v.inVoice) {
+    const stateEl = $('voip-vp-state');
+    const lbl = $('voip-vp-label');
+    if (v.media === 'failed') {
+      stateEl.className = 'dc-vp-state bad';
+      lbl.textContent = 'UDP Tunnel Failed';
+    } else if (v.media === 'lost' || v.media === 'connecting') {
+      stateEl.className = 'dc-vp-state warn';
+      lbl.textContent = v.media === 'lost' ? 'Reconnecting UDP…' : 'Connecting Voice…';
+    } else {
+      stateEl.className = 'dc-vp-state';
+      lbl.textContent = 'Voice Connected';
+    }
+    $('voip-vc-sub').textContent = `${channelName(v, v.channel || 1)} / ${v.room || 'Room'}`;
+    $('voip-ns-quick').classList.toggle('on', vs.noiseSuppression !== false);
+    $('voip-stage-toggle').classList.toggle('on', voipCenterView === 'stage');
+    const sharingNow = ss.running || v.sharingNative;
+    hide($('ss-stop-dock'), !sharingNow);
+  }
+  hide($('voip-meterrow'), !v.inVoice);
+
+  const meName = v.name || myName || 'You';
+  $('voip-me-avatar').textContent = initials(meName);
+  $('voip-me-avatar').style.setProperty('--h', hue(meName));
+  $('voip-me-avatar').classList.toggle('speaking', speaking.includes(v.me));
+  $('voip-me-name').textContent = meName;
+  $('voip-me-status').textContent = v.deaf ? 'Deafened' : v.muted ? 'Muted' : v.inVoice ? 'In voice' : 'Online';
+
+  $('voip-mute').innerHTML = v.muted ? ICON_MUTED : ICON_MIC;
+  $('voip-mute').title = v.muted ? 'Unmute microphone' : 'Mute microphone';
+  $('voip-mute-wrap').classList.toggle('active', !!v.muted);
+
+  $('voip-deaf').innerHTML = v.deaf ? ICON_DEAF : ICON_HEADPHONE;
+  $('voip-deaf').title = v.deaf ? 'Undeafen' : 'Deafen';
+  $('voip-deaf-wrap').classList.toggle('active', !!v.deaf);
+
+  // Sync Voice Stage floating bar buttons
+  hide($('voip-voice-join'), v.inVoice || v.st !== 'live');
+  hide($('voip-stage-leave'), !v.inVoice);
+  hide($('voip-stage-mute'), !v.inVoice);
+  hide($('voip-stage-deaf'), !v.inVoice);
+  $('voip-stage-mute').innerHTML = v.muted ? ICON_MUTED : ICON_MIC;
+  $('voip-stage-mute').classList.toggle('active', !!v.muted);
+  $('voip-stage-deaf').innerHTML = v.deaf ? ICON_DEAF : ICON_HEADPHONE;
+  $('voip-stage-deaf').classList.toggle('active', !!v.deaf);
+  const sharingNow = ss.running || v.sharingNative;
+  $('voip-stage-share').classList.toggle('active-live', !!sharingNow);
+  $('voip-stage-share').title = sharingNow ? 'Stop Sharing Screen' : 'Share Your Screen';
+}
+
+function renderMessages(v, chObj) {
+  const list = $('voip-chat');
+  // Do not clobber an active inline message edit while the user is typing in it
+  if (voipEditingId != null && list.querySelector('.dc-edit-input') === document.activeElement) return;
+
+  const chId = chObj.id;
+  const msgs = v.chat.filter((m) => (m.channel || 1) === chId);
+  const editChBtn = v.isHost
+    ? `<button type="button" class="dc-edit-ch-btn" data-tc-edit="${chId}">${ICON_PENCIL_SM}<span>Edit Channel</span></button>`
+    : '';
+  const topicText = chObj.topic ? ` ${esc(chObj.topic)}` : '';
+  const welcome = `
+    <div class="dc-welcome">
+      <div class="dc-welcome-badge">#</div>
+      <h2>Welcome to #${esc(chObj.name)}!</h2>
+      <p>This is the start of the #${esc(chObj.name)} channel.${topicText}</p>
+      ${editChBtn}
+    </div>
+    ${msgs.length ? '<div class="dc-welcome-rule"></div>' : ''}`;
+
+  const memberById = new Map(v.members.map((m) => [m.id, m]));
+  let prev = null;
+  const rows = msgs.map((m) => {
+    if (m.system) {
+      prev = null;
+      return `
+        <div class="dc-msg system" id="dc-msg-${m.id || 0}">
+          <span class="dc-sys-ico">→</span>
+          <span>${esc(m.text)}</span>
+          <span class="dc-msg-time">${time(m.ts)}</span>
+        </div>`;
+    }
+    const grouped = !!(prev && !prev.system && prev.from === m.from && !m.replyTo && (m.ts - prev.ts) < 300);
+    prev = m;
+    const author = memberById.get(m.from);
+    const isHostAuthor = author && author.host;
+    const mine = m.from === v.me;
+    const canDelete = mine || v.isHost;
+    const pinned = m.pinned === true;
+
+    const replyHtml = m.replyTo ? `
+      <div class="dc-reply-ref" data-jump-msg="${m.replyTo}">
+        <span class="dc-reply-author">@${esc(m.replyAuthor || 'Someone')}</span>
+        <span class="dc-reply-text">${esc(m.replyText || 'Message')}</span>
+      </div>` : '';
+
+    const reactionsObj = m.reactions && typeof m.reactions === 'object' ? m.reactions : null;
+    const reactionEntries = reactionsObj ? Object.entries(reactionsObj).filter(([, arr]) => Array.isArray(arr) && arr.length) : [];
+    const reactionsHtml = reactionEntries.length ? `
+      <div class="dc-reactions">
+        ${reactionEntries.map(([emoji, ids]) => {
+          const reacted = ids.includes(v.me);
+          const who = ids.map((id) => (memberById.get(id) || {}).name || 'Member').join(', ');
+          return `<button type="button" class="dc-react-chip${reacted ? ' mine' : ''}" data-react-id="${m.id}" data-react-emoji="${esc(emoji)}" title="${esc(who)}"><span>${esc(emoji)}</span><span class="dc-react-cnt">${ids.length}</span></button>`;
+        }).join('')}
+        <button type="button" class="dc-react-add" data-react-pick="${m.id}" title="Add reaction">+</button>
+      </div>` : '';
+
+    const bodyHtml = voipEditingId === m.id
+      ? `<form class="dc-edit-form" data-edit-form="${m.id}">
+           <input type="text" class="dc-edit-input" value="${esc(m.text || '')}" maxlength="2000" autocomplete="off">
+           <span class="dc-edit-hint">escape to <a data-edit-cancel="1">cancel</a> • enter to <a data-edit-save="${m.id}">save</a></span>
+         </form>`
+      : (m.text ? `<div class="dc-msg-body">${formatMarkdown(m.text, v.members)}${m.edited ? '<span class="dc-edited">(edited)</span>' : ''}</div>` : '');
+
+    const actions = m.id ? `
+      <div class="dc-msg-actions">
+        ${QUICK_EMOJIS.map((em) => `<button type="button" class="dc-act-btn" data-react-id="${m.id}" data-react-emoji="${em}" title="React ${em}">${em}</button>`).join('')}
+        <button type="button" class="dc-act-btn" data-react-pick="${m.id}" title="Add Reaction">+</button>
+        <button type="button" class="dc-act-btn" data-msg-reply="${m.id}" title="Reply">${ICON_REPLY_SM}</button>
+        <button type="button" class="dc-act-btn" data-msg-pin="${m.id}" data-pinned="${pinned ? '1' : '0'}" title="${pinned ? 'Unpin Message' : 'Pin Message'}">${ICON_PIN_SM}</button>
+        ${mine ? `<button type="button" class="dc-act-btn" data-msg-edit="${m.id}" title="Edit Message">${ICON_PENCIL_SM}</button>` : ''}
+        ${canDelete ? `<button type="button" class="dc-act-btn danger" data-msg-del="${m.id}" title="Delete Message">${ICON_TRASH_SM}</button>` : ''}
+      </div>` : '';
+
+    return `
+      <div class="dc-msg${grouped ? ' grouped' : ' first'}${m.replyTo ? ' has-reply' : ''}" id="dc-msg-${m.id || 0}" data-msg-id="${m.id || 0}">
+        ${actions}
+        ${replyHtml}
+        ${grouped
+          ? `<span class="dc-gutter-time">${time(m.ts)}</span>`
+          : `<span class="avatar dc-msg-av" data-member="${m.from}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+             <div class="dc-msg-head">
+               <span class="dc-msg-name" data-member="${m.from}" style="--h:${hue(m.name)}">${esc(m.name)}</span>
+               ${isHostAuthor ? '<span class="dc-msg-host">Host</span>' : ''}
+               <span class="dc-msg-time">${fullTime(m.ts)}</span>
+               ${pinned ? '<span class="dc-msg-pin" title="Pinned message">📌</span>' : ''}
+             </div>`}
+        ${bodyHtml}
+        ${m.file ? attachmentHtml(m.file, v) : ''}
+        ${reactionsHtml}
+      </div>`;
+  }).join('');
+
+  setHtml(list, welcome + rows);
+  fillChatImages(list, v.gen);
+  if (voipEditingId != null) {
+    const inp = list.querySelector('.dc-edit-input');
+    if (inp) { inp.focus(); inp.setSelectionRange(inp.value.length, inp.value.length); }
+  } else if (chatPinned) {
+    list.scrollTop = list.scrollHeight;
+  }
+}
+
+function renderMembersSidebar(v, speaking) {
+  const inVoice = v.members.filter((m) => m.voice);
+  const online = v.members.filter((m) => !m.voice);
+
+  const row = (m) => {
+    const you = m.id === v.me;
+    const watching = (v.watching || []).includes(m.id);
+    const icons = m.deaf ? `<span class="ico" title="Deafened">${ICON_DEAF}</span>`
+      : m.muted || m.smuted ? `<span class="ico" title="${m.smuted ? 'Muted by host' : 'Muted'}">${ICON_MUTED}</span>` : '';
+    let sub = '';
+    if (m.screen) sub = `Streaming${m.screen.label ? ` ${m.screen.label}` : ''}`;
+    else if (m.voice) sub = `In ${channelName(v, m.channel || 1)}`;
+    const crown = m.host ? `<span class="dc-crown" title="Room Host">${ICON_CROWN}</span>` : '';
+    const netDot = !m.host && m.path && m.path !== 'unknown'
+      ? `<span class="dc-net-dot ${m.path}" title="${m.path === 'direct' ? 'Direct P2P' : 'Relay'}${m.rtt != null ? ` · ${m.rtt} ms` : ''}"></span>`
+      : '';
+    let action = '';
+    if (m.screen && !you) {
+      action = `<button type="button" class="dc-vc-live${watching ? ' watching' : ''}" data-watch="${m.id}">${watching ? 'Watching' : 'LIVE'}</button>`;
+    } else if (!you && !m.voice && v.inVoice) {
+      action = `<button type="button" class="dc-mem-btn ghost" data-ring="${m.id}" title="Ring ${esc(m.name)} into voice">Ring</button>`;
+    }
+    return `
+      <div class="dc-mem-row" data-member="${m.id}" title="Right-click for options">
+        <span class="dc-av-wrap">
+          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+          <span class="dc-status-dot online"></span>
+        </span>
+        <div class="dc-mem-info">
+          <div class="dc-mem-top">
+            <span class="dc-mem-name">${esc(m.name)}</span>
+            ${crown}
+          </div>
+          ${sub ? `<span class="dc-mem-sub">${esc(sub)}</span>` : ''}
+        </div>
+        <span class="dc-mem-right">${icons}${action}${netDot}</span>
+      </div>`;
+  };
+
+  const groups = [];
+  if (inVoice.length) {
+    groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">In Voice — ${inVoice.length}</div>${inVoice.map(row).join('')}</div>`);
+  }
+  groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">Online — ${online.length || (inVoice.length ? 0 : v.members.length)}</div>${online.map(row).join('')}</div>`);
+  setHtml($('voip-members'), groups.join(''));
+}
+
+function renderDeviceSelects(v) {
+  const fill = (sel, list, current) => {
+    const opts = ['<option value="">System default</option>', ...(list || []).map((n) => `<option value="${esc(n)}">${esc(n)}</option>`)].join('');
+    if (sel.dataset.opts !== opts) {
+      sel.innerHTML = opts;
+      sel.dataset.opts = opts;
+    }
+    sel.value = current || '';
+  };
+  fill($('vs-in-dev'), v.inputDevices, v.inputDevice);
+  fill($('vs-out-dev'), v.outputDevices, v.outputDevice);
 }
 
 function renderVoip(v) {
   voipState = v;
   const inRoom = v.st === 'starting' || v.st === 'live';
+  $('page-voip').classList.toggle('in-room', inRoom);
   hide($('voip-lobby'), inRoom);
   hide($('voip-room'), !inRoom);
   $('voip-error').textContent = v.error;
   show($('voip-error'), !inRoom && v.error);
   $('voip-notice').textContent = v.notice;
   show($('voip-notice'), !inRoom && v.notice);
-  if (!inRoom) return;
+  if (!inRoom) {
+    voipLastGen = null;
+    voipCenterView = 'chat';
+    voipSearchQuery = '';
+    clearReply();
+    closeAllVoipPopovers();
+    return;
+  }
 
-  const [cls, text] = VOIP_PILL[v.st];
+  // Fresh room session: initialize read markers for existing history so old history isn't marked unread.
+  if (voipLastGen !== v.gen) {
+    voipLastGen = v.gen;
+    activeTextChannel = v.activeTextChannel || 1;
+    voipCenterView = 'chat';
+    voipSeenMsg.clear();
+    voipTyping.clear();
+    clearReply();
+    for (const c of textChannels(v)) {
+      const maxId = v.chat.filter((m) => (m.channel || 1) === c.id).reduce((a, m) => Math.max(a, m.id || 0), 0);
+      voipSeenMsg.set(c.id, maxId);
+    }
+  }
+
+  const roomName = v.room || (v.mode === 'host' ? 'Opening room…' : 'Joining room…');
+  $('voip-room-title').textContent = roomName;
+  $('voip-search').placeholder = `Search ${roomName}`;
+  hide($('voip-starting-banner'), v.st === 'live');
+  if (v.st === 'starting') $('voip-starting-text').textContent = v.mode === 'host' ? 'Opening room via TailCat…' : 'Connecting via TailCat…';
+
+  // Dropdown host-only visibility
+  $('voip-dd-leave').textContent = v.mode === 'host' ? 'End Room' : 'Leave Room';
+  hide($('voip-dd-host-sep'), !v.isHost);
+  document.querySelectorAll('[data-guild-act="add-tc"], [data-guild-act="add-vc"], [data-guild-act="rename"]').forEach((el) => hide(el, !v.isHost));
+
+  // Invite & Room Connection modal fields (TCP official TailCat + UDP kc-voip)
+  const [cls, text] = VOIP_PILL[v.st] || ['busy', 'Connecting'];
   $('voip-pill').className = `pill ${cls}`;
   $('voip-pill').querySelector('.pill-text').textContent = v.st === 'live' && v.mode === 'host' ? 'Hosting' : text;
-  $('voip-room-title').textContent = v.room || (v.mode === 'host' ? 'Opening your room…' : 'Joining…');
   setHtml($('voip-link'), v.mode === 'join' && v.st === 'live' ? linkPill(v.link, 'the host') : '');
+  const udpMap = { ok: ['ok', v.mode === 'host' ? 'Ready' : 'Connected'], connecting: ['busy', 'Connecting'], lost: ['busy', 'Reconnecting'], failed: ['bad', 'Failed'] };
+  const [uCls, uTxt] = udpMap[v.media] || ['busy', 'Connecting'];
+  $('voip-udp-pill').className = `pill ${uCls}`;
+  $('voip-udp-pill').querySelector('.pill-text').textContent = uTxt;
+  setHtml($('voip-media-link'), v.mediaLink ? linkPill(v.mediaLink, 'UDP media') : '');
   $('voip-leave').textContent = v.mode === 'host' ? 'End room' : 'Leave room';
   $('voip-leave').title = v.mode === 'host' ? 'Closes the room for everyone' : '';
   $('voip-room-code').textContent = v.code || '';
-  show($('voip-codebox'), v.code);
-  $('voip-codebox').classList.toggle('on', !!v.code);
+  hide($('voip-codebox'), !v.code);
 
-  // Chat: stay pinned to the bottom unless the user has scrolled up to read.
-  const list = $('voip-chat');
-  setHtml(list, v.chat.length ? v.chat.map((m) => m.system
-    ? `<div class="msg system"><span>${esc(m.text)}</span><span class="msg-time">${time(m.ts)}</span></div>`
-    : `<div class="msg${m.from === v.me ? ' mine' : ''}">
-         <div class="msg-head"><span class="msg-name" style="--h:${hue(m.name)}">${esc(m.name)}</span><span class="msg-time">${time(m.ts)}</span></div>
-         ${m.text ? `<div class="msg-text">${esc(m.text)}</div>` : ''}
-         ${m.file ? attachmentHtml(m.file, v) : ''}
-       </div>`).join('') : '<div class="empty">No messages yet. Say hi.</div>');
-  fillChatImages(list, v.gen);
-  if (chatPinned) list.scrollTop = list.scrollHeight;
+  const speaking = liveSpeaking(v);
+  renderChannelTree(v, speaking);
+  renderDock(v, speaking);
+  renderDeviceSelects(v);
+  $('voip-devices').textContent = v.devices || '';
+
+  // Header reflects active view (Text Channel or Voice Stage)
+  const chObj = activeChannelObj(v);
+  const myChannel = v.channel || 1;
+  const anyLive = v.members.some((m) => m.screen);
+  const watchingList = (Array.isArray(v.watching) ? v.watching : v.watching != null ? [v.watching] : [])
+    .map((id) => v.members.find((m) => m.id === id && m.screen)).filter(Boolean);
+
+  if (voipCenterView === 'stage') {
+    $('voip-hdr-icon').innerHTML = ICON_VC_SPEAKER;
+    $('voip-ch-title').textContent = channelName(v, myChannel);
+    const inChCount = v.members.filter((m) => m.voice && (m.channel || 1) === myChannel).length;
+    $('voip-ch-topic').textContent = `${inChCount} in voice · UDP media`;
+    hide($('voip-ch-sep'), false);
+  } else {
+    $('voip-hdr-icon').textContent = '#';
+    $('voip-ch-title').textContent = chObj.name;
+    $('voip-ch-topic').textContent = chObj.topic || '';
+    hide($('voip-ch-sep'), !chObj.topic);
+  }
+  $('voip-text').placeholder = `Message #${chObj.name}`;
   $('voip-text').disabled = v.st !== 'live';
   $('voip-attach').disabled = v.st !== 'live';
+
+  hide($('voip-hdr-stage'), !(v.inVoice || anyLive || watchingList.length));
+  $('voip-hdr-stage').classList.toggle('on', voipCenterView === 'stage');
+  hide($('voip-hdr-live'), !anyLive);
+
+  const pinCount = v.chat.filter((m) => (m.channel || 1) === chObj.id && m.pinned).length;
+  hide($('voip-pin-dot'), !pinCount);
+  $('voip-hdr-pins').title = pinCount ? `Pinned Messages (${pinCount})` : 'Pinned Messages';
+
+  // Switch between Chat and Stage without detaching #voip-stage
+  hide($('voip-chat-view'), voipCenterView !== 'chat');
+  $('voip-stage-view').classList.toggle('dc-view-off', voipCenterView !== 'stage');
+
+  // Slim "Watching stream" bar when watching while reading a text channel
+  const showWatchBar = voipCenterView === 'chat' && watchingList.length > 0;
+  hide($('voip-watching-bar'), !showWatchBar);
+  if (showWatchBar) {
+    $('voip-watching-text').textContent = watchingList.length === 1
+      ? `Watching ${watchingList[0].name}'s screen`
+      : `Watching ${watchingList.length} streams`;
+  }
+
+  // Inline banners
+  $('voip-room-notice').textContent = v.roomNotice || '';
+  hide($('voip-room-notice'), !v.roomNotice);
+  $('voip-voice-error').textContent = v.voiceError || '';
+  hide($('voip-voice-error'), !v.voiceError);
+  const mediaText = v.st !== 'live' ? '' : v.mediaError || {
+    lost: 'Voice & screen share UDP tunnel lost its connection. Reconnecting… Text chat & file sharing still work.',
+    failed: 'Voice & screen share UDP tunnel failed to connect. Text chat & file sharing over official TailCat still work.',
+  }[v.media] || '';
+  $('voip-media-state').textContent = mediaText;
+  hide($('voip-media-state'), !mediaText);
+
+  renderMessages(v, chObj);
   setHtml($('voip-uploads'), v.uploads.map((u) => u.error
     ? `<div class="upload bad"><span>${esc(u.name)}: ${esc(u.error)}</span></div>`
-    : `<div class="upload"><span>Sending <b>${esc(u.name)}</b></span><span class="meta">${u.size ? `${pct(u.sent, u.size)}%` : '…'}</span>
+    : `<div class="upload"><span>Uploading via TailCat TCP: <b>${esc(u.name)}</b></span><span class="meta">${u.size ? `${pct(u.sent, u.size)}%` : '…'}</span>
          <div class="bar-wrap"><div class="bar" style="width:${pct(u.sent, u.size || 1)}%"></div></div></div>`).join(''));
-  $('voip-room-notice').textContent = v.roomNotice;
-  show($('voip-room-notice'), v.roomNotice);
+
   renderScreen(v);
   applySavedVolumes(v);
 
-  // Voice: the people in our channel (rooms from before 0.15 have only one).
-  const myChannel = v.channel || 1;
-  const inChannel = (m) => (m.channel || 1) === myChannel;
-  const voiceMembers = v.members.filter((m) => m.voice && inChannel(m));
-  const allVoice = v.members.filter((m) => m.voice).length;
-  $('voip-voice-count').textContent = allVoice ? `${allVoice} in voice` : '';
-  renderChannels(v);
+  // Voice stage tiles & join/leave chimes
+  const voiceMembers = v.members.filter((m) => m.voice && (m.channel || 1) === myChannel);
   voiceSounds(v, voiceMembers);
   for (const id of [...memberThumbs.keys()]) {
     if (!v.members.some((m) => m.id === id && m.screen)) {
@@ -1460,89 +1904,566 @@ function renderVoip(v) {
       memberThumbs.delete(id);
     }
   }
-  hide($('voip-voice-join'), v.inVoice || v.st !== 'live');
-  hide($('voip-voice-leave'), !v.inVoice);
-  hide($('voip-mute'), !v.inVoice);
-  hide($('voip-deaf'), !v.inVoice);
-  $('voip-mute').classList.toggle('active', v.muted);
-  $('voip-mute').textContent = v.muted ? 'Unmute' : 'Mute';
-  $('voip-deaf').classList.toggle('active', v.deaf);
-  $('voip-deaf').textContent = v.deaf ? 'Undeafen' : 'Deafen';
-  hide($('voip-meterrow'), !v.inVoice);
-  $('voip-devices').textContent = v.devices;
-  $('voip-voice-error').textContent = v.voiceError;
-  show($('voip-voice-error'), v.voiceError);
-  // Voice and screen share travel over UDP inside the tunnel; chat over TCP.
-  const mediaText = v.st !== 'live' ? '' : {
-    lost: 'Voice and screen share lost their connection to the room. Reconnecting… Chat still works.',
-    failed: 'Voice and screen share couldn\'t connect to the room. Chat still works. Try leaving and joining again.',
-  }[v.media] || '';
-  $('voip-media-state').textContent = mediaText;
-  show($('voip-media-state'), mediaText);
-  const speaking = liveSpeaking(v);
   setHtml($('voip-invoice'), voiceMembers.length
     ? voiceMembers.map((m) => tile(m, v, speaking)).join('')
-    : `<div class="empty small">${v.inVoice ? 'Connecting to voice…' : 'Nobody is in voice yet. Join to start talking.'}</div>`);
-  setHtml($('voip-members'), v.members.map((m) => person(m, v, speaking)).join(''));
+    : `<div class="empty small">${v.inVoice ? 'Connecting to voice…' : 'Nobody is in this voice channel yet. Click Join Voice below to start talking.'}</div>`);
+
+  // Right sidebar: either search results or member list
+  const searching = voipSearchQuery.trim().length > 0;
+  hide($('voip-search-panel'), !searching);
+  hide($('voip-members-panel'), searching || !voipMembersOpen);
+  $('voip-hdr-members').classList.toggle('on', voipMembersOpen && !searching);
+  renderMembersSidebar(v, speaking);
+  if (searching) renderSearchResults();
+  if (!$('voip-pins-pop').classList.contains('hide')) renderPinsPopover();
+  if (!$('voip-dev-pop').classList.contains('hide')) renderDevPop();
   renderLog('voip', v.log);
 }
 
-/* Voice channels: a chip each, with who's in it. Click one to join it (or
-   move to it). The host can add channels, and remove all but General. */
-let addingChannel = false;
-function renderChannels(v) {
-  const chans = v.channels && v.channels.length ? v.channels : [{ id: 1, name: 'General' }];
-  const el = $('voip-channels');
-  const show = chans.length > 1 || v.isHost;
-  hide(el, !show || v.st !== 'live');
-  if (!show) return;
-  const mine = v.channel || 1;
-  const chips = chans.map((c) => {
-    const people = v.members.filter((m) => m.voice && (m.channel || 1) === c.id);
-    const here = v.inVoice && c.id === mine;
-    const faces = people.slice(0, 5).map((m) => `<span class="avatar xs" style="--h:${hue(m.name)}" title="${esc(m.name)}">${esc(initials(m.name))}</span>`).join('');
-    const more = people.length > 5 ? `<span class="meta">+${people.length - 5}</span>` : '';
-    const del = v.isHost && c.id !== 1 ? `<span class="vch-del" data-ch-del="${c.id}" title="Remove this channel (its people go to General)">${ICON_CLOSE}</span>` : '';
-    return `<button class="vch${here ? ' on' : ''}" data-ch="${c.id}" title="${here ? 'You\'re here' : `Join ${esc(c.name)}`}">
-      <svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M2.5 6h2.5l3.5-3v10l-3.5-3H2.5z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-      <span class="vch-name">${esc(c.name)}</span>${faces}${more}${del}</button>`;
-  });
-  if (v.isHost && chans.length < 8) {
-    chips.push(addingChannel
-      ? '<form class="vch-add" id="vch-form"><input class="input" id="vch-name" maxlength="32" placeholder="Channel name" autocomplete="off"><button class="btn small primary">Add</button></form>'
-      : '<button class="vch ghost" data-ch-add="1" title="Add a voice channel">+ Channel</button>');
-  }
-  setHtml(el, chips.join(''));
-  if (addingChannel && document.activeElement !== $('vch-name')) $('vch-name').focus();
+/* ---- Room dropdown, Invite modal, Channel modals, Popovers ---- */
+
+function closeAllVoipPopovers() {
+  hide($('voip-guild-menu'), true);
+  $('voip-guild-btn').classList.remove('open');
+  hide($('voip-pins-pop'), true);
+  hide($('voip-emoji-pop'), true);
+  hide($('voip-dev-pop'), true);
 }
 
-$('voip-channels').addEventListener('click', (e) => {
-  const del = e.target.closest('[data-ch-del]');
-  if (del) {
+function openInviteModal() {
+  closeAllVoipPopovers();
+  hide($('voip-invite-modal'), false);
+}
+
+function openTcModal(mode) {
+  closeAllVoipPopovers();
+  voipTcMode = mode;
+  const edit = mode.action === 'edit';
+  $('voip-tc-title').textContent = edit ? 'Edit Text Channel' : 'Create Text Channel';
+  $('voip-tc-submit').textContent = edit ? 'Save Changes' : 'Create Channel';
+  $('voip-tc-name').value = edit ? (mode.name || '') : '';
+  $('voip-tc-topic').value = edit ? (mode.topic || '') : '';
+  hide($('voip-tc-delete'), !(edit && mode.id !== 1));
+  hide($('voip-tc-modal'), false);
+  setTimeout(() => $('voip-tc-name').focus(), 20);
+}
+
+function openVcModal(mode) {
+  closeAllVoipPopovers();
+  voipVcMode = mode;
+  const edit = mode.action === 'edit';
+  $('voip-vc-title').textContent = edit ? 'Edit Voice Channel' : 'Create Voice Channel';
+  $('voip-vc-submit').textContent = edit ? 'Save Changes' : 'Create Channel';
+  $('voip-vc-name').value = edit ? (mode.name || '') : '';
+  hide($('voip-vc-delete'), !(edit && mode.id !== 1));
+  hide($('voip-vc-modal'), false);
+  setTimeout(() => $('voip-vc-name').focus(), 20);
+}
+
+function openRenameModal() {
+  closeAllVoipPopovers();
+  $('voip-rename-input').value = (voipState && voipState.room) || '';
+  hide($('voip-rename-modal'), false);
+  setTimeout(() => { $('voip-rename-input').focus(); $('voip-rename-input').select(); }, 20);
+}
+
+$('voip-guild-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const open = $('voip-guild-menu').classList.contains('hide');
+  closeAllVoipPopovers();
+  hide($('voip-guild-menu'), !open);
+  $('voip-guild-btn').classList.toggle('open', open);
+});
+
+$('voip-guild-menu').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-guild-act]');
+  if (!b) return;
+  const act = b.dataset.guildAct;
+  closeAllVoipPopovers();
+  if (act === 'invite' || act === 'info') openInviteModal();
+  else if (act === 'hub') post({ cmd: 'hub.invite', what: 'voip', to: [] });
+  else if (act === 'add-tc') openTcModal({ action: 'add' });
+  else if (act === 'add-vc') openVcModal({ action: 'add' });
+  else if (act === 'rename') openRenameModal();
+  else if (act === 'leave') post({ cmd: 'voip.leave' });
+});
+
+$('voip-invite-btn').addEventListener('click', openInviteModal);
+$('voip-dock-invite').addEventListener('click', openInviteModal);
+$('voip-vp-info').addEventListener('click', openInviteModal);
+$('voip-me-card').addEventListener('click', () => openName(false));
+
+// Collapsible channel categories
+document.querySelectorAll('[data-cat-toggle]').forEach((btn) => {
+  btn.addEventListener('click', () => btn.closest('.dc-cat').classList.toggle('collapsed'));
+});
+
+$('voip-tc-add').addEventListener('click', () => openTcModal({ action: 'add' }));
+$('voip-vc-add').addEventListener('click', () => openVcModal({ action: 'add' }));
+
+// Text channel sidebar clicks
+$('voip-tchannels').addEventListener('click', (e) => {
+  if (e.target.closest('[data-ch-invite]')) { e.stopPropagation(); return openInviteModal(); }
+  const ed = e.target.closest('[data-tc-edit]');
+  if (ed && voipState) {
     e.stopPropagation();
-    post({ cmd: 'voip.channels', action: 'remove', channel: Number(del.dataset.chDel) });
+    const c = textChannels(voipState).find((x) => x.id === Number(ed.dataset.tcEdit));
+    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic });
     return;
   }
-  if (e.target.closest('[data-ch-add]')) {
-    addingChannel = true;
-    if (voipState) renderChannels(voipState);
-    return;
-  }
-  const b = e.target.closest('[data-ch]');
-  if (!b || !voipState) return;
-  post({ cmd: 'voip.voice', on: true, channel: Number(b.dataset.ch) });
+  const item = e.target.closest('[data-tc]');
+  if (item) selectTextChannel(Number(item.dataset.tc));
 });
-$('voip-channels').addEventListener('submit', (e) => {
+
+// Voice channel sidebar clicks
+$('voip-vchannels').addEventListener('click', (e) => {
+  if (e.target.closest('[data-ch-invite]')) { e.stopPropagation(); return openInviteModal(); }
+  const ed = e.target.closest('[data-vc-edit]');
+  if (ed && voipState) {
+    e.stopPropagation();
+    const c = (voipState.channels || [{ id: 1, name: 'General' }]).find((x) => x.id === Number(ed.dataset.vcEdit));
+    if (c) openVcModal({ action: 'edit', id: c.id, name: c.name });
+    return;
+  }
+  const watch = e.target.closest('[data-watch]');
+  if (watch) return; // handled by page-voip watch listener
+  const item = e.target.closest('[data-vc]');
+  if (!item || !voipState) return;
+  const cid = Number(item.dataset.vc);
+  if (voipState.inVoice && (voipState.channel || 1) === cid) {
+    setVoipView(voipCenterView === 'stage' ? 'chat' : 'stage');
+  } else {
+    post({ cmd: 'voip.voice', on: true, channel: cid });
+  }
+});
+
+// Channel & Room modals submit/delete
+$('voip-tc-form').addEventListener('submit', (e) => {
   e.preventDefault();
-  const name = $('vch-name').value.trim();
-  if (name) post({ cmd: 'voip.channels', action: 'add', name });
-  addingChannel = false;
-  if (voipState) renderChannels(voipState);
+  if (!voipTcMode) return;
+  const name = $('voip-tc-name').value.trim();
+  const topic = $('voip-tc-topic').value.trim();
+  if (!name) return;
+  if (voipTcMode.action === 'edit') {
+    post({ cmd: 'voip.tchannels', action: 'edit', channel: voipTcMode.id, name, topic });
+  } else {
+    post({ cmd: 'voip.tchannels', action: 'add', name, topic });
+  }
+  hide($('voip-tc-modal'), true);
 });
-$('voip-channels').addEventListener('keydown', (e) => {
-  if (e.key === 'Escape' && addingChannel) {
-    addingChannel = false;
-    if (voipState) renderChannels(voipState);
+$('voip-tc-delete').addEventListener('click', () => {
+  if (voipTcMode && voipTcMode.id && voipTcMode.id !== 1) {
+    post({ cmd: 'voip.tchannels', action: 'remove', channel: voipTcMode.id });
+    hide($('voip-tc-modal'), true);
+  }
+});
+$('voip-vc-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!voipVcMode) return;
+  const name = $('voip-vc-name').value.trim();
+  if (!name) return;
+  if (voipVcMode.action === 'edit') {
+    post({ cmd: 'voip.channels', action: 'rename', channel: voipVcMode.id, name });
+  } else {
+    post({ cmd: 'voip.channels', action: 'add', name });
+  }
+  hide($('voip-vc-modal'), true);
+});
+$('voip-vc-delete').addEventListener('click', () => {
+  if (voipVcMode && voipVcMode.id && voipVcMode.id !== 1) {
+    post({ cmd: 'voip.channels', action: 'remove', channel: voipVcMode.id });
+    hide($('voip-vc-modal'), true);
+  }
+});
+$('voip-rename-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const name = $('voip-rename-input').value.trim();
+  if (name) post({ cmd: 'voip.renameRoom', name });
+  hide($('voip-rename-modal'), true);
+});
+
+document.querySelectorAll('[data-close-modal]').forEach((b) => {
+  b.addEventListener('click', () => hide($(b.dataset.closeModal), true));
+});
+['voip-invite-modal', 'voip-tc-modal', 'voip-vc-modal', 'voip-rename-modal', 'voip-lightbox'].forEach((id) => {
+  $(id).addEventListener('mousedown', (e) => { if (e.target === $(id)) hide($(id), true); });
+});
+
+/* ---- Dock, Voice Stage & Header Controls ---- */
+
+const toggleMute = () => { if (voipState) post({ cmd: 'voip.mute', muted: !voipState.muted, deaf: false }); };
+const toggleDeaf = () => { if (voipState) post({ cmd: 'voip.mute', muted: voipState.muted, deaf: !voipState.deaf }); };
+const leaveVoice = () => post({ cmd: 'voip.voice', on: false });
+
+$('voip-mute').addEventListener('click', toggleMute);
+$('voip-stage-mute').addEventListener('click', toggleMute);
+$('voip-deaf').addEventListener('click', toggleDeaf);
+$('voip-stage-deaf').addEventListener('click', toggleDeaf);
+$('voip-voice-join').addEventListener('click', () => post({ cmd: 'voip.voice', on: true, channel: (voipState && voipState.channel) || 1 }));
+$('voip-voice-leave').addEventListener('click', leaveVoice);
+$('voip-stage-leave').addEventListener('click', leaveVoice);
+$('voip-ns-quick').addEventListener('click', () => {
+  vs.noiseSuppression = !vs.noiseSuppression;
+  vsSave();
+  if (voipState) renderDock(voipState, liveSpeaking(voipState));
+});
+$('ss-stop-dock').addEventListener('click', () => {
+  if (ss.native) post({ cmd: 'voip.unshare' });
+  else stopShare();
+});
+$('voip-stage-share').addEventListener('click', () => {
+  if (ss.native) post({ cmd: 'voip.unshare' });
+  else if (ss.running) stopShare();
+  else openPicker();
+});
+$('voip-stage-toggle').addEventListener('click', () => setVoipView(voipCenterView === 'stage' ? 'chat' : 'stage'));
+$('voip-hdr-stage').addEventListener('click', () => setVoipView(voipCenterView === 'stage' ? 'chat' : 'stage'));
+$('voip-return-stage').addEventListener('click', () => setVoipView('stage'));
+$('voip-stage-chat').addEventListener('click', () => setVoipView('chat'));
+$('voip-hdr-members').addEventListener('click', () => {
+  voipMembersOpen = !voipMembersOpen;
+  if (voipState) renderVoip(voipState);
+});
+
+/* ---- Composer, Typing, Reply, Edit, Delete, React, Pin, Lightbox ---- */
+
+$('voip-chatform').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const text = $('voip-text').value.trim();
+  if (!text) return;
+  post({ cmd: 'voip.chat', channel: activeTextChannel, text, replyTo: voipReplyTo ? voipReplyTo.id : null });
+  $('voip-text').value = '';
+  clearReply();
+});
+
+$('voip-text').addEventListener('input', () => {
+  const now = Date.now();
+  if ($('voip-text').value.trim() && now - voipLastTypingSent > 2000) {
+    voipLastTypingSent = now;
+    post({ cmd: 'voip.typing', channel: activeTextChannel });
+  }
+});
+
+$('voip-reply-cancel').addEventListener('click', clearReply);
+
+function onVoipTyping(msg) {
+  const ch = msg.channel || 1;
+  voipTyping.set(`${ch}:${msg.id}`, { channel: ch, name: msg.name || 'Someone', until: Date.now() + 4500 });
+  renderTyping();
+}
+
+function renderTyping() {
+  const now = Date.now();
+  const names = [];
+  for (const [k, t] of voipTyping.entries()) {
+    if (t.until <= now) voipTyping.delete(k);
+    else if (t.channel === activeTextChannel) names.push(t.name);
+  }
+  const el = $('voip-typing');
+  if (!names.length) { el.innerHTML = ''; return; }
+  const who = names.length === 1 ? `<b>${esc(names[0])}</b> is typing…`
+    : names.length === 2 ? `<b>${esc(names[0])}</b> and <b>${esc(names[1])}</b> are typing…`
+      : 'Several people are typing…';
+  el.innerHTML = `<span class="dc-dots"><i></i><i></i><i></i></span><span>${who}</span>`;
+}
+setInterval(() => { if (voipTyping.size) renderTyping(); }, 1000);
+
+function jumpToMessage(msgId, chId) {
+  if (chId != null && chId !== activeTextChannel) selectTextChannel(chId);
+  else if (voipCenterView !== 'chat') setVoipView('chat');
+  requestAnimationFrame(() => {
+    const el = document.getElementById(`dc-msg-${msgId}`);
+    if (!el) return;
+    chatPinned = false;
+    el.scrollIntoView({ behavior: 'smooth', block: 'center' });
+    el.classList.remove('flash');
+    void el.offsetWidth;
+    el.classList.add('flash');
+  });
+}
+
+$('voip-chat').addEventListener('click', (e) => {
+  const dl = e.target.closest('[data-dl]');
+  if (dl) return post({ cmd: 'voip.download', aid: Number(dl.dataset.dl) });
+  const sh = e.target.closest('[data-show]');
+  if (sh) return post({ cmd: 'voip.reveal', aid: Number(sh.dataset.show) });
+
+  const img = e.target.closest('.att-img');
+  if (img) {
+    $('voip-lightbox-img').src = img.src;
+    $('voip-lightbox-cap').textContent = img.alt || '';
+    hide($('voip-lightbox'), false);
+    return;
+  }
+
+  const edCh = e.target.closest('[data-tc-edit]');
+  if (edCh && voipState) {
+    const c = textChannels(voipState).find((x) => x.id === Number(edCh.dataset.tcEdit));
+    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic });
+    return;
+  }
+
+  const jmp = e.target.closest('[data-jump-msg]');
+  if (jmp) return jumpToMessage(Number(jmp.dataset.jumpMsg));
+
+  const rx = e.target.closest('[data-react-id]');
+  if (rx) return post({ cmd: 'voip.react', channel: activeTextChannel, id: Number(rx.dataset.reactId), emoji: rx.dataset.reactEmoji });
+
+  const rxPick = e.target.closest('[data-react-pick]');
+  if (rxPick) {
+    e.stopPropagation();
+    return openEmojiPop(rxPick, { kind: 'react', channel: activeTextChannel, id: Number(rxPick.dataset.reactPick) });
+  }
+
+  const rep = e.target.closest('[data-msg-reply]');
+  if (rep && voipState) {
+    const m = voipState.chat.find((x) => x.id === Number(rep.dataset.msgReply));
+    if (m) setReply(m);
+    return;
+  }
+
+  const pin = e.target.closest('[data-msg-pin]');
+  if (pin) return post({ cmd: 'voip.pin', channel: activeTextChannel, id: Number(pin.dataset.msgPin), pin: pin.dataset.pinned !== '1' });
+
+  const edit = e.target.closest('[data-msg-edit]');
+  if (edit) {
+    voipEditingId = Number(edit.dataset.msgEdit);
+    if (voipState) renderMessages(voipState, activeChannelObj(voipState));
+    return;
+  }
+
+  const del = e.target.closest('[data-msg-del]');
+  if (del) return post({ cmd: 'voip.delete', channel: activeTextChannel, id: Number(del.dataset.msgDel) });
+
+  if (e.target.closest('[data-edit-cancel]')) {
+    voipEditingId = null;
+    if (voipState) renderMessages(voipState, activeChannelObj(voipState));
+    return;
+  }
+  const save = e.target.closest('[data-edit-save]');
+  if (save) {
+    const form = save.closest('[data-edit-form]');
+    const val = form ? form.querySelector('.dc-edit-input').value.trim() : '';
+    post({ cmd: 'voip.edit', channel: activeTextChannel, id: Number(save.dataset.editSave), text: val });
+    voipEditingId = null;
+    if (voipState) renderMessages(voipState, activeChannelObj(voipState));
+  }
+});
+
+$('voip-chat').addEventListener('submit', (e) => {
+  const form = e.target.closest('[data-edit-form]');
+  if (!form) return;
+  e.preventDefault();
+  const id = Number(form.dataset.editForm);
+  const val = form.querySelector('.dc-edit-input').value.trim();
+  post({ cmd: 'voip.edit', channel: activeTextChannel, id, text: val });
+  voipEditingId = null;
+  if (voipState) renderMessages(voipState, activeChannelObj(voipState));
+});
+
+$('voip-chat').addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && voipEditingId != null) {
+    voipEditingId = null;
+    if (voipState) renderMessages(voipState, activeChannelObj(voipState));
+  }
+});
+
+/* ---- Pinned Messages Popover ---- */
+
+function renderPinsPopover() {
+  if (!voipState) return;
+  const ch = activeChannelObj(voipState);
+  const pins = voipState.chat.filter((m) => (m.channel || 1) === ch.id && m.pinned).reverse();
+  setHtml($('voip-pins-list'), pins.length ? pins.map((m) => `
+    <div class="dc-pin-card">
+      <div class="dc-pin-head">
+        <span class="dc-msg-name" style="--h:${hue(m.name)}">${esc(m.name)}</span>
+        <span class="dc-msg-time">${fullTime(m.ts)}</span>
+      </div>
+      <div class="dc-pin-body">${formatMarkdown(m.text || (m.file ? `Attachment: ${m.file.name}` : ''), voipState.members)}</div>
+      <div class="dc-pin-acts">
+        <button type="button" data-pin-jump="${m.id}">Jump</button>
+        <button type="button" data-pin-unpin="${m.id}">Unpin</button>
+      </div>
+    </div>`).join('') : `<div class="empty small">No pinned messages in #${esc(ch.name)} yet.</div>`);
+}
+
+$('voip-hdr-pins').addEventListener('click', (e) => {
+  e.stopPropagation();
+  const pop = $('voip-pins-pop');
+  const open = pop.classList.contains('hide');
+  closeAllVoipPopovers();
+  if (!open) return;
+  renderPinsPopover();
+  hide(pop, false);
+  const r = $('voip-hdr-pins').getBoundingClientRect();
+  pop.style.top = `${r.bottom + 8}px`;
+  pop.style.left = `${Math.max(12, Math.min(r.right - 340, window.innerWidth - 352))}px`;
+});
+$('voip-pins-close').addEventListener('click', () => hide($('voip-pins-pop'), true));
+$('voip-pins-list').addEventListener('click', (e) => {
+  const j = e.target.closest('[data-pin-jump]');
+  if (j) { hide($('voip-pins-pop'), true); return jumpToMessage(Number(j.dataset.pinJump)); }
+  const u = e.target.closest('[data-pin-unpin]');
+  if (u) post({ cmd: 'voip.pin', channel: activeTextChannel, id: Number(u.dataset.pinUnpin), pin: false });
+});
+
+/* ---- Emoji Picker Popover ---- */
+
+$('voip-emoji-grid').innerHTML = EMOJI_PALETTE.map((em) => `<button type="button" class="dc-emoji-btn" data-em="${em}">${em}</button>`).join('');
+
+function openEmojiPop(anchor, target) {
+  const pop = $('voip-emoji-pop');
+  const wasSame = !pop.classList.contains('hide') && voipEmojiTarget && voipEmojiTarget.kind === target.kind && voipEmojiTarget.id === target.id;
+  closeAllVoipPopovers();
+  if (wasSame) return;
+  voipEmojiTarget = target;
+  hide(pop, false);
+  const r = anchor.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  const top = r.top - pr.height - 8 > 8 ? r.top - pr.height - 8 : Math.min(r.bottom + 8, window.innerHeight - pr.height - 8);
+  const left = Math.max(10, Math.min(r.right - pr.width, window.innerWidth - pr.width - 10));
+  pop.style.top = `${top}px`;
+  pop.style.left = `${left}px`;
+}
+
+$('voip-emoji-btn').addEventListener('click', (e) => {
+  e.stopPropagation();
+  openEmojiPop($('voip-emoji-btn'), { kind: 'composer' });
+});
+
+$('voip-emoji-grid').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-em]');
+  if (!b || !voipEmojiTarget) return;
+  const em = b.dataset.em;
+  if (voipEmojiTarget.kind === 'composer') {
+    const inp = $('voip-text');
+    const pos = inp.selectionStart ?? inp.value.length;
+    inp.value = inp.value.slice(0, pos) + em + inp.value.slice(inp.selectionEnd ?? pos);
+    inp.focus();
+    inp.setSelectionRange(pos + em.length, pos + em.length);
+  } else if (voipEmojiTarget.kind === 'react') {
+    post({ cmd: 'voip.react', channel: voipEmojiTarget.channel, id: voipEmojiTarget.id, emoji: em });
+  }
+  hide($('voip-emoji-pop'), true);
+});
+
+/* ---- Audio Device Quick Popover (User Dock chevrons) ---- */
+
+function renderDevPop() {
+  if (!voipState || !voipDevKind) return;
+  const isIn = voipDevKind === 'input';
+  $('voip-dev-title').textContent = isIn ? 'Input Device' : 'Output Device';
+  $('voip-dev-vol-label').textContent = isIn ? 'Input Volume' : 'Output Volume';
+  const cur = isIn ? (voipState.inputDevice || '') : (voipState.outputDevice || '');
+  const list = isIn ? (voipState.inputDevices || []) : (voipState.outputDevices || []);
+  const items = [{ value: '', label: 'System default' }, ...list.map((n) => ({ value: n, label: n }))];
+  setHtml($('voip-dev-list'), items.map((d) => `
+    <button type="button" class="dc-dev-item${d.value === cur ? ' on' : ''}" data-pick-dev="${esc(d.value)}">
+      <span class="dc-dev-item-name">${esc(d.label)}</span>
+      ${d.value === cur ? '<span class="dc-check">✓</span>' : ''}
+    </button>`).join(''));
+  const volSlider = $('voip-dev-vol');
+  volSlider.max = isIn ? '400' : '200';
+  const val = Math.round((isIn ? vs.inputGain : vs.outputGain) * 100);
+  volSlider.value = val;
+  $('voip-dev-vol-val').textContent = `${val}%`;
+}
+
+function openDevPop(kind, anchor) {
+  const pop = $('voip-dev-pop');
+  const wasSame = !pop.classList.contains('hide') && voipDevKind === kind;
+  closeAllVoipPopovers();
+  if (wasSame) return;
+  voipDevKind = kind;
+  post({ cmd: 'voip.devices' });
+  renderDevPop();
+  hide(pop, false);
+  const r = anchor.getBoundingClientRect();
+  const pr = pop.getBoundingClientRect();
+  pop.style.top = `${Math.max(10, r.top - pr.height - 10)}px`;
+  pop.style.left = `${Math.max(10, Math.min(r.left - 40, window.innerWidth - pr.width - 10))}px`;
+}
+
+$('voip-mic-menu-btn').addEventListener('click', (e) => { e.stopPropagation(); openDevPop('input', $('voip-mic-menu-btn')); });
+$('voip-spk-menu-btn').addEventListener('click', (e) => { e.stopPropagation(); openDevPop('output', $('voip-spk-menu-btn')); });
+$('voip-dev-refresh').addEventListener('click', () => post({ cmd: 'voip.devices' }));
+$('voip-dev-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-pick-dev]');
+  if (!b || !voipDevKind) return;
+  if (voipDevKind === 'input') post({ cmd: 'voip.setDevices', input: b.dataset.pickDev });
+  else post({ cmd: 'voip.setDevices', output: b.dataset.pickDev });
+  hide($('voip-dev-pop'), true);
+});
+$('voip-dev-vol').addEventListener('input', () => {
+  const val = Number($('voip-dev-vol').value);
+  $('voip-dev-vol-val').textContent = `${val}%`;
+  if (voipDevKind === 'input') vs.inputGain = val / 100;
+  else vs.outputGain = val / 100;
+  vsSave();
+});
+$('voip-dev-open-vs').addEventListener('click', () => {
+  hide($('voip-dev-pop'), true);
+  vsRender();
+  hide($('vs-modal'), false);
+});
+
+/* ---- Search Across Channels ---- */
+
+function renderSearchResults() {
+  if (!voipState) return;
+  const q = voipSearchQuery.trim().toLowerCase();
+  const chMap = new Map(textChannels(voipState).map((c) => [c.id, c.name]));
+  const hits = voipState.chat.filter((m) => !m.system && (
+    (m.text && m.text.toLowerCase().includes(q))
+    || (m.name && m.name.toLowerCase().includes(q))
+    || (m.file && m.file.name && m.file.name.toLowerCase().includes(q))
+  )).reverse();
+  $('voip-search-count').textContent = `${hits.length} Result${hits.length === 1 ? '' : 's'}`;
+  const hiRe = new RegExp(`(${esc(voipSearchQuery.trim()).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
+  setHtml($('voip-search-results'), hits.length ? hits.map((m) => {
+    const chName = chMap.get(m.channel || 1) || 'general';
+    const raw = m.text || (m.file ? `Attachment: ${m.file.name}` : '');
+    const snippet = esc(raw).replace(hiRe, '<mark>$1</mark>');
+    return `
+      <button type="button" class="dc-search-item" data-srch-msg="${m.id}" data-srch-ch="${m.channel || 1}">
+        <span class="dc-search-meta"><b>${esc(m.name)}</b><span>#${esc(chName)}</span><span>${time(m.ts)}</span></span>
+        <span class="dc-search-text">${snippet}</span>
+      </button>`;
+  }).join('') : '<div class="empty small">No matching messages found.</div>');
+}
+
+$('voip-search').addEventListener('input', () => {
+  voipSearchQuery = $('voip-search').value;
+  hide($('voip-search-clear'), !voipSearchQuery);
+  if (voipState) renderVoip(voipState);
+});
+$('voip-search-clear').addEventListener('click', () => {
+  voipSearchQuery = '';
+  $('voip-search').value = '';
+  hide($('voip-search-clear'), true);
+  if (voipState) renderVoip(voipState);
+});
+$('voip-search-close').addEventListener('click', () => $('voip-search-clear').click());
+$('voip-search-results').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-srch-msg]');
+  if (b) jumpToMessage(Number(b.dataset.srchMsg), Number(b.dataset.srchCh));
+});
+
+// Close floating popovers on outside click / Escape
+document.addEventListener('mousedown', (e) => {
+  if (!e.target.closest('#voip-guild-menu, #voip-guild-btn')) {
+    hide($('voip-guild-menu'), true);
+    $('voip-guild-btn').classList.remove('open');
+  }
+  if (!e.target.closest('#voip-pins-pop, #voip-hdr-pins')) hide($('voip-pins-pop'), true);
+  if (!e.target.closest('#voip-emoji-pop, #voip-emoji-btn, [data-react-pick]')) hide($('voip-emoji-pop'), true);
+  if (!e.target.closest('#voip-dev-pop, #voip-mic-menu-btn, #voip-spk-menu-btn')) hide($('voip-dev-pop'), true);
+});
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') {
+    closeAllVoipPopovers();
+    ['voip-invite-modal', 'voip-tc-modal', 'voip-vc-modal', 'voip-rename-modal', 'voip-lightbox'].forEach((id) => hide($(id), true));
   }
 });
 
@@ -1633,8 +2554,10 @@ function voipLive(msg) {
   if (msg.level != null) showLevel(msg.level, msg.talking);
   const speaking = new Set(liveSpeaking(voipState && { me: msg.me }));
   document.querySelectorAll('#page-voip [data-member]').forEach((el) => {
-    el.querySelector('.avatar').classList.toggle('speaking', speaking.has(Number(el.dataset.member)));
+    const av = el.classList.contains('avatar') ? el : el.querySelector('.avatar');
+    if (av) av.classList.toggle('speaking', speaking.has(Number(el.dataset.member)));
   });
+  $('voip-me-avatar').classList.toggle('speaking', speaking.has(msg.me));
 }
 
 /* ------------------------------------------------------- voice settings */
@@ -1675,7 +2598,9 @@ $('vs-ns').addEventListener('change', () => { vs.noiseSuppression = $('vs-ns').c
 $('vs-ec').addEventListener('change', () => { vs.echoCancellation = $('vs-ec').checked; vsSave(); });
 $('vs-sounds').addEventListener('change', () => { vs.sounds = $('vs-sounds').checked; vsSave(); if (vs.sounds) tones(SOUND_JOIN); });
 $('vs-thresh').addEventListener('input', () => { vs.thresholdDb = Number($('vs-thresh').value); vsSave(); });
-$('vs-open').addEventListener('click', () => { vsRender(); hide($('vs-modal'), false); });
+$('vs-in-dev').addEventListener('change', () => post({ cmd: 'voip.setDevices', input: $('vs-in-dev').value }));
+$('vs-out-dev').addEventListener('change', () => post({ cmd: 'voip.setDevices', output: $('vs-out-dev').value }));
+$('vs-open').addEventListener('click', () => { post({ cmd: 'voip.devices' }); vsRender(); hide($('vs-modal'), false); });
 $('vs-close').addEventListener('click', () => hide($('vs-modal'), true));
 $('vs-modal').addEventListener('mousedown', (e) => { if (e.target === $('vs-modal')) hide($('vs-modal'), true); });
 window.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide($('vs-modal'), true); });
@@ -1756,14 +2681,9 @@ function attachmentHtml(f, v) {
 }
 
 $('voip-attach').addEventListener('click', () => {
-  post({ cmd: 'voip.attach', text: $('voip-text').value.trim() });
+  post({ cmd: 'voip.attach', channel: activeTextChannel, text: $('voip-text').value.trim(), replyTo: voipReplyTo ? voipReplyTo.id : null });
   $('voip-text').value = '';
-});
-$('voip-chat').addEventListener('click', (e) => {
-  const dl = e.target.closest('[data-dl]');
-  if (dl) post({ cmd: 'voip.download', aid: Number(dl.dataset.dl) });
-  const sh = e.target.closest('[data-show]');
-  if (sh) post({ cmd: 'voip.reveal', aid: Number(sh.dataset.show) });
+  clearReply();
 });
 
 /* -------------------------------------------------------- screen share */
@@ -2470,6 +3390,7 @@ document.getElementById('page-voip').addEventListener('click', (e) => {
   if (!w) return;
   const id = Number(w.dataset.watch);
   const on = !(voipState && (voipState.watching || []).includes(id));
+  if (on) voipCenterView = 'stage';
   post({ cmd: 'voip.watch', id, on });
 });
 
@@ -2578,7 +3499,7 @@ function applySavedVolumes(v) {
 }
 
 const menu = $('ctxmenu');
-function closeMenu() { hide(menu, true); }
+function closeMenu() { hide(menu, true); menu.classList.remove('dc-dark'); }
 
 function openMenu(m, x, y) {
   const v = voipState;
@@ -2594,7 +3515,7 @@ function openMenu(m, x, y) {
       </div>
       <label class="ctx-item"><input type="checkbox" id="ctx-mute" ${s.muted ? 'checked' : ''}> Mute for me</label>`);
   } else {
-    parts.push('<div class="ctx-note">That\'s you. Use Mute and Deafen in the voice panel.</div>');
+    parts.push('<div class="ctx-note">That\'s you. Use Mute and Deafen in the bottom-left dock.</div>');
   }
   const chans = v.channels || [];
   if (v.isHost && chans.length > 1) {
@@ -2611,6 +3532,7 @@ function openMenu(m, x, y) {
   menu.innerHTML = parts.join('');
   menu.dataset.member = m.id;
   menu.dataset.name = m.name;
+  menu.classList.add('dc-dark');
   hide(menu, false);
   const r = menu.getBoundingClientRect();
   menu.style.left = `${Math.min(x, window.innerWidth - r.width - 8)}px`;
@@ -2965,12 +3887,17 @@ window.onHost = (msg) => {
       const hub = msg.hub || HUB_OFF;
       show($('hub-badge'), hub.st === 'live' || hub.invites.length > 0);
       // In a room and a hub: one press sends the room to everyone in it.
-      hide($('voip-invite-hub'), !(hub.st === 'live' && msg.voip.st === 'live' && msg.voip.code));
+      const canHubInvite = hub.st === 'live' && msg.voip.st === 'live' && msg.voip.code;
+      hide($('voip-invite-hub'), !canHubInvite);
+      hide($('voip-dd-hub'), !canHubInvite);
       document.documentElement.classList.toggle('live', filesLive || portsLive || voipLiveNow || mountsLive || hub.st === 'live');
       break;
     }
     case 'voipLive':
       voipLive(msg);
+      break;
+    case 'voipTyping':
+      onVoipTyping(msg);
       break;
     case 'overlayConfig':
       onOverlayConfig(msg);
@@ -3172,22 +4099,160 @@ $('ov-open').addEventListener('click', () => post({ cmd: 'overlay.open' }));
 $('ov-reset').addEventListener('click', () => post({ cmd: 'overlay.reset' }));
 onOverlayConfig(ov);
 
+var demoState = null;
+var demoNextMsgId = 20;
+var demoNextTcId = 10;
+var demoNextVcId = 10;
+
 function demo(msg) {
+  if (!msg) return;
   // Settings work in the browser preview too.
-  if (msg && msg.cmd === 'overlay.config') {
+  if (msg.cmd === 'overlay.config') {
     ov = { ...ov, config: { ...ov.config, ...msg.config } };
     onOverlayConfig(ov);
-  } else if (msg && msg.cmd === 'overlay.pin') {
+    return;
+  }
+  if (msg.cmd === 'overlay.pin') {
     ov = { ...ov, pinned: ov.pinned === msg.id ? null : msg.id };
     onOverlayConfig(ov);
+    return;
   }
+  if (!demoState || !demoState.voip) return;
+  const v = demoState.voip;
+  const me = v.members.find((m) => m.id === v.me);
+  const ts = Math.floor(Date.now() / 1000);
+  switch (msg.cmd) {
+    case 'voip.selectTextChannel':
+      v.activeTextChannel = msg.channel || 1;
+      return;
+    case 'voip.chat': {
+      const ch = msg.channel || 1;
+      const ref = msg.replyTo ? v.chat.find((m) => m.id === msg.replyTo) : null;
+      v.chat.push({
+        id: demoNextMsgId++,
+        channel: ch,
+        from: v.me,
+        name: v.name,
+        text: msg.text,
+        ts,
+        replyTo: ref ? ref.id : null,
+        replyAuthor: ref ? ref.name : null,
+        replyText: ref ? (ref.text || (ref.file ? `Attachment: ${ref.file.name}` : '')) : null,
+        reactions: {},
+        pinned: false,
+        edited: false,
+      });
+      break;
+    }
+    case 'voip.edit': {
+      const m = v.chat.find((x) => x.id === msg.id);
+      if (m && m.from === v.me && msg.text) { m.text = msg.text; m.edited = true; }
+      break;
+    }
+    case 'voip.delete':
+      v.chat = v.chat.filter((x) => x.id !== msg.id);
+      break;
+    case 'voip.react': {
+      const m = v.chat.find((x) => x.id === msg.id);
+      if (m && msg.emoji) {
+        m.reactions = m.reactions || {};
+        const arr = m.reactions[msg.emoji] || [];
+        const i = arr.indexOf(v.me);
+        if (i >= 0) arr.splice(i, 1); else arr.push(v.me);
+        if (arr.length) m.reactions[msg.emoji] = arr; else delete m.reactions[msg.emoji];
+      }
+      break;
+    }
+    case 'voip.pin': {
+      const m = v.chat.find((x) => x.id === msg.id);
+      if (m) m.pinned = !!msg.pin;
+      break;
+    }
+    case 'voip.tchannels': {
+      const clean = (s) => String(s || '').trim().toLowerCase().replace(/[^a-z0-9_-]+/g, '-').replace(/^-|-$/g, '') || 'channel';
+      if (msg.action === 'add' && v.textChannels.length < 12) {
+        const id = demoNextTcId++;
+        v.textChannels.push({ id, name: clean(msg.name), topic: (msg.topic || '').trim() });
+        activeTextChannel = id;
+      } else if (msg.action === 'edit') {
+        const c = v.textChannels.find((x) => x.id === msg.channel);
+        if (c) { c.name = clean(msg.name); c.topic = (msg.topic || '').trim(); }
+      } else if (msg.action === 'remove' && msg.channel !== 1) {
+        v.textChannels = v.textChannels.filter((x) => x.id !== msg.channel);
+        v.chat = v.chat.filter((m) => (m.channel || 1) !== msg.channel);
+      }
+      break;
+    }
+    case 'voip.channels': {
+      if (msg.action === 'add' && v.channels.length < 8) {
+        v.channels.push({ id: demoNextVcId++, name: String(msg.name || 'Voice').trim() });
+      } else if (msg.action === 'rename') {
+        const c = v.channels.find((x) => x.id === msg.channel);
+        if (c && msg.name) c.name = String(msg.name).trim();
+      } else if (msg.action === 'remove' && msg.channel !== 1) {
+        v.channels = v.channels.filter((x) => x.id !== msg.channel);
+        v.members.forEach((m) => { if (m.channel === msg.channel) m.channel = 1; });
+        if (v.channel === msg.channel) v.channel = 1;
+      }
+      break;
+    }
+    case 'voip.renameRoom':
+      if (msg.name) v.room = String(msg.name).trim();
+      break;
+    case 'voip.voice':
+      v.inVoice = !!msg.on;
+      if (msg.on && msg.channel) v.channel = msg.channel;
+      if (me) { me.voice = v.inVoice; if (msg.channel) me.channel = msg.channel; }
+      break;
+    case 'voip.mute':
+      v.muted = !!msg.muted;
+      v.deaf = !!msg.deaf;
+      if (me) { me.muted = v.muted; me.deaf = v.deaf; }
+      break;
+    case 'voip.watch':
+      v.watching = Array.isArray(v.watching) ? v.watching : [];
+      if (msg.on) { if (!v.watching.includes(msg.id)) v.watching.push(msg.id); }
+      else v.watching = v.watching.filter((id) => id !== msg.id);
+      break;
+    case 'voip.setDevices':
+      if (msg.input !== undefined) v.inputDevice = msg.input || '';
+      if (msg.output !== undefined) v.outputDevice = msg.output || '';
+      v.devices = `${v.inputDevice || 'System default mic'} · ${v.outputDevice || 'System default speaker'}`;
+      break;
+    case 'voip.leave':
+      v.st = 'idle';
+      v.inVoice = false;
+      break;
+    case 'voip.host':
+      v.st = 'live';
+      v.mode = 'host';
+      v.room = msg.room || 'Hangout';
+      v.gen += 1;
+      break;
+    case 'voip.volume':
+      v.gains[msg.id] = msg.gain;
+      break;
+    case 'voip.mod': {
+      const target = v.members.find((m) => m.id === msg.id);
+      if (target) {
+        if (msg.action === 'mute') target.smuted = true;
+        if (msg.action === 'unmute') target.smuted = false;
+        if (msg.action === 'kick') v.members = v.members.filter((m) => m.id !== msg.id);
+      }
+      break;
+    }
+    default:
+      return;
+  }
+  window.onHost(demoState);
 }
 
 if (window.ipc) {
   post({ cmd: 'ready', origin: `${location.origin} secure=${window.isSecureContext} encoder=${!!window.VideoEncoder} capture=${!!(navigator.mediaDevices && navigator.mediaDevices.getDisplayMedia)}` });
 } else {
   const addr = 'tcomFwWCCcjS5nKNqAod034nWoJZW0LZqDhhC8U_dKdnDRYQ8uNGFpGQEuXk2pL9qR7vW3yZ8aB4cD6eF1gH5iJ0kLmN';
-  window.onHost({
+  const nowSec = Math.floor(Date.now() / 1000);
+  demoState = {
     type: 'state',
     status: { text: 'Sharing is live. Send the code to your friend.', kind: 'ok' },
     share: {
@@ -3216,11 +4281,16 @@ if (window.ipc) {
       log: [],
     },
     voip: {
-      st: 'live', mode: 'host', error: '', notice: '', room: 'Friday raid', name: 'Sam', me: 1,
-      code: `kitty:voip:50211:${addr}`, inVoice: true, muted: false, deaf: false, voiceError: '', media: 'ok',
-      devices: 'Headset Microphone · Headset Earphone', speaking: [2],
-      link: { path: 'unknown' },
-      gen: 1, isHost: true, roomNotice: '', sharing: null, watching: null,
+      st: 'live', mode: 'host', error: '', notice: '', room: 'Link share', name: 'Sam', me: 1,
+      code: `kitty:voip:50211:${addr}`, inVoice: true, muted: false, deaf: false, voiceError: '', media: 'ok', mediaError: '',
+      devices: 'Headset Microphone (HyperX) · Headset Earphone (HyperX)', speaking: [2],
+      inputDevice: 'Headset Microphone (HyperX)', outputDevice: 'Headset Earphone (HyperX)',
+      inputDevices: ['Headset Microphone (HyperX)', 'USB Condenser Mic', 'Webcam Microphone'],
+      outputDevices: ['Headset Earphone (HyperX)', 'Desk Speakers (Realtek)', 'HDMI Monitor Audio'],
+      link: { path: 'direct', rtt: 19, checkedAgo: 4 },
+      mediaLink: { path: 'direct', rtt: 18, checkedAgo: 4 },
+      gen: 1, isHost: true, roomNotice: '', sharing: null, watching: [],
+      activeTextChannel: 1,
       uploads: [{ tid: 4, name: 'clip.mp4', sent: 31457280, size: 52428800, error: null }],
       downloads: { 7: { st: 'downloading', got: 5242880, size: 12582912, error: '' } },
       previews: [], gains: { 3: 0.6 },
@@ -3231,15 +4301,22 @@ if (window.ipc) {
         { id: 4, name: 'Priya', host: false, voice: true, muted: false, deaf: false, smuted: false, path: 'direct', rtt: 31, screen: null, channel: 5 },
         { id: 5, name: 'Kit', host: false, voice: false, muted: false, deaf: false, smuted: false, path: 'relay', rtt: 64, screen: null, channel: 1 },
       ],
+      textChannels: [
+        { id: 1, name: 'general', topic: 'Hangout chat & file drops over official TailCat TCP' },
+        { id: 2, name: 'minecraft', topic: 'SMP coords, seeds & modpacks' },
+        { id: 3, name: 'temp', topic: '' },
+        { id: 4, name: 'a', topic: '' },
+      ],
       channels: [{ id: 1, name: 'General' }, { id: 5, name: 'Raid team' }], channel: 1, shareVolume: {}, shareMuted: [],
       chat: [
-        { system: true, text: 'Alex Rivera joined the room', ts: 1794443000 },
-        { from: 2, name: 'Alex Rivera', text: 'yo, server is up?', ts: 1794443030 },
-        { from: 1, name: 'Sam', text: 'yep, here are the mods', ts: 1794443060, file: { aid: 7, name: 'modpack-1.2.zip', size: 12582912, image: false } },
-        { system: true, text: 'Alex Rivera started sharing their screen', ts: 1794443075 },
-        { system: true, text: 'Sam muted Jo for everyone', ts: 1794443090 },
+        { id: 1, channel: 1, system: true, text: 'Alex Rivera joined the room', ts: nowSec - 420 },
+        { id: 2, channel: 1, from: 2, name: 'Alex Rivera', text: 'yo @Sam, is the **SMP server** up? Grabbing `modpack-1.2.zip` now!', ts: nowSec - 360, reactions: { '🔥': [1, 2], '👍': [1, 4] }, pinned: false, edited: false },
+        { id: 3, channel: 1, from: 1, name: 'Sam', text: 'yep! Dropping the pack right here over official TailCat TCP — voice & screen share stay on low-latency UDP.', ts: nowSec - 300, replyTo: 2, replyAuthor: 'Alex Rivera', replyText: 'yo @Sam, is the **SMP server** up? Grabbing `modpack-1.2.zip` now!', file: { aid: 7, name: 'modpack-1.2.zip', size: 12582912, image: false }, reactions: { '❤️': [2, 3, 4], '🎉': [2] }, pinned: true, edited: false },
+        { id: 4, channel: 1, from: 1, name: 'Sam', text: 'Ping me once you load in, I pinned the pack above 📌', ts: nowSec - 280, reactions: {}, pinned: false, edited: true },
+        { id: 5, channel: 1, system: true, text: 'Alex Rivera started sharing their screen', ts: nowSec - 210 },
+        { id: 6, channel: 2, from: 4, name: 'Priya', text: 'Nether portal hub is at `X: -240, Z: 180` — bring *fire resistance*!', ts: nowSec - 190, reactions: { '🫡': [1, 2] }, pinned: true, edited: false },
       ],
-      log: [],
+      log: ['# [TCP] Official TailCat tunnel listening on 127.0.0.1:50211', '# [UDP] kc-voip --udp media tunnel ready on 127.0.0.1:50212'],
     },
     hostError: '', joinError: '',
     hub: {
@@ -3274,15 +4351,15 @@ if (window.ipc) {
         : null,
     },
     invitables: [
-      { what: 'voip', kind: 'voip', title: 'Hangout' },
+      { what: 'voip', kind: 'voip', title: 'Link share' },
       { what: 'share', kind: 'file', title: '3 files' },
       { what: 'host:3', kind: 'game', title: 'Minecraft: Java Edition \u00b7 port 25565' },
     ],
     connections: [
       { id: 'hub', section: 'Hub', title: 'Kit\'s hub', role: 'Hosting', link: null, via: 'official', dropLabel: 'Close',
         people: [{ name: 'Priya', path: 'direct', rtt: 18, drop: 'hub-member:2' }, { name: 'Sam', path: 'relay', rtt: 74, drop: 'hub-member:3' }] },
-      { id: 'voip', section: 'VOIP', title: 'Hangout', role: 'Hosting', link: null, via: 'voip', dropLabel: 'Leave',
-        people: [{ name: 'Priya', path: 'direct', rtt: 21, drop: 'voip-member:2' }] },
+      { id: 'voip', section: 'VOIP', title: 'Link share', role: 'Hosting', link: null, via: 'split', dropLabel: 'Leave',
+        people: [{ name: 'Alex Rivera', path: 'direct', rtt: 24, drop: 'voip-member:2' }] },
       { id: 'host:3', section: 'Game servers', title: 'Minecraft: Java Edition \u00b7 port 25565', role: 'Hosting', link: null, via: 'official', dropLabel: 'Stop',
         people: [{ name: 'Sam', path: 'relay', rtt: 80, drop: null }] },
       { id: 'join:12', section: 'Port Forward', title: 'Port 50200', role: 'Joined', host: 'Priya', link: { path: 'direct', rtt: 16, checkedAgo: 5 }, via: 'official', dropLabel: 'Disconnect', people: [] },
@@ -3329,6 +4406,9 @@ if (window.ipc) {
       { key: 4, st: 'live', error: '', lan: false, hostName: 'Sam', maps: [{ local: 7777, remote: 7777 }], link: { path: 'relay', rtt: 91, checkedAgo: 40 }, log: [] },
       { key: 7, st: 'unreachable', error: '', lan: false, hostName: null, maps: [{ local: 12345, remote: 12345 }], link: { path: 'unknown' }, log: ['# forwarding 127.0.0.1:12345 -> remote localhost:12345'] },
     ],
-  });
+  };
+  window.onHost(demoState);
   voipLive({ speaking: [2], me: 1, level: -24, talking: true });
+  const tabParam = new URLSearchParams(location.search).get('tab');
+  if (tabParam) page(tabParam);
 }

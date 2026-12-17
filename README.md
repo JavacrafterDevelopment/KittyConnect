@@ -166,22 +166,29 @@ each thing.
 TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
 
 **VOIP**
-- *Host a room* (you get a `kitty:voip:` code) or paste a code to *Join a room*.
+- *Host a room* (you get a single `kitty:voip:` code) or paste a code to *Join a room*.
   You show up under the name you picked when the app opened.
-- Each room has a text channel and a voice channel. **Join voice**, then
-  **Mute** or **Deafen** as needed. Voice is 48 kHz Opus at 64 kbit/s (what
-  Discord uses), with noise suppression (RNNoise), an 80 Hz high-pass, and
-  concealment of lost packets.
-- The **gear** in the voice panel: input volume (up to 400%), automatic input
-  sensitivity or a manual level with a live meter, noise suppression, and
-  output volume. Yours only, remembered on this PC. If someone keeps cutting
-  out, have them raise input volume or turn off automatic sensitivity and
-  drag the level left. Everyone in the room is listed with a
-  speaking light and how they're connected. Use headphones: there's no echo
-  cancellation.
+- Rooms use a Discord-style layout with collapsible **Text Channels** (`#general`
+  plus host-created channels with topics), **Voice Channels** showing who's in
+  each channel (and **LIVE** badges for active screen shares), a bottom-left
+  **Voice Connected + User Dock** card, a **Voice & Streams** stage view, and a
+  collapsible member list on the right (with a crown on the host).
+- **Text chat & file sharing** run over the **official TailCat TCP** tunnel:
+  replies with jump-to-message, emoji reactions, inline message editing and
+  deleting, pinned messages, typing indicators, cross-channel search, safe
+  markdown formatting (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
+  fenced code blocks, `@mentions`), and inline image previews with lightbox.
+- **Voice & screen share** stay on **UDP** (`kc-voip --udp`) so lost packets
+  never stall audio or video. **Join voice** by clicking any voice channel, then
+  **Mute** or **Deafen** as needed; click the chevron beside Mute or Deafen (or
+  open the **gear** for Voice Settings) to pick your microphone/output device,
+  input volume (up to 400%), automatic or manual sensitivity with a live meter,
+  noise suppression (RNNoise), and output volume. Voice is 48 kHz Opus at
+  64 kbit/s (what Discord uses), with an 80 Hz high-pass and packet-loss
+  concealment.
 - When the host ends the room, everyone sees it closed.
-- Everyone in a room needs Portside 0.6 or newer: voice and screen share
-  moved to UDP in 0.6, so older versions are told to update.
+- Everyone in a room needs Portside with the split TCP/UDP VOIP protocol
+  (protocol v5); older versions are told to update.
 - **Share screen**: pick a whole **screen** or one **window** (a game, a
   browser...). A window keeps streaming when other windows cover it; when it's
   minimized, Windows and macOS stop drawing it, so viewers keep the last
@@ -199,7 +206,7 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   2560×1440, with 1440p/1080p/720p/480p below it) and a frame rate (15, 30 or
   60; 30 by default) and a quality: **Text and detail** (about three times
   the bitrate, tuned for sharp edges, for code and documents), **Balanced**,
-  **Smooth motion** (games, video) or **Data saver**. Then **Go live**. Others press **Watch** on your name, and **Full screen** (or double-click
+  **Smooth motion** (games, video) or **Data saver**. Then **Go live**. Others press **Watch** (or **LIVE** in the sidebar), and **Full screen** (or double-click
   the picture; Esc to leave).
   Like Discord, it's encoded as H.264 on your GPU where available (VP8
   otherwise), at roughly 2.5 Mbit/s for 720p30 and 4.5 Mbit/s for 1080p30, with
@@ -213,13 +220,15 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   viewer doing best falls behind (your own connection, or the host's, which
   everyone shares) is the bitrate lowered, down to a fifth of the chosen
   quality, until it can keep up; the stats say so while it's lowered.
-- **Attach files** in chat with the paperclip, or drop them on the room (up to
-  100 MB each). Images up to 8 MB show inline; anything can be downloaded to
-  your Downloads folder. Attachments live only as long as the room.
+- **Attach files** in chat with the **+** button, or drop them on the room (up to
+  100 MB each), sent over the official TailCat TCP tunnel. Images up to 8 MB
+  show inline (click to open the lightbox); anything can be downloaded to your
+  Downloads folder. Attachments live only as long as the room.
 - **Right-click someone** for their volume (0–200%) and **Mute for me**. These
   only change what you hear, and are remembered by name.
-- The **host** can also **Mute for everyone** (their voice stops reaching anyone,
-  they're told, and the chat says so for everyone) and **Disconnect from room**.
+- The **host** can also add/edit/remove text and voice channels, rename the
+  room, **Mute for everyone** (their voice stops reaching anyone, they're told,
+  and the chat says so for everyone), and **Disconnect from room**.
 
 **Mounts**: share a folder that friends open like a drive.
 - *Share*: **Choose folder**, then tick **Let them add, change and delete files
@@ -288,26 +297,28 @@ share kills its code for good, and the next start gets a new one.
   post-quantum handshake) are embedded in the exe and unpacked to
   `data\bin\` on first use. Everything TCP runs the official one; whatever
   needs UDP runs the second:
-  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward and Mounts, so those get
-    TailCat's security updates by bumping one version. On Windows it's **the
-    official build**, pinned by SHA-256 twice: the release zip by
-    `tools\fetch-tailcat.ps1`, and the `tailcat.exe` inside it by `build.rs`
-    (`OFFICIAL_SHA256` in `src\tailcat.rs`), so a build can't embed anything
-    else. TailCat publishes no macOS build, so on a
-    Mac it's built from TailCat's source at the same version, with the official
-    build tags and flags, the way Homebrew builds it
+  - **TailCat 0.8.0** itself, for the Hub, File Share, Port Forward, Mounts, and
+    VOIP text chat, channels, presence and file attachments, so all TCP traffic
+    runs through the official binary and gets TailCat's security updates by
+    bumping one version. On Windows it's **the official build**, pinned by
+    SHA-256 twice: the release zip by `tools\fetch-tailcat.ps1`, and the
+    `tailcat.exe` inside it by `build.rs` (`OFFICIAL_SHA256` in
+    `src\tailcat.rs`), so a build can't embed anything else. TailCat publishes
+    no macOS build, so on a Mac it's built from TailCat's source at the same
+    version, with the official build tags and flags, the way Homebrew builds it
     (`tools/build-tailcat-macos.sh`).
-  - **`kc-voip`**, the UDP copy, for VOIP rooms and game sessions. It's built from `voip-helper\` on the
-    TailCat *library*, the same version 0.8.0, and takes the same `serve` and
-    `forward` commands. The difference is that it carries UDP as well as TCP
-    on the port, which voice, screen share and games' UDP need; the official
-    command line only forwards TCP. It's built with the same Go build tags as
+  - **`kc-voip`**, the UDP helper, for VOIP voice/screen share (`--udp`,
+    admitting UDP only) and Game API multiplayer sessions (UDP + TCP). It's
+    built from `voip-helper\` on the TailCat *library*, the same version 0.8.0,
+    and takes the same `serve` and `forward` commands. The official command line
+    only forwards TCP; `kc-voip` carries the UDP flows that low-latency voice,
+    screen share and games need. It's built with the same Go build tags as
     the official binaries, listens only on `127.0.0.1`, always uses a new key,
     the WireGuard pre-shared key and TailCat's hybrid post-quantum
     (ML-KEM-768) handshake, and has no other options. It joins only room and
     game codes that use the hybrid handshake, so a code from an older
     Portside is refused with a note to update. When the
-    official tailcat can serve UDP itself, rooms can go back to it and
+    official tailcat can serve UDP itself, voice/screen share can move to it and
     `voip-helper\` can be deleted.
   - Before each run, the unpacked file is checked to be exactly the one
     embedded (other versions' `kc-voip` copies are deleted at start).
@@ -412,18 +423,26 @@ runtime into a `WebView2\` folder beside the exe.
   only that port with `tailcat serve`. The receiver forwards a local port to it
   and requests files by id. Only files you added can be fetched. Received names
   are cleaned so they can't escape the save folder.
-- **VOIP**: the host runs a room server on `127.0.0.1`, TCP and UDP on the
-  same port, exposed with `kc-voip serve`; members connect through
-  `kc-voip forward`, and the host over loopback.
-  - **TCP** carries names, chat, the member list, host controls and the
-    30-second check on one connection, and attachments on a second one, so a
-    download never queues in front of a chat message.
-  - **UDP** carries voice and screen video, inside the same WireGuard tunnel.
-    TCP delivers in order, so one lost packet holds up everything behind it
-    until it's resent; over UDP a lost packet costs only itself. There is no
-    TCP fallback for voice or video: the UDP goes through the same tunnel as
-    the TCP, so when the room's chat works, so does this. If it doesn't
-    connect, the voice panel says so, and chat keeps working.
+- **VOIP**: the host splits TCP and UDP onto two dedicated tunnels while
+  sharing a single `kitty:voip:` room code:
+  - **TCP (official TailCat)** — the host listens on `127.0.0.1` and `::1`,
+    exposed with the official `tailcat serve --hybrid --psk=true <port>`, and
+    members connect via `tailcat forward` (the host over loopback). One TCP
+    connection carries names, text channels, chat messages (replies, reactions,
+    edits, deletes, pins, typing indicators), presence, voice channel state,
+    host controls and the 30-second health check; a second TCP connection
+    carries file attachments so downloads never queue behind chat.
+  - **UDP (`kc-voip --udp`)** — the host binds a separate UDP socket on
+    `127.0.0.1`, exposed with `kc-voip serve --udp <udp_port>` (which admits
+    UDP only). Its hybrid address is announced to authenticated members inside
+    the encrypted official TailCat TCP tunnel (`welcome["media"]` and
+    `{"t":"media"}`), and joiners automatically start
+    `kc-voip forward --udp`. UDP carries voice, screen video, screen share
+    audio, NACKs and bitrate reports. TCP delivers in order, so one lost packet
+    holds up everything behind it until it's resent; over UDP a lost packet
+    costs only itself. There is no TCP fallback for voice or video; if the UDP
+    tunnel fails or reconnects, the voice dock says so while text chat and file
+    sharing over official TailCat keep working.
   - Each member registers their UDP socket with the room using a key from
     their welcome message, and keeps it registered every 5 seconds (which also
     keeps the tunnel's UDP flow open). The room ignores UDP from anywhere else.

@@ -377,9 +377,14 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
         let name = a.host.name.clone();
         a.host.voip.host(&r, &name, &a.host.proxy.clone());
     });
-    d.wait("the room to open", 60, |a| a.host.voip.json()["st"] == "live" && a.host.voip.json()["code"].is_string())?;
+    d.wait("the room to open", 60, |a| {
+        a.host.voip.json()["st"] == "live" && a.host.voip.json()["code"].is_string() && a.host.voip.test_media_addr().is_some()
+    })?;
     let room_code = d.on(|a| a.host.voip.json()["code"].as_str().unwrap_or_default().to_string());
     codes.insert("room".into(), json!(room_code));
+    if let Some(maddr) = d.on(|a| a.host.voip.test_media_addr()) {
+        codes.insert("roomMedia".into(), json!(maddr));
+    }
 
     // The room's code goes to the friend through the hub, and they join from the invite.
     let rc = room_code.clone();
@@ -397,13 +402,16 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     d.wait("the friend to join the room", 90, |a| {
         a.friend.voip.json()["st"] == "live" && a.host.voip.json()["members"].as_array().is_some_and(|m| m.len() == 2)
     })?;
+    d.wait("the friend's UDP media tunnel to register", 60, |a| {
+        a.friend.voip.json()["media"] == "ok" && a.host.voip.json()["media"] == "ok"
+    })?;
     results.insert("room_via_hub_invite".into(), json!("friend joined the room from the hub invite"));
 
-    // Chat, both ways.
+    // Chat, both ways (over official TailCat TCP).
     let (cf, ch) = (chat_f.clone(), chat_h.clone());
     d.on(move |a| {
-        a.friend.voip.chat(&cf);
-        a.host.voip.chat(&ch);
+        a.friend.voip.chat(voip::server::TEXT_GENERAL, &cf, None);
+        a.host.voip.chat(voip::server::TEXT_GENERAL, &ch, None);
     });
     let (cf, ch) = (chat_f.clone(), chat_h.clone());
     d.wait("chat both ways", 30, move |a| {
@@ -467,13 +475,13 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     }
     results.insert("share_audio".into(), json!("50 packets of the share's sound over UDP (checked in the capture)"));
 
-    // An attachment in chat, from the friend.
+    // An attachment in chat, from the friend (over official TailCat TCP).
     let attach_file = work.join(format!("{attach}.txt"));
     std::fs::write(&attach_file, attach.repeat(4000)).map_err(|e| e.to_string())?;
     let af = attach_file.clone();
     d.on(move |a| {
         let p = a.friend.proxy.clone();
-        a.friend.voip.attach(vec![af], String::new(), &p);
+        a.friend.voip.attach(vec![af], voip::server::TEXT_GENERAL, String::new(), None, &p);
     });
     let an = format!("{attach}.txt");
     d.wait("the attachment to reach the room", 60, move |a| {

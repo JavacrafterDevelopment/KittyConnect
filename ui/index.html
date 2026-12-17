@@ -506,144 +506,314 @@
 
       <!-- ---------------------------------------------------------------- voip -->
       <section id="page-voip" class="page">
-        <div class="column wide">
+        <!-- Before joining: host or join. Your name is the one picked when the app opened. -->
+        <div class="column wide" id="voip-lobby">
           <div class="lib-head">
             <h1 class="page-title">VOIP</h1>
           </div>
-          <p class="lib-note">A temporary room for you and your friends: a text channel and a voice
-            channel. Names, messages and voice only travel inside the encrypted <b>TailCat</b>
-            tunnel, and nothing is kept once the room ends. Use headphones in voice, so your mic
-            doesn't pick up the call.</p>
-
-          <!-- Before joining: host or join. Your name is the one picked when the app opened. -->
-          <div id="voip-lobby">
-            <div class="panes">
-              <div class="card pane">
-                <div class="card-head"><h3>Host a room</h3></div>
-                <label class="field-label" for="voip-room-name">Room name</label>
-                <input id="voip-room-name" class="input" maxlength="40" spellcheck="false" autocomplete="off" placeholder="Hangout">
-                <div class="actions">
-                  <button class="btn primary" id="voip-host">Create room</button>
-                  <span class="meta">You get a code to send your friends.</span>
-                </div>
-              </div>
-              <div class="card pane">
-                <div class="card-head"><h3>Join a room</h3></div>
-                <label class="field-label" for="voip-code">Paste the room code</label>
-                <div class="codein">
-                  <input id="voip-code" class="input mono" spellcheck="false" autocomplete="off" placeholder="kitty:voip:…">
-                  <button class="btn small" data-paste="voip-code">Paste</button>
-                </div>
-                <div class="actions">
-                  <button class="btn primary" id="voip-join">Join room</button>
-                </div>
+          <p class="lib-note">A private Discord-style room for you and your friends: text channels,
+            voice channels, screen sharing, and file sharing. Text chat and file attachments travel
+            over the <b>official TailCat (TCP)</b> tunnel; voice and screen sharing travel over
+            <b>kc-voip (UDP)</b> — both end-to-end encrypted with one room code, and nothing is kept
+            once the room ends.</p>
+          <div class="panes">
+            <div class="card pane">
+              <div class="card-head"><h3>Create a room</h3></div>
+              <label class="field-label" for="voip-room-name">Room name</label>
+              <input id="voip-room-name" class="input" maxlength="40" spellcheck="false" autocomplete="off" placeholder="Hangout">
+              <div class="actions">
+                <button class="btn primary" id="voip-host">Create room</button>
+                <span class="meta">You get one code to share with friends.</span>
               </div>
             </div>
-            <p class="err" id="voip-error"></p>
-            <p class="warn" id="voip-notice"></p>
+            <div class="card pane">
+              <div class="card-head"><h3>Join a room</h3></div>
+              <label class="field-label" for="voip-code">Paste the room code</label>
+              <div class="codein">
+                <input id="voip-code" class="input mono" spellcheck="false" autocomplete="off" placeholder="kitty:voip:…">
+                <button class="btn small" data-paste="voip-code">Paste</button>
+              </div>
+              <div class="actions">
+                <button class="btn primary" id="voip-join">Join room</button>
+              </div>
+            </div>
           </div>
+          <p class="err" id="voip-error"></p>
+          <p class="warn" id="voip-notice"></p>
+        </div>
 
-          <!-- In a room. -->
-          <div id="voip-room" class="hide">
-            <div class="card roombar">
-              <div class="roombar-head">
-                <span class="room-title" id="voip-room-title"></span>
-                <span class="pill" id="voip-pill"><span class="dot"></span><span class="pill-text"></span></span>
-                <span id="voip-link"></span>
-                <span class="grow"></span>
-                <button class="btn small danger" id="voip-leave">Leave room</button>
-              </div>
-              <div class="roomcode" id="voip-codebox">
-                <code class="code" id="voip-room-code"></code>
-                <button class="btn small primary" data-copy="voip-room-code" data-code="1">Copy code</button>
-                <button class="btn small hide" id="voip-invite-hub" title="Send this room to everyone in your hub, inside its encrypted tunnel. They join with one press.">Invite hub</button>
+        <!-- In a room: Discord 3-column layout (channels + dock | chat/stage | members). -->
+        <div id="voip-room" class="dc-app hide">
+          <!-- Left Sidebar: Room header, Text & Voice Channels, bottom-left Voice Connected + User Dock -->
+          <aside class="dc-sidebar">
+            <div class="dc-guild-head">
+              <button type="button" class="dc-guild-btn" id="voip-guild-btn" title="Room menu">
+                <span class="dc-guild-name" id="voip-room-title">Room</span>
+                <svg class="dc-chev" width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+              </button>
+              <button type="button" class="dc-head-icon" id="voip-invite-btn" title="Invite & room connection info">
+                <svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                  <circle cx="8" cy="6.5" r="3.2" stroke="currentColor" stroke-width="1.6"/>
+                  <path d="M2.5 16.5c0-2.9 2.5-4.7 5.5-4.7s5.5 1.8 5.5 4.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                  <path d="M15.5 6.5v5M13 9h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/>
+                </svg>
+              </button>
+              <!-- Room dropdown menu -->
+              <div class="dc-dropdown hide" id="voip-guild-menu" role="menu">
+                <button type="button" class="dc-dd-item accent" data-guild-act="invite">Invite People / Room Code</button>
+                <button type="button" class="dc-dd-item hide" id="voip-dd-hub" data-guild-act="hub">Invite Hub</button>
+                <div class="dc-dd-sep" id="voip-dd-host-sep"></div>
+                <button type="button" class="dc-dd-item" data-guild-act="add-tc">Create Text Channel</button>
+                <button type="button" class="dc-dd-item" data-guild-act="add-vc">Create Voice Channel</button>
+                <button type="button" class="dc-dd-item" data-guild-act="rename">Rename Room</button>
+                <div class="dc-dd-sep"></div>
+                <button type="button" class="dc-dd-item" data-guild-act="info">Connection &amp; TailCat Log</button>
+                <button type="button" class="dc-dd-item danger" id="voip-dd-leave" data-guild-act="leave">Leave Room</button>
               </div>
             </div>
 
-            <div class="roomgrid">
-              <!-- Voice on the left (who's in it, the stream you watch), chat on the right. -->
-              <div class="voicecol">
-                <!-- The streams you're watching (up to four), side by side. -->
-                <div class="stages hide" id="voip-stage"></div>
+            <div class="dc-channels">
+              <div class="dc-conn-banner hide" id="voip-starting-banner">
+                <span class="dc-spinner"></span>
+                <span id="voip-starting-text">Connecting via TailCat…</span>
+              </div>
 
-                <div class="card voicecard">
-                  <div class="card-head">
-                    <h3>Voice</h3>
-                    <span class="row">
-                      <span class="meta" id="voip-voice-count"></span>
-                      <button class="iconbtn" id="vs-open" title="Voice settings">
-                        <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
-                          <path d="M13.2 8H15.0M2.8 8H1.0M10.6 12.5l.9 1.56M5.4 3.5l-.9-1.56M10.6 3.5l.9-1.56M5.4 12.5l-.9 1.56" stroke="currentColor" stroke-width="2.1" stroke-linecap="butt"/>
-                          <circle cx="8" cy="8" r="4.2" stroke="currentColor" stroke-width="2.4"/>
-                        </svg>
-                      </button>
+              <!-- Text Channels Category -->
+              <div class="dc-cat" id="voip-tc-cat">
+                <div class="dc-cat-head">
+                  <button type="button" class="dc-cat-toggle" data-cat-toggle="tc">
+                    <span class="dc-cat-label">Text Channels</span>
+                    <svg class="dc-cat-chev" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button type="button" class="dc-cat-add hide" id="voip-tc-add" title="Create Text Channel">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
+                <div class="dc-ch-list" id="voip-tchannels"></div>
+              </div>
+
+              <!-- Voice Channels Category -->
+              <div class="dc-cat" id="voip-vc-cat">
+                <div class="dc-cat-head">
+                  <button type="button" class="dc-cat-toggle" data-cat-toggle="vc">
+                    <span class="dc-cat-label">Voice Channels</span>
+                    <svg class="dc-cat-chev" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button type="button" class="dc-cat-add hide" id="voip-vc-add" title="Create Voice Channel">
+                    <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="M8 3v10M3 8h10" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
+                <div class="dc-ch-list" id="voip-vchannels"></div>
+              </div>
+            </div>
+
+            <!-- Bottom-Left Floating Card: Voice Connected + User Dock -->
+            <div class="dc-dock">
+              <div class="dc-voice-panel hide" id="voip-voice-panel">
+                <div class="dc-vp-top">
+                  <button type="button" class="dc-vp-status" id="voip-vp-info" title="View TCP & UDP connection details">
+                    <span class="dc-vp-state" id="voip-vp-state">
+                      <svg width="15" height="15" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                        <rect x="2" y="10" width="2.4" height="4" rx="1" fill="currentColor"/>
+                        <rect x="6.8" y="6.5" width="2.4" height="7.5" rx="1" fill="currentColor"/>
+                        <rect x="11.6" y="3" width="2.4" height="11" rx="1" fill="currentColor"/>
+                      </svg>
+                      <span id="voip-vp-label">Voice Connected</span>
                     </span>
+                    <span class="dc-vp-sub" id="voip-vc-sub">General / Room</span>
+                  </button>
+                  <div class="dc-vp-icons">
+                    <button type="button" class="dc-ico-btn" id="voip-ns-quick" title="Noise Suppression (RNNoise)">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 8v0M5 5.5v5M8 3v10M11 5.5v5M14 8v0" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/></svg>
+                    </button>
+                    <button type="button" class="dc-ico-btn danger" id="voip-voice-leave" title="Disconnect from voice">
+                      <svg width="17" height="17" viewBox="0 0 20 20" fill="none"><path d="M3.2 11.4c3.9-2.8 9.7-2.8 13.6 0l1.1 1.1c.4.4.4 1.1 0 1.5l-1.3 1.3c-.4.4-1 .5-1.5.2l-2.3-1.2a1 1 0 0 1-.5-.9v-1.2a10.4 10.4 0 0 0-4.6 0v1.2c0 .4-.2.7-.5.9l-2.3 1.2c-.5.3-1.1.2-1.5-.2L2.1 14a1.1 1.1 0 0 1 0-1.5l1.1-1.1z" fill="currentColor"/></svg>
+                    </button>
                   </div>
+                </div>
+                <div class="dc-vp-actions">
+                  <span class="dc-vp-sharewrap" id="ss-row">
+                    <button type="button" class="dc-vp-pill" id="ss-open" title="Share Your Screen (UDP)">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M8 8.8V5.2M6.2 6.8 8 5l1.8 1.8" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
+                  </span>
+                  <button type="button" class="dc-vp-pill active-live hide" id="ss-stop-dock" title="Stop Sharing Screen">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14M5.8 5.2l4.4 4.4M10.2 5.2 5.8 9.6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                  </button>
+                  <button type="button" class="dc-vp-pill" id="voip-stage-toggle" title="Open Voice &amp; Streams View">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="2" y="2.5" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="2.5" width="5" height="5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="2" y="9" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/><rect x="9" y="9" width="5" height="4.5" rx="1.2" stroke="currentColor" stroke-width="1.4"/></svg>
+                  </button>
+                  <button type="button" class="dc-vp-pill" id="voip-dock-invite" title="Invite Friends to Room">
+                    <svg width="16" height="16" viewBox="0 0 20 20" fill="none"><circle cx="8" cy="6.5" r="3" stroke="currentColor" stroke-width="1.6"/><path d="M2.5 16.5c0-2.8 2.4-4.5 5.5-4.5s5.5 1.7 5.5 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/><path d="M15.5 6.5v5M13 9h5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>
+                  </button>
+                </div>
+                <div class="dc-meter-strip" id="voip-meterrow" title="Live microphone level">
+                  <span class="dc-meter-bar" id="voip-meter"></span>
+                </div>
+              </div>
 
-                  <!-- The room's voice channels: join one, or (the host) add more. -->
-                  <div class="vchannels" id="voip-channels"></div>
-
-                  <!-- Everyone in your voice channel, a tile each; the ring lights up while they talk. -->
-                  <div class="tiles" id="voip-invoice"></div>
-
-                  <div class="callbar">
-                    <button class="btn primary" id="voip-voice-join">Join voice</button>
-                    <button class="btn toggle" id="voip-mute" title="Mute your microphone">Mute</button>
-                    <button class="btn toggle" id="voip-deaf" title="Mute everyone else, and your mic">Deafen</button>
-                    <span class="sharerow" id="ss-row">
-                      <button class="btn" id="ss-open" title="Pick a screen or window to share">
-                        <svg width="14" height="14" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-                        Share screen
-                      </button>
-                    </span>
-                    <button class="btn danger" id="voip-voice-leave">Leave voice</button>
+              <!-- User Dock Bar (always visible at bottom-left) -->
+              <div class="dc-user-bar">
+                <div class="dc-user-self" id="voip-me-card" title="Click to change name">
+                  <span class="dc-av-wrap">
+                    <span class="avatar dc-av" id="voip-me-avatar"></span>
+                    <span class="dc-status-dot online"></span>
+                  </span>
+                  <span class="dc-user-meta">
+                    <span class="dc-user-name" id="voip-me-name">You</span>
+                    <span class="dc-user-sub" id="voip-me-status">Online</span>
+                  </span>
+                </div>
+                <div class="dc-user-ctrls">
+                  <div class="dc-split-btn" id="voip-mute-wrap">
+                    <button type="button" class="dc-ctrl-btn" id="voip-mute" title="Mute microphone"></button>
+                    <button type="button" class="dc-ctrl-chev" id="voip-mic-menu-btn" title="Select input device">
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
                   </div>
-                  <div class="meterrow" id="voip-meterrow">
-                    <span class="meter"><span class="meter-bar" id="voip-meter"></span></span>
-                    <span class="meta" id="voip-devices"></span>
+                  <div class="dc-split-btn" id="voip-deaf-wrap">
+                    <button type="button" class="dc-ctrl-btn" id="voip-deaf" title="Deafen"></button>
+                    <button type="button" class="dc-ctrl-chev" id="voip-spk-menu-btn" title="Select output device">
+                      <svg width="10" height="10" viewBox="0 0 12 12" fill="none"><path d="M3 4.5 6 7.5 9 4.5" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    </button>
                   </div>
-                  <p class="warn" id="voip-voice-error"></p>
-                  <p class="warn" id="voip-media-state"></p>
-                  <p class="warn" id="voip-room-notice"></p>
+                  <button type="button" class="dc-ctrl-btn solo" id="vs-open" title="Voice Settings">
+                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                      <path d="M13.2 8H15.0M2.8 8H1.0M10.6 12.5l.9 1.56M5.4 3.5l-.9-1.56M10.6 3.5l.9-1.56M5.4 12.5l-.9 1.56" stroke="currentColor" stroke-width="2" stroke-linecap="butt"/>
+                      <circle cx="8" cy="8" r="3.9" stroke="currentColor" stroke-width="2.1"/>
+                    </svg>
+                  </button>
+                </div>
+              </div>
+            </div>
+          </aside>
 
-                  <div class="livebox hide" id="ss-live">
+          <!-- Center Main Area: Top Channel Header + Text Chat / Voice Stage -->
+          <div class="dc-main">
+            <header class="dc-header">
+              <div class="dc-hdr-left">
+                <span class="dc-hdr-hash" id="voip-hdr-icon">#</span>
+                <span class="dc-hdr-title" id="voip-ch-title">general</span>
+                <span class="dc-hdr-sep hide" id="voip-ch-sep"></span>
+                <span class="dc-hdr-topic" id="voip-ch-topic"></span>
+              </div>
+              <div class="dc-hdr-right">
+                <button type="button" class="dc-hdr-btn hide" id="voip-hdr-stage" title="Switch to Voice &amp; Streams">
+                  <svg width="17" height="17" viewBox="0 0 16 16" fill="none"><path d="M2.5 6h2.5l3.5-3v10l-3.5-3H2.5z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5M12.8 3.8a6 6 0 0 1 0 8.4" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+                  <span class="dc-hdr-badge hide" id="voip-hdr-live">LIVE</span>
+                </button>
+                <button type="button" class="dc-hdr-btn" id="voip-hdr-pins" title="Pinned Messages">
+                  <svg width="17" height="17" viewBox="0 0 16 16" fill="none"><path d="M6 1.8h4l-.6 4 2.6 2.4v1.3H4V8.2l2.6-2.4z" stroke="currentColor" stroke-width="1.45" stroke-linejoin="round"/><path d="M8 9.5v4.7" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+                  <span class="dc-pin-dot hide" id="voip-pin-dot"></span>
+                </button>
+                <button type="button" class="dc-hdr-btn on" id="voip-hdr-members" title="Toggle Member List">
+                  <svg width="18" height="18" viewBox="0 0 20 20" fill="none"><circle cx="7.5" cy="6.8" r="2.8" stroke="currentColor" stroke-width="1.55"/><path d="M2.5 16c0-2.6 2.2-4.2 5-4.2s5 1.6 5 4.2" stroke="currentColor" stroke-width="1.55" stroke-linecap="round"/><circle cx="13.5" cy="7.5" r="2.1" stroke="currentColor" stroke-width="1.45"/><path d="M13.5 11.7c2 0 3.7 1.2 4 3.3" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/></svg>
+                </button>
+                <div class="dc-search-box">
+                  <input type="text" id="voip-search" class="dc-search-input" placeholder="Search Room" autocomplete="off" spellcheck="false">
+                  <button type="button" class="dc-search-clear hide" id="voip-search-clear" title="Clear search">×</button>
+                  <svg class="dc-search-ico" width="14" height="14" viewBox="0 0 16 16" fill="none"><circle cx="7" cy="7" r="4.6" stroke="currentColor" stroke-width="1.5"/><path d="m10.6 10.6 3.2 3.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                </div>
+              </div>
+            </header>
+
+            <!-- Inline status banners (only visible when relevant) -->
+            <div class="dc-banners">
+              <div class="dc-banner warn hide" id="voip-room-notice"></div>
+              <div class="dc-banner warn hide" id="voip-voice-error"></div>
+              <div class="dc-banner warn hide" id="voip-media-state"></div>
+              <div class="dc-banner info hide" id="voip-watching-bar">
+                <span class="live-tag">LIVE</span>
+                <span id="voip-watching-text">Watching stream</span>
+                <span class="grow"></span>
+                <button type="button" class="dc-pill-btn" id="voip-return-stage">Return to Stream</button>
+              </div>
+            </div>
+
+            <div class="dc-center-wrap">
+              <!-- Voice & Streams Stage (kept mounted in DOM so active WebCodecs decoders never reset) -->
+              <div class="dc-stage-view dc-view-off" id="voip-stage-view">
+                <div class="dc-stage-scroll">
+                  <div class="stages hide" id="voip-stage"></div>
+
+                  <div class="livebox dc-livebox hide" id="ss-live">
                     <video id="ss-preview" muted autoplay playsinline></video>
                     <canvas id="ss-preview-canvas" class="hide"></canvas>
                     <div class="live-info">
                       <span class="live-tag">LIVE</span>
                       <span class="meta" id="ss-stats"></span>
+                      <span class="grow"></span>
+                      <button type="button" class="btn small danger" id="ss-stop">Stop sharing</button>
                     </div>
-                    <button class="btn small danger" id="ss-stop">Stop sharing</button>
                   </div>
-                  <p class="warn" id="ss-error"></p>
-                  <p class="warn" id="ss-notice"></p>
+                  <p class="warn dc-stage-warn" id="ss-error"></p>
+                  <p class="warn dc-stage-warn" id="ss-notice"></p>
 
-                  <span class="field-label">In the room</span>
-                  <div class="people" id="voip-members"></div>
+                  <div class="tiles dc-tiles" id="voip-invoice"></div>
                 </div>
-              </div>
 
-              <div class="card chatcard" id="voip-chatcard">
-                <div class="card-head">
-                  <h3># chat</h3>
-                  <span class="meta">Only people in this room see it</span>
-                </div>
-                <div class="chatlist" id="voip-chat"></div>
-                <div class="uploads" id="voip-uploads"></div>
-                <form class="chatform" id="voip-chatform">
-                  <button type="button" class="iconbtn attachbtn" id="voip-attach" title="Attach files (or drop them here)">
-                    <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M13.5 7.6 8.3 12.8a3.3 3.3 0 0 1-4.7-4.7l5.6-5.6a2.2 2.2 0 0 1 3.1 3.1L6.8 11.1a1.1 1.1 0 0 1-1.6-1.6l4.9-4.9" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                <!-- Floating Discord Call Controls Bar -->
+                <div class="dc-stage-bar">
+                  <button type="button" class="dc-call-btn green hide" id="voip-voice-join" title="Join Voice Channel">
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M2.5 6h2.5l3.5-3v10l-3.5-3H2.5z" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/><path d="M11 5.5a3.5 3.5 0 0 1 0 5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                    <span>Join Voice</span>
                   </button>
-                  <input id="voip-text" class="input" maxlength="2000" autocomplete="off" placeholder="Message #chat">
-                  <button class="btn primary" type="submit">Send</button>
-                </form>
+                  <button type="button" class="dc-call-circle" id="voip-stage-mute" title="Mute / Unmute"></button>
+                  <button type="button" class="dc-call-circle" id="voip-stage-deaf" title="Deafen / Undeafen"></button>
+                  <button type="button" class="dc-call-circle" id="voip-stage-share" title="Share Screen">
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.6" stroke="currentColor" stroke-width="1.45"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.45" stroke-linecap="round"/><path d="M8 8.8V5.2M6.2 6.8 8 5l1.8 1.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button type="button" class="dc-call-circle" id="voip-stage-chat" title="Open Text Channel">
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none"><path d="M2.5 3.2h11a1 1 0 0 1 1 1v6.8a1 1 0 0 1-1 1H6.2l-3 2.3V12H2.5a1 1 0 0 1-1-1V4.2a1 1 0 0 1 1-1z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>
+                  </button>
+                  <button type="button" class="dc-call-circle danger hide" id="voip-stage-leave" title="Disconnect">
+                    <svg width="19" height="19" viewBox="0 0 20 20" fill="none"><path d="M3.2 11.4c3.9-2.8 9.7-2.8 13.6 0l1.1 1.1c.4.4.4 1.1 0 1.5l-1.3 1.3c-.4.4-1 .5-1.5.2l-2.3-1.2a1 1 0 0 1-.5-.9v-1.2a10.4 10.4 0 0 0-4.6 0v1.2c0 .4-.2.7-.5.9l-2.3 1.2c-.5.3-1.1.2-1.5-.2L2.1 14a1.1 1.1 0 0 1 0-1.5l1.1-1.1z" fill="currentColor"/></svg>
+                  </button>
+                </div>
               </div>
 
-            </div>
-            <div class="card logcard">
-              <div class="logbox" data-log="voip"></div>
+              <!-- Text Channel Chat View -->
+              <div class="dc-chat-view" id="voip-chat-view">
+                <div class="dc-chatlist" id="voip-chat"></div>
+                <div class="uploads dc-uploads" id="voip-uploads"></div>
+                <div class="dc-reply-bar hide" id="voip-reply-bar">
+                  <span>Replying to <b id="voip-reply-who"></b></span>
+                  <span class="dc-reply-snippet" id="voip-reply-preview"></span>
+                  <span class="grow"></span>
+                  <button type="button" class="dc-reply-close" id="voip-reply-cancel" title="Cancel reply">×</button>
+                </div>
+                <div class="dc-composer-wrap">
+                  <form class="dc-composer" id="voip-chatform">
+                    <button type="button" class="dc-plus-btn" id="voip-attach" title="Upload files via official TailCat TCP (or drag &amp; drop)">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 3.2v9.6M3.2 8h9.6" stroke="currentColor" stroke-width="2" stroke-linecap="round"/></svg>
+                    </button>
+                    <input id="voip-text" class="dc-input" maxlength="2000" autocomplete="off" placeholder="Message #general">
+                    <button type="button" class="dc-comp-icon" id="voip-emoji-btn" title="Add emoji">
+                      <svg width="19" height="19" viewBox="0 0 20 20" fill="none"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.6"/><circle cx="7.4" cy="8.4" r="1.1" fill="currentColor"/><circle cx="12.6" cy="8.4" r="1.1" fill="currentColor"/><path d="M6.8 12.2c.8 1.5 2 2.2 3.2 2.2s2.4-.7 3.2-2.2" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+                    </button>
+                    <button type="submit" class="dc-send-btn" id="voip-send-btn" title="Send message">
+                      <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2.2 7.5 13.8 2.4 10.6 13.8 8 9.2 2.2 7.5z" fill="currentColor"/></svg>
+                    </button>
+                  </form>
+                  <div class="dc-typing" id="voip-typing"></div>
+                </div>
+              </div>
             </div>
           </div>
+
+          <!-- Right Sidebar: Collapsible Members List (or Search Results when searching) -->
+          <aside class="dc-members" id="voip-members-panel">
+            <div class="dc-members-scroll" id="voip-members"></div>
+          </aside>
+          <aside class="dc-members dc-search-panel hide" id="voip-search-panel">
+            <div class="dc-search-head">
+              <span id="voip-search-count">Search Results</span>
+              <button type="button" class="dc-ico-btn" id="voip-search-close" title="Close search">×</button>
+            </div>
+            <div class="dc-search-results" id="voip-search-results"></div>
+          </aside>
         </div>
       </section>
 
@@ -1045,6 +1215,20 @@
       </div>
 
       <div class="vs-row">
+        <div class="share-opts">
+          <label class="share-opt">
+            <span class="field-label">Input device</span>
+            <select class="input" id="vs-in-dev"><option value="">System default</option></select>
+          </label>
+          <label class="share-opt">
+            <span class="field-label">Output device</span>
+            <select class="input" id="vs-out-dev"><option value="">System default</option></select>
+          </label>
+        </div>
+        <span class="meta" id="voip-devices"></span>
+      </div>
+
+      <div class="vs-row">
         <div class="ctx-label"><span class="set-title">Input volume</span><span id="vs-in-val">100%</span></div>
         <input type="range" class="ctx-range" id="vs-in" min="0" max="400" step="5" value="100">
         <span class="set-desc">Turn this up if others say you're quiet or keep cutting out.</span>
@@ -1104,6 +1288,159 @@
       </div>
     </div>
   </div>
+
+  <!-- VOIP Invite & Room Connection Info Modal -->
+  <div class="modal dc-modal hide" id="voip-invite-modal" role="dialog" aria-labelledby="voip-inv-title">
+    <div class="modal-card dc-modal-card">
+      <div class="card-head">
+        <h3 id="voip-inv-title">Invite &amp; Room Info</h3>
+        <button type="button" class="dc-ico-btn" data-close-modal="voip-invite-modal" title="Close">×</button>
+      </div>
+      <div class="dc-inv-block" id="voip-codebox">
+        <span class="dc-field-label">Room Invite Code</span>
+        <div class="dc-code-row">
+          <code class="dc-code" id="voip-room-code"></code>
+          <button type="button" class="dc-btn primary" data-copy="voip-room-code" data-code="1">Copy Code</button>
+        </div>
+        <div class="dc-inv-actions">
+          <button type="button" class="dc-btn hide" id="voip-invite-hub" title="Send this room to everyone in your hub">Invite Hub</button>
+          <span class="dc-hint">One code connects both the official TailCat TCP tunnel and the kc-voip UDP tunnel.</span>
+        </div>
+      </div>
+
+      <div class="dc-transport-grid">
+        <div class="dc-transport-card">
+          <div class="dc-tc-head">
+            <span class="dc-tc-name">Text Chat &amp; Files</span>
+            <span class="dc-proto-tag tcp">Official TailCat · TCP</span>
+          </div>
+          <div class="dc-tc-status" id="voip-tcp-status">
+            <span class="pill" id="voip-pill"><span class="dot"></span><span class="pill-text">Connecting</span></span>
+            <span id="voip-link"></span>
+          </div>
+        </div>
+        <div class="dc-transport-card">
+          <div class="dc-tc-head">
+            <span class="dc-tc-name">Voice &amp; Screen Share</span>
+            <span class="dc-proto-tag udp">kc-voip · UDP</span>
+          </div>
+          <div class="dc-tc-status" id="voip-udp-status">
+            <span class="pill" id="voip-udp-pill"><span class="dot"></span><span class="pill-text">Connecting</span></span>
+            <span id="voip-media-link"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="logbox dc-logbox" data-log="voip"></div>
+
+      <div class="dc-modal-foot">
+        <button type="button" class="dc-btn danger" id="voip-leave">Leave room</button>
+        <span class="grow"></span>
+        <button type="button" class="dc-btn" data-close-modal="voip-invite-modal">Done</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- Create / Edit Text Channel Modal -->
+  <div class="modal dc-modal hide" id="voip-tc-modal" role="dialog" aria-labelledby="voip-tc-title">
+    <form class="modal-card dc-modal-card small" id="voip-tc-form">
+      <div class="card-head">
+        <h3 id="voip-tc-title">Create Text Channel</h3>
+        <button type="button" class="dc-ico-btn" data-close-modal="voip-tc-modal" title="Close">×</button>
+      </div>
+      <label class="dc-field">
+        <span class="dc-field-label">Channel Name</span>
+        <div class="dc-hash-input">
+          <span>#</span>
+          <input id="voip-tc-name" class="dc-modal-input" maxlength="32" placeholder="new-channel" autocomplete="off" spellcheck="false" required>
+        </div>
+      </label>
+      <label class="dc-field">
+        <span class="dc-field-label">Channel Topic (optional)</span>
+        <input id="voip-tc-topic" class="dc-modal-input" maxlength="200" placeholder="Let everyone know what this channel is for" autocomplete="off">
+      </label>
+      <div class="dc-modal-foot">
+        <button type="button" class="dc-btn danger hide" id="voip-tc-delete">Delete Channel</button>
+        <span class="grow"></span>
+        <button type="button" class="dc-btn ghost" data-close-modal="voip-tc-modal">Cancel</button>
+        <button type="submit" class="dc-btn primary" id="voip-tc-submit">Create Channel</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Create / Edit Voice Channel Modal -->
+  <div class="modal dc-modal hide" id="voip-vc-modal" role="dialog" aria-labelledby="voip-vc-title">
+    <form class="modal-card dc-modal-card small" id="voip-vc-form">
+      <div class="card-head">
+        <h3 id="voip-vc-title">Create Voice Channel</h3>
+        <button type="button" class="dc-ico-btn" data-close-modal="voip-vc-modal" title="Close">×</button>
+      </div>
+      <label class="dc-field">
+        <span class="dc-field-label">Channel Name</span>
+        <input id="voip-vc-name" class="dc-modal-input" maxlength="32" placeholder="Squad Voice" autocomplete="off" required>
+      </label>
+      <div class="dc-modal-foot">
+        <button type="button" class="dc-btn danger hide" id="voip-vc-delete">Delete Channel</button>
+        <span class="grow"></span>
+        <button type="button" class="dc-btn ghost" data-close-modal="voip-vc-modal">Cancel</button>
+        <button type="submit" class="dc-btn primary" id="voip-vc-submit">Create Channel</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Rename Room Modal -->
+  <div class="modal dc-modal hide" id="voip-rename-modal" role="dialog" aria-labelledby="voip-rename-title">
+    <form class="modal-card dc-modal-card small" id="voip-rename-form">
+      <div class="card-head">
+        <h3 id="voip-rename-title">Rename Room</h3>
+        <button type="button" class="dc-ico-btn" data-close-modal="voip-rename-modal" title="Close">×</button>
+      </div>
+      <label class="dc-field">
+        <span class="dc-field-label">Room Name</span>
+        <input id="voip-rename-input" class="dc-modal-input" maxlength="40" placeholder="Hangout" autocomplete="off" required>
+      </label>
+      <div class="dc-modal-foot">
+        <span class="grow"></span>
+        <button type="button" class="dc-btn ghost" data-close-modal="voip-rename-modal">Cancel</button>
+        <button type="submit" class="dc-btn primary">Save</button>
+      </div>
+    </form>
+  </div>
+
+  <!-- Pinned Messages Popover -->
+  <div class="dc-popover hide" id="voip-pins-pop" role="dialog" aria-label="Pinned Messages">
+    <div class="dc-pop-head">
+      <span>Pinned Messages</span>
+      <button type="button" class="dc-ico-btn" id="voip-pins-close">×</button>
+    </div>
+    <div class="dc-pins-list" id="voip-pins-list"></div>
+  </div>
+
+  <!-- Emoji Picker Popover (used for both message composer and reactions) -->
+  <div class="dc-popover dc-emoji-pop hide" id="voip-emoji-pop" role="dialog" aria-label="Pick an emoji">
+    <div class="dc-emoji-grid" id="voip-emoji-grid"></div>
+  </div>
+
+  <!-- Quick Audio Device & Volume Popover (opened from User Dock mic/headphone chevrons) -->
+  <div class="dc-popover dc-dev-pop hide" id="voip-dev-pop" role="dialog" aria-label="Audio device">
+    <div class="dc-pop-head">
+      <span id="voip-dev-title">Input Device</span>
+      <button type="button" class="dc-ico-btn" id="voip-dev-refresh" title="Refresh devices">↻</button>
+    </div>
+    <div class="dc-dev-list" id="voip-dev-list"></div>
+    <div class="dc-dev-vol">
+      <div class="dc-dev-vol-row"><span id="voip-dev-vol-label">Input Volume</span><span id="voip-dev-vol-val">100%</span></div>
+      <input type="range" class="ctx-range" id="voip-dev-vol" min="0" max="200" step="5" value="100">
+    </div>
+    <button type="button" class="dc-dev-settings" id="voip-dev-open-vs">Voice Settings…</button>
+  </div>
+
+  <!-- Inline Image Lightbox -->
+  <div class="modal dc-lightbox hide" id="voip-lightbox" role="dialog" aria-label="Image preview">
+    <img id="voip-lightbox-img" alt="">
+    <span class="dc-lightbox-cap" id="voip-lightbox-cap"></span>
+  </div>
+
 
   <!-- The webview fills the window, so these strips hand resizing back to it. -->
   <div class="grips">

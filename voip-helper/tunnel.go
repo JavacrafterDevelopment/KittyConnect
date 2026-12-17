@@ -30,13 +30,18 @@ const udpBuffer = 4 << 20
 // sends a keepalive every few seconds, so only a gone member reaches it.
 const flowIdle = 3 * time.Minute
 
-// serve starts a TailCat server for one port, TCP and UDP, proxied to
-// 127.0.0.1:port, and prints its address the way the official CLI does.
+// serve starts a TailCat server for one port (UDP only when udpOnly is set,
+// otherwise TCP and UDP), proxied to 127.0.0.1:port, and prints its address
+// the way the official CLI does.
 //
 // region is nil in normal use: the nearest TailCat relay region is picked, and
 // the address names it by ID (the short form, as the official CLI makes).
 // Tests pass a local relay, which is then embedded in the address.
 func serve(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.DERPRegion) (*tailcat.Server, tailcat.Addr, error) {
+	return serveMode(ctx, logf, port, region, udpOnly)
+}
+
+func serveMode(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.DERPRegion, onlyUDP bool) (*tailcat.Server, tailcat.Addr, error) {
 	embed := region != nil
 	if region == nil {
 		ci := &tailcat.ConnInfo{RegionID: -1} // pick by latency
@@ -68,25 +73,27 @@ func serve(ctx context.Context, logf logger.Logf, port uint16, region *tailcfg.D
 		Hybrid:       true,
 		Logf:         logf,
 		Region:       region,
-		// The packet filter admits only this port, TCP and UDP, and the
-		// handlers below check it again.
-		ServedTCPPorts: only,
+		// The packet filter admits only this port (UDP only when onlyUDP is
+		// set, otherwise TCP and UDP), and the handlers below check it again.
 		ServedUDPPorts: only,
 		UDPIdleTimeout: flowIdle,
 	}
 	local := netip.AddrPortFrom(loopback, port)
-	s.OnTCP = func(p uint16) func(net.Conn) {
-		if p != port {
-			return nil
-		}
-		return func(c net.Conn) {
-			lc, err := net.DialTCP("tcp4", nil, net.TCPAddrFromAddrPort(local))
-			if err != nil {
-				logf("error proxying to %v: %v", local, err)
-				c.Close()
-				return
+	if !onlyUDP {
+		s.ServedTCPPorts = only
+		s.OnTCP = func(p uint16) func(net.Conn) {
+			if p != port {
+				return nil
 			}
-			tailcat.ProxyConns(c, lc)
+			return func(c net.Conn) {
+				lc, err := net.DialTCP("tcp4", nil, net.TCPAddrFromAddrPort(local))
+				if err != nil {
+					logf("error proxying to %v: %v", local, err)
+					c.Close()
+					return
+				}
+				tailcat.ProxyConns(c, lc)
+			}
 		}
 	}
 	s.OnUDP = func(p uint16) func(tailcat.ConnPacketConn) {
@@ -164,8 +171,8 @@ func proxyFlow(tunnel tailcat.ConnPacketConn, local *net.UDPConn) {
 	<-done
 }
 
-// forwarder listens on 127.0.0.1:<local> for TCP and UDP and carries both to
-// the server's port through the tunnel.
+// forwarder listens on 127.0.0.1:<local> for UDP (and TCP unless UDP-only)
+// and carries it to the server's port through the tunnel.
 type forwarder struct {
 	cl     *tailcat.Client
 	remote uint16
@@ -189,6 +196,10 @@ type udpFlow struct {
 }
 
 func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, remote uint16) (*forwarder, error) {
+	return forwardMode(ctx, logf, addr, local, remote, false)
+}
+
+func forwardMode(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, remote uint16, onlyUDP bool) (*forwarder, error) {
 	// Only to a hybrid address with a pre-shared key. TailCat would connect
 	// to one without a key (for its 0.5.0 and earlier), leaving only the
 	// server's public key, which every relay sees, between a stranger and
@@ -207,13 +218,18 @@ func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, re
 		return nil, errors.New("refusing an address without the hybrid post-quantum handshake (update the host's KittyConnect)")
 	}
 	at := netip.AddrPortFrom(loopback, local)
-	tl, err := net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(at))
-	if err != nil {
-		return nil, fmt.Errorf("listen on %v: %w", at, err)
+	var tl *net.TCPListener
+	if !onlyUDP {
+		tl, err = net.ListenTCP("tcp4", net.TCPAddrFromAddrPort(at))
+		if err != nil {
+			return nil, fmt.Errorf("listen on %v: %w", at, err)
+		}
 	}
 	ul, err := net.ListenUDP("udp4", net.UDPAddrFromAddrPort(at))
 	if err != nil {
-		tl.Close()
+		if tl != nil {
+			tl.Close()
+		}
 		return nil, fmt.Errorf("listen on udp %v: %w", at, err)
 	}
 	ul.SetReadBuffer(udpBuffer)
@@ -231,9 +247,11 @@ func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, re
 		conns:  map[net.Conn]struct{}{},
 	}
 	// The same line the official CLI prints, then one for UDP.
-	fmt.Fprintf(os.Stderr, "# forwarding %s -> remote localhost:%d\n", tl.Addr(), remote)
+	if tl != nil {
+		fmt.Fprintf(os.Stderr, "# forwarding %s -> remote localhost:%d\n", tl.Addr(), remote)
+		go f.acceptTCP()
+	}
 	fmt.Fprintf(os.Stderr, "# forwarding udp %s -> remote localhost:%d\n", ul.LocalAddr(), remote)
-	go f.acceptTCP()
 	go f.readUDP()
 	go f.reapUDP()
 	return f, nil
@@ -241,7 +259,9 @@ func forward(ctx context.Context, logf logger.Logf, addr tailcat.Addr, local, re
 
 func (f *forwarder) Close() error {
 	f.cancel()
-	f.tcp.Close()
+	if f.tcp != nil {
+		f.tcp.Close()
+	}
 	f.udp.Close()
 	f.mu.Lock()
 	for _, fl := range f.flows {

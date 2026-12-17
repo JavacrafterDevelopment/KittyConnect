@@ -406,11 +406,60 @@ impl Drop for Engine {
     }
 }
 
+fn collect_device_names<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::DevicesError>) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Ok(iter) = devs {
+        for d in iter {
+            if let Ok(name) = d.name() {
+                let name = name.trim().to_string();
+                if !name.is_empty() && !out.contains(&name) {
+                    out.push(name);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn find_device_by_name<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::DevicesError>, name: &str) -> Option<cpal::Device> {
+    devs.ok()?.find(|d| d.name().is_ok_and(|n| n.trim() == name))
+}
+
+/// Available audio device names: (microphones, speakers/headphones).
+pub fn list_devices() -> (Vec<String>, Vec<String>) {
+    let host = cpal::default_host();
+    (collect_device_names(host.input_devices()), collect_device_names(host.output_devices()))
+}
+
+fn pick_device(host: &cpal::Host, input: bool, wanted: Option<&str>) -> Option<cpal::Device> {
+    if let Some(name) = wanted.filter(|s| !s.is_empty()) {
+        let found = if input {
+            find_device_by_name(host.input_devices(), name)
+        } else {
+            find_device_by_name(host.output_devices(), name)
+        };
+        if found.is_some() {
+            return found;
+        }
+    }
+    if input {
+        host.default_input_device()
+    } else {
+        host.default_output_device()
+    }
+}
+
 impl Engine {
-    /// Opens the default microphone and speakers. Packets from the mic go out
-    /// on `out` (the room's UDP). A missing mic is not fatal: you can still
-    /// listen. A missing output device is.
-    pub fn start(mixer: Arc<Mixer>, out: media::Sender, muted: bool) -> Result<Engine, String> {
+    /// Opens the chosen (or default) microphone and speakers. Packets from the
+    /// mic go out on `out` (the room's UDP). A missing mic is not fatal: you
+    /// can still listen. A missing output device is.
+    pub fn start(
+        mixer: Arc<Mixer>,
+        out: media::Sender,
+        muted: bool,
+        input_device: Option<String>,
+        output_device: Option<String>,
+    ) -> Result<Engine, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         let level = Arc::new(f32_atomic(-100.0));
@@ -420,7 +469,7 @@ impl Engine {
         let (s, m, l, t) = (stop.clone(), muted.clone(), level.clone(), talking.clone());
         std::thread::spawn(move || {
             let host = cpal::default_host();
-            let Some(speaker) = host.default_output_device() else {
+            let Some(speaker) = pick_device(&host, false, output_device.as_deref()) else {
                 let _ = ready_tx.send(Err("No speakers or headphones found.".into()));
                 return;
             };
@@ -433,7 +482,7 @@ impl Engine {
                     return;
                 }
             };
-            let mic = host.default_input_device();
+            let mic = pick_device(&host, true, input_device.as_deref());
             let sink: Sink = Box::new(move |d| out.urgent(d));
             let input = mic.as_ref().map(|d| Capture::new(sink, m, l, t, settings, played).and_then(|c| build_input(d, c)));
             let mic_name = match (&mic, &input) {

@@ -1,10 +1,11 @@
 //! A member's connection to a room. The host connects over loopback; everyone
-//! else connects to the local end of their `kc-voip forward`, so everything
-//! crosses the tunnel.
+//! else connects over **official TailCat (TCP)** for names, chat, channels,
+//! control and file attachments, and over **`kc-voip --udp` (UDP)** for voice,
+//! screen share video, screen share audio, NACKs and reports.
 //!
 //! Two TCP connections per member: the main one (names, chat, control) and one
 //! for attachments, so a download never queues in front of chat. Voice and
-//! screen video are UDP datagrams on one socket to the same port (`media`),
+//! screen video attach dynamically onto a dedicated UDP socket (`media`),
 //! with no TCP fallback.
 
 use std::collections::HashMap;
@@ -44,9 +45,11 @@ pub struct Conn {
     pub tx: SyncSender<Out>,
     pub mixer: Arc<Mixer>,
     pub fetches: Arc<Mutex<HashMap<u32, Fetch>>>,
-    /// Voice and screen video out (UDP). None only if no UDP socket could be
-    /// opened, in which case the connection reports a failure.
-    pub media: Option<media::Sender>,
+    /// Voice and screen video out (UDP). Populated once the UDP media tunnel is
+    /// ready (immediately for the host over loopback; after the room sends its
+    /// `kc-voip --udp` address for joined members).
+    media: Arc<Mutex<Option<media::Sender>>>,
+    media_started: Arc<AtomicBool>,
     /// What's being watched, shared with the media thread.
     pub link: Arc<media::Link>,
     /// The sound of the share being watched.
@@ -58,6 +61,42 @@ pub struct Conn {
 impl Conn {
     pub fn send(&self, v: Value) {
         let _ = self.tx.try_send(Out::Frame(wire::json(&v)));
+    }
+
+    /// Current UDP media sender (voice & screen share), if attached.
+    pub fn media_sender(&self) -> Option<media::Sender> {
+        self.media.lock().unwrap().clone()
+    }
+
+    /// Attaches the dedicated UDP socket (to `127.0.0.1:udp_port`) for voice
+    /// and screen sharing. Safe to call repeatedly; only attaches once.
+    pub fn attach_media(
+        &self,
+        udp_port: u16,
+        id: u16,
+        key: String,
+        gen: u64,
+        proxy: EventLoopProxy<UserEvent>,
+    ) -> Result<(), String> {
+        if self.media_started.swap(true, Ordering::AcqRel) {
+            return Ok(());
+        }
+        if let Err(e) = attach_media_inner(
+            udp_port,
+            id,
+            key,
+            self.media.clone(),
+            self.mixer.clone(),
+            self.shared_sound.clone(),
+            self.link.clone(),
+            self.tx.clone(),
+            gen,
+            proxy,
+        ) {
+            self.media_started.store(false, Ordering::Release);
+            return Err(e);
+        }
+        Ok(())
     }
 
     fn files_tx(&self) -> SyncSender<Out> {
@@ -73,7 +112,16 @@ impl Conn {
 
     /// Sends a file into chat from its own thread, waiting for room in the
     /// queue (never dropping chunks), with progress as it goes.
-    pub fn upload(&self, tid: u32, path: PathBuf, text: String, gen: u64, proxy: EventLoopProxy<UserEvent>) {
+    pub fn upload(
+        &self,
+        tid: u32,
+        path: PathBuf,
+        channel: u16,
+        text: String,
+        reply_to: Option<u64>,
+        gen: u64,
+        proxy: EventLoopProxy<UserEvent>,
+    ) {
         let tx = self.files_tx();
         std::thread::spawn(move || {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
@@ -107,7 +155,10 @@ impl Conn {
                     emit(&proxy, gen, VoipEvent::Upload { tid, name: name.clone(), sent, size, error: None });
                 }
             }
-            let end = json!({ "t": "attach.end", "tid": tid, "text": text });
+            let mut end = json!({ "t": "attach.end", "tid": tid, "channel": channel, "text": text });
+            if let Some(rid) = reply_to {
+                end["replyTo"] = json!(rid);
+            }
             let _ = tx.send(Out::Frame(wire::json(&end)));
             emit(&proxy, gen, VoipEvent::Upload { tid, name, sent, size, error: None });
         });
@@ -138,6 +189,42 @@ impl Drop for Conn {
 
 fn emit(proxy: &EventLoopProxy<UserEvent>, gen: u64, ev: VoipEvent) {
     let _ = proxy.send_event(UserEvent::Voip(gen, ev));
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_media_inner(
+    udp_port: u16,
+    id: u16,
+    key: String,
+    slot: Arc<Mutex<Option<media::Sender>>>,
+    mixer: Arc<Mixer>,
+    shared_sound: Arc<super::share_audio::ShareAudio>,
+    link: Arc<media::Link>,
+    keys: SyncSender<Out>,
+    gen: u64,
+    proxy: EventLoopProxy<UserEvent>,
+) -> Result<(), String> {
+    let udp = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, udp_port)))
+        .map_err(|e| format!("Couldn't open a socket for voice: {e}"))?;
+    let sender = udp
+        .try_clone()
+        .map(media::Sender::new)
+        .map_err(|e| format!("Couldn't clone the voice socket: {e}"))?;
+    *slot.lock().unwrap() = Some(sender);
+    let (ep, eg) = (proxy.clone(), gen);
+    media::run_member(
+        udp,
+        id,
+        key,
+        mixer,
+        shared_sound,
+        link,
+        move |sharer| {
+            let _ = keys.try_send(Out::Frame(wire::json(&json!({ "t": "keyframe", "id": sharer }))));
+        },
+        move |ev| emit(&ep, eg, ev),
+    );
+    Ok(())
 }
 
 /// What one connection receives. Both connections handle every kind of
@@ -240,11 +327,15 @@ impl Reader {
     }
 }
 
-/// Connects to the room on 127.0.0.1:`port`, retrying while the tunnel comes
-/// up (the first connection through TailCat can take a few seconds). Voice and
-/// video go to the same port over UDP.
+/// Connects to the room over TCP on 127.0.0.1:`tcp_port`, retrying while the
+/// official TailCat tunnel comes up (the first connection can take a few
+/// seconds). When `direct_udp_port` is given (the host connecting over
+/// loopback), the UDP media socket attaches immediately; joined members attach
+/// UDP via [`Conn::attach_media`] once the room sends its `kc-voip --udp`
+/// address inside the TCP tunnel.
 pub fn connect(
-    port: u16,
+    tcp_port: u16,
+    direct_udp_port: Option<u16>,
     name: String,
     host_token: Option<String>,
     settings: Arc<super::audio::Settings>,
@@ -258,19 +349,21 @@ pub fn connect(
     let sides: Arc<Sides> = Arc::default();
     let link: Arc<media::Link> = Arc::default();
     let shared_sound: Arc<super::share_audio::ShareAudio> = Arc::default();
+    let media: Arc<Mutex<Option<media::Sender>>> = Arc::default();
+    let media_started = Arc::new(AtomicBool::new(false));
     let ss = shared_sound.clone();
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, port));
-    let udp = udp_socket(addr);
-    let media = udp.as_ref().ok().and_then(|u| u.try_clone().ok()).map(media::Sender::new);
-    let (m, a, fx, sd, lk, keys) = (mixer.clone(), alive.clone(), fetches.clone(), sides.clone(), link.clone(), tx.clone());
+    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port));
+    let (m, a, fx, sd, lk, keys, mslot, mstart) = (
+        mixer.clone(),
+        alive.clone(),
+        fetches.clone(),
+        sides.clone(),
+        link.clone(),
+        tx.clone(),
+        media.clone(),
+        media_started.clone(),
+    );
     std::thread::spawn(move || {
-        let udp = match udp {
-            Ok(u) => u,
-            Err(e) => {
-                emit(&proxy, gen, VoipEvent::Failed(format!("Couldn't open a socket for voice: {e}")));
-                return;
-            }
-        };
         let deadline = Instant::now() + Duration::from_secs(75);
         // "layers": this version understands frame-rate layers (see media::Thinning).
         let hello = json!({ "t": "hello", "v": super::server::PROTOCOL, "layers": true, "name": name, "host": host_token });
@@ -284,14 +377,18 @@ pub fn connect(
                 ));
                 return;
             }
-            if let Some(ok) = try_join(addr, &hello) {
-                break ok;
+            match try_join_attempt(addr, &hello) {
+                JoinAttempt::Welcome(s, w) => break (s, w),
+                JoinAttempt::Closed(why) => {
+                    emit(&proxy, gen, VoipEvent::Failed(why));
+                    return;
+                }
+                JoinAttempt::Retry => std::thread::sleep(Duration::from_secs(1)),
             }
-            std::thread::sleep(Duration::from_secs(1));
         };
         let Some((id, key)) = udp_room(&welcome) else {
             emit(&proxy, gen, VoipEvent::Failed(
-                "The host has an older Portside (it was called KittyConnect then). Ask them to update to 0.6 or newer (the Launcher can do it), then join again.".into(),
+                "The host has an older Portside. Ask them to update (the Launcher can do it), then join again.".into(),
             ));
             return;
         };
@@ -305,20 +402,16 @@ pub fn connect(
             side(s, 64, &sd.files, reader, a.clone(), sd.clone());
         }
 
-        // Voice and video: register this socket with the room and keep it registered.
-        let (ep, eg) = (proxy.clone(), gen);
-        media::run_member(
-            udp,
-            id,
-            key.to_string(),
-            m.clone(),
-            ss,
-            lk,
-            move |sharer| {
-                let _ = keys.try_send(Out::Frame(wire::json(&json!({ "t": "keyframe", "id": sharer }))));
-            },
-            move |ev| emit(&ep, eg, ev),
-        );
+        // Host attaches its loopback UDP media socket straight away.
+        if let Some(uport) = direct_udp_port {
+            if !mstart.swap(true, Ordering::AcqRel) {
+                if let Err(e) = attach_media_inner(uport, id, key.to_string(), mslot, m.clone(), ss, lk, keys, gen, proxy.clone()) {
+                    mstart.store(false, Ordering::Release);
+                    emit(&proxy, gen, VoipEvent::Media("failed"));
+                    emit(&proxy, gen, VoipEvent::Message(json!({ "t": "media.err", "error": e })));
+                }
+            }
+        }
         emit(&proxy, gen, VoipEvent::Welcome(welcome));
 
         // Speaking lights: who the mixer heard lately, sent only on change.
@@ -357,19 +450,19 @@ pub fn connect(
             let _ = tx.try_send(Out::Close);
         }
     });
-    Conn { tx, mixer, fetches, media, link, shared_sound, sides, alive }
+    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, alive }
 }
 
-/// Our member id and key, if the room takes voice and video over UDP. A host
-/// from before 0.6 expects them on TCP, and can't be joined.
+/// Our member id and key, if the room speaks our split TCP/UDP protocol.
 fn udp_room(welcome: &Value) -> Option<(u16, &str)> {
     let id = welcome["you"].as_u64().filter(|v| *v <= u16::MAX as u64)? as u16;
     let key = welcome["key"].as_str().filter(|k| !k.is_empty())?;
-    (welcome["udp"] == true).then_some((id, key))
+    let ver = welcome["v"].as_u64().unwrap_or(0);
+    (welcome["udp"] == true && ver >= super::server::PROTOCOL).then_some((id, key))
 }
 
 /// This member's UDP socket for voice and video: on 127.0.0.1, connected to
-/// the room's port (or the local end of the tunnel to it).
+/// the room's UDP port (or the local end of the `kc-voip --udp` tunnel).
 pub fn udp_socket(room: SocketAddr) -> std::io::Result<UdpSocket> {
     let s = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
     s.connect(room)?;
@@ -419,16 +512,42 @@ fn side(mut s: TcpStream, cap: usize, slot: &Mutex<Option<SyncSender<Out>>>, mut
     });
 }
 
-fn try_join(addr: SocketAddr, hello: &Value) -> Option<(TcpStream, Value)> {
-    let mut s = TcpStream::connect_timeout(&addr, Duration::from_secs(3)).ok()?;
+enum JoinAttempt {
+    Welcome(TcpStream, Value),
+    Closed(String),
+    Retry,
+}
+
+fn try_join_attempt(addr: SocketAddr, hello: &Value) -> JoinAttempt {
+    let Ok(mut s) = TcpStream::connect_timeout(&addr, Duration::from_secs(3)) else {
+        return JoinAttempt::Retry;
+    };
     s.set_nodelay(true).ok();
     s.set_read_timeout(Some(Duration::from_secs(20))).ok();
-    s.write_all_frame(hello)?;
+    if s.write_all_frame(hello).is_none() {
+        return JoinAttempt::Retry;
+    }
     match wire::read(&mut s) {
         Ok((wire::JSON, body)) => {
-            let v: Value = serde_json::from_slice(&body).ok()?;
-            (v["t"] == "welcome").then_some((s, v))
+            let Ok(v) = serde_json::from_slice::<Value>(&body) else {
+                return JoinAttempt::Retry;
+            };
+            match v["t"].as_str() {
+                Some("welcome") => JoinAttempt::Welcome(s, v),
+                Some("closed") => JoinAttempt::Closed(
+                    v["reason"].as_str().unwrap_or("The room closed the connection.").to_string(),
+                ),
+                _ => JoinAttempt::Retry,
+            }
         }
+        _ => JoinAttempt::Retry,
+    }
+}
+
+#[cfg(test)]
+fn try_join(addr: SocketAddr, hello: &Value) -> Option<(TcpStream, Value)> {
+    match try_join_attempt(addr, hello) {
+        JoinAttempt::Welcome(s, v) => Some((s, v)),
         _ => None,
     }
 }
@@ -492,8 +611,12 @@ mod tests {
         // An older version doesn't say it understands layers.
         let (mut old, wo) = try_join(addr, &json!({ "t": "hello", "v": PROTOCOL, "name": "Old" })).unwrap();
         let sam_id = ws["you"].as_u64().unwrap() as u16;
-        let (us, uf, ul, uo) =
-            (udp_member(room.port, &ws), udp_member(room.port, &wf), udp_member(room.port, &wl), udp_member(room.port, &wo));
+        let (us, uf, ul, uo) = (
+            udp_member(room.udp_port, &ws),
+            udp_member(room.udp_port, &wf),
+            udp_member(room.udp_port, &wl),
+            udp_member(room.udp_port, &wo),
+        );
         sam.write_all_frame(&json!({ "t": "screen", "on": true, "w": 1280, "h": 720, "fps": 30, "codec": "vp8" })).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         for s in [&mut fast, &mut slow, &mut old] {
@@ -581,6 +704,7 @@ mod tests {
         assert_eq!(wa["room"], "Test room");
         assert_eq!(wb["name"], "Ann 2", "duplicate names get a number");
         assert_eq!(wa["udp"], true, "voice and video go over UDP");
+        assert_ne!(room.port, room.udp_port, "TCP and UDP bind their own ports");
 
         let members = next_json(&mut a, "members");
         assert!(members["members"][0]["host"].as_bool().unwrap());
@@ -594,7 +718,7 @@ mod tests {
         assert_eq!(msg["name"], "Ann");
 
         // Both join voice; A's packet reaches B over UDP, tagged with A's id.
-        let (ua, ub) = (udp_member(room.port, &wa), udp_member(room.port, &wb));
+        let (ua, ub) = (udp_member(room.udp_port, &wa), udp_member(room.udp_port, &wb));
         a.write_all_frame(&json!({ "t": "voice", "on": true })).unwrap();
         b.write_all_frame(&json!({ "t": "voice", "on": true })).unwrap();
         std::thread::sleep(Duration::from_millis(200));
@@ -626,7 +750,7 @@ mod tests {
         let (mut a, wa) = try_join(addr, &hello("Ann", None)).unwrap();
         let (mut b, wb) = try_join(addr, &hello("Bo", None)).unwrap();
         let (hid, aid, bid) = (wh["you"].as_u64().unwrap() as u16, wa["you"].as_u64().unwrap() as u16, wb["you"].as_u64().unwrap() as u16);
-        let (uh, ua, ub) = (udp_member(room.port, &wh), udp_member(room.port, &wa), udp_member(room.port, &wb));
+        let (uh, ua, ub) = (udp_member(room.udp_port, &wh), udp_member(room.udp_port, &wa), udp_member(room.udp_port, &wb));
 
         // A second channel; Ann and the host in General, Bo in it.
         h.write_all_frame(&json!({ "t": "channels", "action": "add", "name": "Raid" })).unwrap();
@@ -715,17 +839,17 @@ mod tests {
         }
     }
 
-    /// An older KittyConnect (voice and video on TCP) is turned away with a
-    /// reason, not let in to send what no one would hear.
+    /// Older clients (before split TCP/UDP & multi-channel protocol) are turned
+    /// away with a clear message telling them to update.
     #[test]
     fn old_clients_are_told_to_update() {
         let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-old")).unwrap();
-        for v in [1, 2] {
+        for v in 1..PROTOCOL {
             let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all_frame(&json!({ "t": "hello", "v": v, "name": "Old" })).unwrap();
             let bye = next_json(&mut s, "closed");
-            assert!(bye["reason"].as_str().unwrap().contains("0.6 or newer"));
+            assert!(bye["reason"].as_str().unwrap().contains("newer Portside"));
         }
     }
 
@@ -735,15 +859,16 @@ mod tests {
     fn udp_needs_registering_with_the_members_key() {
         let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-reg")).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.udp_port));
         let (mut a, wa) = try_join(addr, &hello("Ann", None)).unwrap();
         let (mut b, wb) = try_join(addr, &hello("Bo", None)).unwrap();
-        let ub = udp_member(room.port, &wb);
+        let ub = udp_member(room.udp_port, &wb);
         a.write_all_frame(&json!({ "t": "voice", "on": true })).unwrap();
         b.write_all_frame(&json!({ "t": "voice", "on": true })).unwrap();
         std::thread::sleep(Duration::from_millis(150));
 
         // A stranger's socket, and one with Ann's id but Bo's key.
-        let stranger = udp_socket(addr).unwrap();
+        let stranger = udp_socket(udp_addr).unwrap();
         stranger.send(&media::voice(1, &[1; 50])).unwrap();
         stranger.send(&media::register(wa["you"].as_u64().unwrap() as u16, wb["key"].as_str().unwrap())).unwrap();
         assert!(no_udp(&stranger, media::REGISTERED), "a wrong key isn't accepted");
@@ -751,7 +876,7 @@ mod tests {
         assert!(no_udp(&ub, media::VOICE), "unregistered voice isn't relayed");
 
         // Ann registered: her voice gets through.
-        let ua = udp_member(room.port, &wa);
+        let ua = udp_member(room.udp_port, &wa);
         ua.send(&media::voice(3, &[3; 50])).unwrap();
         assert_eq!(media::u32_at(&next_udp(&ub, media::VOICE).unwrap(), 3), 3);
     }
@@ -806,7 +931,7 @@ mod tests {
 
         // Ben shares his screen; only Cy watches, so only Cy gets the pieces,
         // and Ben is asked for a key frame when Cy starts watching.
-        let (ub, uc, uh) = (udp_member(room.port, &wb), udp_member(room.port, &wc), udp_member(room.port, &wh));
+        let (ub, uc, uh) = (udp_member(room.udp_port, &wb), udp_member(room.udp_port, &wc), udp_member(room.udp_port, &wh));
         ben.write_all_frame(&json!({ "t": "screen", "on": true, "w": 1280, "h": 720, "fps": 30, "codec": "vp8" })).unwrap();
         std::thread::sleep(Duration::from_millis(100));
         cy.write_all_frame(&json!({ "t": "watch", "id": ben_id })).unwrap();
@@ -912,8 +1037,121 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A new member joining a room hosted by KittyConnect 0.5 (voice and video
-    /// on TCP) is told why it can't work, instead of joining a silent room.
+    /// Discord-style text channels, replies, edits, deletes, reactions, pins,
+    /// typing indicators, room rename, and dedicated UDP media announcement.
+    #[test]
+    fn discord_chat_channels_and_media_announcement() {
+        let dir = std::env::temp_dir().join(format!("kc-room-discord-{}", std::process::id()));
+        let room = RoomServer::start("Link share", dir.clone()).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut host, wh) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
+        let (mut peer, wp) = try_join(addr, &hello("Alex", None)).unwrap();
+        assert_eq!(wh["textChannels"][0]["name"], "general");
+        assert!(wp["media"].is_null(), "media not yet published");
+
+        // Publish UDP media tunnel address: existing members get a broadcast,
+        // and new members get it directly in their welcome.
+        room.set_media("abcd1234.p5".into());
+        let med = next_json(&mut peer, "media");
+        assert_eq!(med["port"], room.udp_port);
+        assert_eq!(med["addr"], "abcd1234.p5");
+        let (_late, wl) = try_join(addr, &hello("Late", None)).unwrap();
+        assert_eq!(wl["media"]["port"], room.udp_port);
+        assert_eq!(wl["media"]["addr"], "abcd1234.p5");
+
+        // Host creates and edits a text channel (#minecraft); non-host cannot.
+        peer.write_all_frame(&json!({ "t": "tchannels", "action": "add", "name": "Blocked" })).unwrap();
+        host.write_all_frame(&json!({ "t": "tchannels", "action": "add", "name": "Minecraft!", "topic": "SMP coords" })).unwrap();
+        let mc_id = loop {
+            let m = next_json(&mut peer, "members");
+            if let Some(c) = m["textChannels"].as_array().unwrap().iter().find(|c| c["name"] == "minecraft") {
+                assert_eq!(c["topic"], "SMP coords");
+                break c["id"].as_u64().unwrap();
+            }
+        };
+        host.write_all_frame(&json!({ "t": "tchannels", "action": "edit", "channel": mc_id, "name": "mc-chat", "topic": "Updated" })).unwrap();
+        loop {
+            let m = next_json(&mut peer, "members");
+            if m["textChannels"].as_array().unwrap().iter().any(|c| c["id"] == mc_id && c["name"] == "mc-chat" && c["topic"] == "Updated") {
+                break;
+            }
+        }
+
+        // Chat + reply + edit + react + pin + typing + delete in the new channel.
+        host.write_all_frame(&json!({ "t": "typing", "channel": mc_id })).unwrap();
+        let typ = next_json(&mut peer, "typing");
+        assert_eq!((typ["channel"].as_u64().unwrap(), typ["name"].as_str().unwrap()), (mc_id, "Host"));
+
+        host.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "text": "Meet at spawn" })).unwrap();
+        let m1 = loop {
+            let m = next_json(&mut peer, "chat");
+            if m["system"] != true && m["channel"] == mc_id {
+                break m;
+            }
+        };
+        let mid1 = m1["id"].as_u64().unwrap();
+
+        peer.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "text": "On my way!", "replyTo": mid1 })).unwrap();
+        let m2 = loop {
+            let m = next_json(&mut host, "chat");
+            if m["system"] != true && m["channel"] == mc_id && m["replyTo"] == mid1 {
+                break m;
+            }
+        };
+        let mid2 = m2["id"].as_u64().unwrap();
+        assert_eq!(m2["replyAuthor"], "Host");
+        assert_eq!(m2["replyText"], "Meet at spawn");
+
+        // Edit (author only).
+        peer.write_all_frame(&json!({ "t": "chat.edit", "channel": mc_id, "id": mid2, "text": "On my way with food!" })).unwrap();
+        let ed = next_json(&mut host, "chat.edit");
+        assert_eq!((ed["id"].as_u64().unwrap(), ed["text"].as_str().unwrap()), (mid2, "On my way with food!"));
+
+        // React (toggle on & off).
+        host.write_all_frame(&json!({ "t": "chat.react", "channel": mc_id, "id": mid2, "emoji": "🔥" })).unwrap();
+        let rx1 = next_json(&mut peer, "chat.react");
+        assert_eq!(rx1["reactions"]["🔥"].as_array().unwrap().len(), 1);
+        host.write_all_frame(&json!({ "t": "chat.react", "channel": mc_id, "id": mid2, "emoji": "🔥" })).unwrap();
+        let rx2 = next_json(&mut peer, "chat.react");
+        assert!(rx2["reactions"]["🔥"].is_null());
+
+        // Pin.
+        host.write_all_frame(&json!({ "t": "chat.pin", "channel": mc_id, "id": mid1, "pin": true })).unwrap();
+        let pin = next_json(&mut peer, "chat.pin");
+        assert_eq!((pin["id"].as_u64().unwrap(), pin["pinned"].as_bool().unwrap()), (mid1, true));
+
+        // Delete (host can delete peer's message).
+        host.write_all_frame(&json!({ "t": "chat.delete", "channel": mc_id, "id": mid2 })).unwrap();
+        let del = next_json(&mut peer, "chat.delete");
+        assert_eq!(del["id"].as_u64().unwrap(), mid2);
+
+        // Room rename.
+        host.write_all_frame(&json!({ "t": "room.rename", "name": "Game Night" })).unwrap();
+        loop {
+            let m = next_json(&mut peer, "members");
+            if m["room"] == "Game Night" {
+                break;
+            }
+        }
+
+        // Remove text channel (and verify general cannot be removed).
+        host.write_all_frame(&json!({ "t": "tchannels", "action": "remove", "channel": 1 })).unwrap();
+        host.write_all_frame(&json!({ "t": "tchannels", "action": "remove", "channel": mc_id })).unwrap();
+        loop {
+            let m = next_json(&mut peer, "members");
+            let tcs = m["textChannels"].as_array().unwrap();
+            if tcs.len() == 1 {
+                assert_eq!(tcs[0]["id"], 1);
+                break;
+            }
+        }
+
+        drop(room);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A new member joining a room hosted by an older Portside is told why it
+    /// can't work, instead of joining a silent room.
     #[test]
     fn an_old_host_is_detected() {
         let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-udp")).unwrap();
@@ -922,6 +1160,9 @@ mod tests {
         // What a 0.5 room says: no "udp".
         let old = json!({ "t": "welcome", "you": 1, "name": "Ann", "room": "Old", "history": [], "host": false, "key": "k" });
         assert!(udp_room(&old).is_none());
+        // What a pre-split room says: udp true but no v: 5.
+        let v3 = json!({ "t": "welcome", "you": 1, "name": "Ann", "room": "Old", "history": [], "host": false, "key": "k", "udp": true });
+        assert!(udp_room(&v3).is_none());
     }
 
     /// Between a member and the room, drops every `nth` VIDEO datagram on its
@@ -968,6 +1209,7 @@ mod tests {
     fn a_screen_share_survives_a_lossy_link() {
         let room = RoomServer::start("Test", std::env::temp_dir().join("kc-room-test-share")).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let udp_addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.udp_port));
         let (mut ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
         let (mut bo, wb) = try_join(addr, &hello("Bo", None)).unwrap();
         let ann_id = wa["you"].as_u64().unwrap() as u16;
@@ -990,10 +1232,10 @@ mod tests {
             );
             link
         };
-        let ann_sock = udp_socket(addr).unwrap();
+        let ann_sock = udp_socket(udp_addr).unwrap();
         let sender = media::Sender::new(ann_sock.try_clone().unwrap());
         let ann_link = start('a', ann_sock, &wa);
-        let bo_link = start('b', udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, lossy_link(room.port, 10)))).unwrap(), &wb);
+        let bo_link = start('b', udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, lossy_link(room.udp_port, 10)))).unwrap(), &wb);
 
         let wait = |what: &dyn Fn(char, &VoipEvent) -> bool| loop {
             let (who, ev) = got.recv_timeout(Duration::from_secs(5)).expect("timed out");
