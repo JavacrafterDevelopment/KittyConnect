@@ -27,10 +27,8 @@
 //! channels, move members, mute anyone for everyone, and disconnect them.
 
 use std::collections::{HashMap, VecDeque};
-use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Write};
 use std::net::{Ipv4Addr, Ipv6Addr, Shutdown, SocketAddr, TcpStream, UdpSocket};
-use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex};
@@ -77,9 +75,14 @@ const TYPING_EVERY: Duration = Duration::from_secs(2);
 pub const GENERAL: u16 = 1;
 /// The default text channel (`#general`), always present.
 pub const TEXT_GENERAL: u16 = 1;
-/// Largest single attachment, and all attachments in one room together.
+/// Attachments up to this size are sent to the host and kept in its memory
+/// (never on disk) while the room is open. Bigger ones stay on the sender's
+/// PC and are streamed through the room only when someone downloads them.
 pub const MAX_ATTACHMENT: u64 = 100 * 1024 * 1024;
-const MAX_ROOM_FILES: u64 = 1024 * 1024 * 1024;
+/// All the attachments kept in the host's memory for one room together.
+const MAX_ROOM_FILES: u64 = 512 * 1024 * 1024;
+/// Files kept on their senders' PCs, offered in one room at once.
+const MAX_OFFERS: usize = 200;
 
 /// A side connection's sender, numbered so a closing connection only detaches
 /// itself (not a newer one that replaced it).
@@ -186,9 +189,27 @@ impl VideoBuffer {
 }
 
 struct Attachment {
-    path: PathBuf,
+    data: Held,
     name: String,
     size: u64,
+}
+
+/// Where an attachment's bytes are.
+enum Held {
+    /// In the host's memory.
+    Memory(Arc<Vec<u8>>),
+    /// On the PC of member `owner`, who sent it as upload `tid`.
+    Sender { owner: u16, tid: u32 },
+}
+
+/// A download of a file kept on its sender's PC, under way: the sender
+/// streams it to the room, which passes it on to `to`.
+struct Relay {
+    aid: u32,
+    owner: u16,
+    to: SyncSender<Out>,
+    size: u64,
+    got: u64,
 }
 
 struct TextChannel {
@@ -214,8 +235,10 @@ struct Room {
     next_msg: u64,
     attachments: HashMap<u32, Attachment>,
     next_attachment: u32,
+    /// Bytes of attachments in memory (and uploads on their way).
     stored: u64,
-    dir: PathBuf,
+    relays: HashMap<u32, Relay>,
+    next_relay: u32,
 }
 
 pub struct RoomServer {
@@ -277,7 +300,7 @@ pub fn is_image(name: &str) -> bool {
 }
 
 impl RoomServer {
-    pub fn start(name: &str, files_dir: PathBuf) -> Result<RoomServer, String> {
+    pub fn start(name: &str) -> Result<RoomServer, String> {
         // TCP listens on both 127.0.0.1 and [::1] because the official TailCat
         // tries ::1 before 127.0.0.1 when proxying to localhost:<port>.
         let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't open the room: {e}"))?;
@@ -285,9 +308,6 @@ impl RoomServer {
         // UDP listens on its own 127.0.0.1 port for kc-voip --udp.
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Couldn't open the room for voice: {e}"))?;
         let udp_port = udp.local_addr().map_err(|e| e.to_string())?.port();
-        let dir = files_dir.join(format!("room-{port}"));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).map_err(|e| format!("Couldn't make a folder for attachments: {e}"))?;
         let name = clean(name, 40);
         let room = Arc::new(Mutex::new(Room {
             name: if name.is_empty() { "Hangout".into() } else { name },
@@ -308,7 +328,8 @@ impl RoomServer {
             attachments: HashMap::new(),
             next_attachment: 1,
             stored: 0,
-            dir,
+            relays: HashMap::new(),
+            next_relay: 1,
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let host_token = token();
@@ -351,7 +372,9 @@ impl Drop for RoomServer {
                 m.close();
             }
             // Attachments only live as long as the room.
-            let _ = std::fs::remove_dir_all(&room.dir);
+            room.attachments.clear();
+            room.relays.clear();
+            room.stored = 0;
         }
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv6Addr::LOCALHOST, self.port)), Duration::from_millis(300));
@@ -594,51 +617,85 @@ fn relay_video(room: &mut Room, sock: &UdpSocket, me: usize, d: &[u8]) {
     room.members[me].video.keep(frame, idx, count, &out);
 }
 
-/// An attachment on its way up from a member.
+/// An attachment on its way up from a member, gathered in memory.
 struct Upload {
-    file: File,
-    path: PathBuf,
+    data: Vec<u8>,
     name: String,
     size: u64,
-    got: u64,
 }
 
-/// A chunk of an upload. Written outside the room lock.
+/// A chunk of an upload. Gathered outside the room lock.
 fn file_chunk(room: &Mutex<Room>, uploads: &mut HashMap<u32, Upload>, body: &[u8], reply: &SyncSender<Out>) {
     if body.len() < 4 {
         return;
     }
     let tid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
-    let mut failed = None;
-    if let Some(u) = uploads.get_mut(&tid) {
-        u.got += (body.len() - 4) as u64;
-        if u.got > u.size {
-            failed = Some("The file was bigger than it said.");
-        } else if u.file.write_all(&body[4..]).is_err() {
-            failed = Some("The host couldn't store the file.");
+    let Some(u) = uploads.get_mut(&tid) else { return };
+    if (u.data.len() + body.len() - 4) as u64 > u.size {
+        let u = uploads.remove(&tid).unwrap();
+        if let Ok(mut r) = room.lock() {
+            r.stored = r.stored.saturating_sub(u.size);
         }
+        send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": "The file was bigger than it said." })));
+        return;
     }
-    if let Some(why) = failed {
-        if let Some(u) = uploads.remove(&tid) {
-            let path = u.path;
-            let size = u.size;
-            drop(u.file);
-            let _ = std::fs::remove_file(&path);
-            if let Ok(mut r) = room.lock() {
-                r.stored = r.stored.saturating_sub(size);
-            }
-        }
-        send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": why })));
-    }
+    u.data.extend_from_slice(&body[4..]);
 }
 
 /// Uploads cut off when their connection closed.
 fn drop_uploads(room: &Mutex<Room>, uploads: HashMap<u32, Upload>) {
-    for u in uploads.into_values() {
-        drop(u.file);
-        let _ = std::fs::remove_file(&u.path);
-        if let Ok(mut r) = room.lock() {
-            r.stored = r.stored.saturating_sub(u.size);
+    let size: u64 = uploads.values().map(|u| u.size).sum();
+    if let Ok(mut r) = room.lock() {
+        r.stored = r.stored.saturating_sub(size);
+    }
+}
+
+/// A chunk of a file kept on its sender's PC, from member `me` on its way
+/// to whoever is downloading it. Passed on outside the room lock, waiting for
+/// room in the downloader's queue, so a slow downloader slows the sender
+/// rather than losing pieces.
+fn relay_chunk(room: &Mutex<Room>, me: u16, body: &[u8], reply: &SyncSender<Out>) {
+    if body.len() < 4 {
+        return;
+    }
+    let rid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
+    let (to, aid) = {
+        let mut r = room.lock().unwrap();
+        let Some(rl) = r.relays.get_mut(&rid).filter(|rl| rl.owner == me) else { return };
+        rl.got += (body.len() - 4) as u64;
+        if rl.got > rl.size {
+            // More than it said: the downloader sees it cut short.
+            let rl = r.relays.remove(&rid).unwrap();
+            finish_relay(rl);
+            send(reply, wire::json(&json!({ "t": "attach.cancel", "rid": rid })));
+            return;
+        }
+        (rl.to.clone(), rl.aid)
+    };
+    if to.send(Out::Frame(wire::binary(wire::FILE, &aid.to_be_bytes(), &body[4..]))).is_err() {
+        // The downloader left: the sender can stop.
+        room.lock().unwrap().relays.remove(&rid);
+        send(reply, wire::json(&json!({ "t": "attach.cancel", "rid": rid })));
+    }
+}
+
+/// Tells the downloader a relayed file is over. Complete if every byte came;
+/// otherwise their app reports it as cut short.
+fn finish_relay(rl: Relay) {
+    let done = wire::json(&json!({ "t": "attach.done", "aid": rl.aid }));
+    // Behind the chunks already queued, without holding up the caller.
+    std::thread::spawn(move || {
+        let _ = rl.to.send(Out::Frame(done));
+    });
+}
+
+/// Member `id` has left: the files they kept on their PC go with them.
+fn forget_member_files(r: &mut Room, id: u16) {
+    r.attachments.retain(|_, a| !matches!(a.data, Held::Sender { owner, .. } if owner == id));
+    let gone: Vec<u32> = r.relays.iter().filter(|(_, rl)| rl.owner == id).map(|(rid, _)| *rid).collect();
+    for rid in gone {
+        if let Some(rl) = r.relays.remove(&rid) {
+            finish_relay(rl);
         }
     }
 }
@@ -666,45 +723,44 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                 send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": error })));
                 return;
             }
-            let path = r.dir.join(format!("up-{id}-{tid}.part"));
-            match File::create(&path) {
-                Ok(file) => {
-                    r.stored += size;
-                    uploads.insert(tid, Upload { file, path, name, size, got: 0 });
-                }
-                Err(_) => send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": "The host couldn't store the file." }))),
+            let mut data = Vec::new();
+            if data.try_reserve_exact(size as usize).is_err() {
+                send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": "The host doesn't have the memory for that file." })));
+                return;
             }
+            r.stored += size;
+            uploads.insert(tid, Upload { data, name, size });
+        }
+        "attach.offer" => {
+            // Too big to keep in the host's memory: it stays on the sender's
+            // PC, and only its name and size are posted.
+            let tid = msg["tid"].as_u64().unwrap_or(0) as u32;
+            let size = msg["size"].as_u64().unwrap_or(0);
+            let name = clean(msg["name"].as_str().unwrap_or("file"), 120);
+            let offers = r.attachments.values().filter(|a| matches!(a.data, Held::Sender { .. })).count();
+            let err = if size == 0 {
+                Some("That file is empty.")
+            } else if offers >= MAX_OFFERS {
+                Some("This room has too many large files waiting to be downloaded.")
+            } else {
+                None
+            };
+            if let Some(error) = err {
+                send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": error })));
+                return;
+            }
+            post_attachment(r, me, msg, Held::Sender { owner: id, tid }, name, size);
+            send(reply, wire::json(&json!({ "t": "attach.ok", "tid": tid })));
         }
         "attach.end" => {
             let tid = msg["tid"].as_u64().unwrap_or(0) as u32;
             let Some(u) = uploads.remove(&tid) else { return };
-            drop(u.file);
-            if u.got != u.size {
+            if u.data.len() as u64 != u.size {
                 r.stored = r.stored.saturating_sub(u.size);
-                let _ = std::fs::remove_file(&u.path);
                 send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": "The upload was cut short." })));
                 return;
             }
-            let aid = r.next_attachment;
-            r.next_attachment += 1;
-            let path = r.dir.join(format!("a{aid}"));
-            let _ = std::fs::rename(&u.path, &path);
-            r.attachments.insert(aid, Attachment { path, name: u.name.clone(), size: u.size });
-            let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
-            let ch = resolve_text_channel(r, msg["channel"].as_u64());
-            let name = r.members[me].name.clone();
-            let mut out = json!({
-                "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now(),
-                "file": { "aid": aid, "name": u.name, "size": u.size, "image": is_image(&u.name) },
-            });
-            if let Some((rid, rauthor, rtext)) = reply_snippet(r, ch, msg["replyTo"].as_u64()) {
-                out["replyTo"] = json!(rid);
-                out["replyAuthor"] = json!(rauthor);
-                out["replyText"] = json!(rtext);
-            }
-            r.next_msg += 1;
-            push_history(r, ch, out.clone());
-            broadcast(r, &out);
+            post_attachment(r, me, msg, Held::Memory(Arc::new(u.data)), u.name, u.size);
             send(reply, wire::json(&json!({ "t": "attach.ok", "tid": tid })));
         }
         "attach.get" => {
@@ -714,31 +770,76 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                 send(&out, wire::json(&json!({ "t": "attach.missing", "aid": aid })));
                 return;
             };
-            let (path, name, size) = (a.path.clone(), a.name.clone(), a.size);
-            // Streamed from its own thread, waiting on the member's queue
-            // rather than dropping chunks the way voice does.
-            std::thread::spawn(move || {
-                let Ok(mut f) = File::open(&path) else { return };
-                let start = json!({ "t": "attach.start", "aid": aid, "name": name, "size": size });
-                if out.send(Out::Frame(wire::json(&start))).is_err() {
-                    return;
-                }
-                let mut buf = vec![0u8; wire::FILE_CHUNK];
-                loop {
-                    match f.read(&mut buf) {
-                        Ok(0) | Err(_) => break,
-                        Ok(n) => {
-                            if out.send(Out::Frame(wire::binary(wire::FILE, &aid.to_be_bytes(), &buf[..n]))).is_err() {
+            let (name, size) = (a.name.clone(), a.size);
+            let start = json!({ "t": "attach.start", "aid": aid, "name": name, "size": size });
+            match &a.data {
+                Held::Memory(data) => {
+                    let data = data.clone();
+                    // Streamed from its own thread, waiting on the member's queue
+                    // rather than dropping chunks the way voice does.
+                    std::thread::spawn(move || {
+                        if out.send(Out::Frame(wire::json(&start))).is_err() {
+                            return;
+                        }
+                        for chunk in data.chunks(wire::FILE_CHUNK) {
+                            if out.send(Out::Frame(wire::binary(wire::FILE, &aid.to_be_bytes(), chunk))).is_err() {
                                 return;
                             }
                         }
-                    }
+                        let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.done", "aid": aid }))));
+                    });
                 }
-                let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.done", "aid": aid }))));
-            });
+                &Held::Sender { owner, tid } => {
+                    // Ask the sender's PC for it; the room passes it on.
+                    let Some(sender) = r.members.iter().find(|m| m.id == owner).map(Member::files) else {
+                        send(&out, wire::json(&json!({ "t": "attach.missing", "aid": aid, "error": "The sender left, so that file is gone." })));
+                        return;
+                    };
+                    let rid = r.next_relay;
+                    r.next_relay = r.next_relay.wrapping_add(1).max(1);
+                    send(&out, wire::json(&start));
+                    r.relays.insert(rid, Relay { aid, owner, to: out, size, got: 0 });
+                    send(&sender, wire::json(&json!({ "t": "attach.pull", "tid": tid, "rid": rid })));
+                }
+            }
+        }
+        "attach.push.done" | "attach.push.err" => {
+            // The sender has sent all of a relayed file, or couldn't.
+            let rid = msg["rid"].as_u64().unwrap_or(0) as u32;
+            if r.relays.get(&rid).is_some_and(|rl| rl.owner == id) {
+                finish_relay(r.relays.remove(&rid).unwrap());
+            }
         }
         _ => {}
     }
+}
+
+/// Posts a new attachment in chat from member `me`, with the text and reply
+/// that came with it.
+fn post_attachment(r: &mut Room, me: usize, msg: &Value, data: Held, fname: String, size: u64) {
+    let id = r.members[me].id;
+    let aid = r.next_attachment;
+    r.next_attachment += 1;
+    let on_sender = matches!(data, Held::Sender { .. });
+    r.attachments.insert(aid, Attachment { data, name: fname.clone(), size });
+    let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
+    let ch = resolve_text_channel(r, msg["channel"].as_u64());
+    let name = r.members[me].name.clone();
+    let mut file = json!({ "aid": aid, "name": fname, "size": size, "image": is_image(&fname) });
+    if on_sender {
+        file["onSender"] = json!(true);
+    }
+    let mut out = json!({
+        "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now(), "file": file,
+    });
+    if let Some((rid, rauthor, rtext)) = reply_snippet(r, ch, msg["replyTo"].as_u64()) {
+        out["replyTo"] = json!(rid);
+        out["replyAuthor"] = json!(rauthor);
+        out["replyText"] = json!(rtext);
+    }
+    r.next_msg += 1;
+    push_history(r, ch, out.clone());
+    broadcast(r, &out);
 }
 
 fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
@@ -817,6 +918,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             "host": host,
             "key": key,
             "udp": true,
+            // Files over MAX_ATTACHMENT can be offered from the sender's PC.
+            "offers": true,
             "media": media_json(&r),
             "v": PROTOCOL,
         });
@@ -840,6 +943,10 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
         // Attachments from a member without a files connection.
         if kind == wire::FILE {
             file_chunk(room, &mut uploads, &body, &tx);
+            continue;
+        }
+        if kind == wire::RELAY {
+            relay_chunk(room, id, &body, &tx);
             continue;
         }
 
@@ -1072,7 +1179,9 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                 }
             }
 
-            "attach.begin" | "attach.end" | "attach.get" => attachment(&mut r, me, &msg, &mut uploads, &tx),
+            "attach.begin" | "attach.end" | "attach.get" | "attach.offer" | "attach.push.done" | "attach.push.err" => {
+                attachment(&mut r, me, &msg, &mut uploads, &tx)
+            }
 
             // ------------------------------------------------- host controls
             "room.rename" => {
@@ -1228,6 +1337,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         // the closed socket (on Windows a blocked read may not wake).
                         // Anything more they send finds no member and ends their thread.
                         let m = r.members.remove(t);
+                        forget_member_files(&mut r, m.id);
                         let bye = json!({ "t": "closed", "reason": format!("{host_name} disconnected you from the room.") });
                         let _ = m.tx.try_send(Out::Frame(wire::json(&bye)));
                         m.close();
@@ -1252,6 +1362,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     let mut r = room.lock().unwrap();
     if let Some(pos) = r.members.iter().position(|m| m.id == id) {
         let m = r.members.remove(pos);
+        forget_member_files(&mut r, id);
         m.close();
         for o in r.members.iter_mut() {
             o.unwatch(id);
@@ -1301,6 +1412,10 @@ fn serve_side(mut reader: TcpStream, hello: &Value, room: &Arc<Mutex<Room>>) {
         };
         if kind == wire::FILE {
             file_chunk(room, &mut uploads, &body, &tx);
+            continue;
+        }
+        if kind == wire::RELAY {
+            relay_chunk(room, id, &body, &tx);
             continue;
         }
         let mut r = room.lock().unwrap();

@@ -220,10 +220,15 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   viewer doing best falls behind (your own connection, or the host's, which
   everyone shares) is the bitrate lowered, down to a fifth of the chosen
   quality, until it can keep up; the stats say so while it's lowered.
-- **Attach files** in chat with the **+** button, or drop them on the room (up to
-  100 MB each), sent over the official TailCat TCP tunnel. Images up to 8 MB
-  show inline (click to open the lightbox); anything can be downloaded to your
-  Downloads folder. Attachments live only as long as the room.
+- **Attach files** in chat with the **+** button, or drop them on the room,
+  sent over the official TailCat TCP tunnel. Files up to 100 MB are kept in the
+  host's memory (up to 512 MB per room), never written to the host's disk.
+  Bigger files stay on the sender's PC: chat shows only their name and size,
+  and they're streamed through the room only when someone clicks Download (so
+  the sender has to stay in the room). Images up to 8 MB show inline, held in
+  memory only (click to open the lightbox); anything can be downloaded to your
+  Downloads folder, which is the only time a file is written to disk.
+  Attachments live only as long as the room.
 - **Right-click someone** for their volume (0–200%) and **Mute for me**. These
   only change what you hear, and are remembered by name.
 - The **host** can also add/edit/remove text and voice channels, rename the

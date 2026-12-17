@@ -170,14 +170,21 @@ fn share_thumbs(id: &str, control: &crate::capture::Control, tx: &std::sync::mps
 /// Images up to this size are fetched as soon as they're posted, to show inline.
 const PREVIEW_MAX: u64 = 8 * 1024 * 1024;
 
-/// Where room files live while a room is open; removed when it closes.
-pub fn rooms_dir() -> std::path::PathBuf {
-    crate::portable::data_dir().join("rooms")
+/// Inline image previews, by room generation and attachment id. Kept in
+/// memory only, never written to disk, and dropped when the room closes.
+static PREVIEWS: Mutex<std::collections::BTreeMap<(u64, u32), Arc<Vec<u8>>>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// An inline image preview of the room `gen`, for the page.
+pub fn preview(gen: u64, aid: u32) -> Option<Arc<Vec<u8>>> {
+    PREVIEWS.lock().unwrap_or_else(|e| e.into_inner()).get(&(gen, aid)).cloned()
 }
 
-/// Inline image previews for the current room, by generation.
-pub fn preview_dir(gen: u64) -> std::path::PathBuf {
-    crate::portable::data_dir().join("cache").join(format!("room{gen}"))
+fn keep_preview(gen: u64, aid: u32, data: Vec<u8>) {
+    PREVIEWS.lock().unwrap_or_else(|e| e.into_inner()).insert((gen, aid), Arc::new(data));
+}
+
+fn forget_previews(gen: u64) {
+    PREVIEWS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(g, _), _| *g != gen);
 }
 
 struct UploadState {
@@ -417,7 +424,7 @@ impl Voip {
         self.speaking.clear();
         self.pings.clear();
         self.link = Link::default();
-        let _ = std::fs::remove_dir_all(preview_dir(self.gen));
+        forget_previews(self.gen);
         self.is_host = false;
         self.room_notice.clear();
         self.sharing = None;
@@ -454,7 +461,7 @@ impl Voip {
             Ok(n) => n,
             Err(e) => return self.error = e,
         };
-        let srv = match server::RoomServer::start(room, rooms_dir()) {
+        let srv = match server::RoomServer::start(room) {
             Ok(s) => s,
             Err(e) => return self.error = e,
         };
@@ -1215,13 +1222,13 @@ impl Voip {
 
     fn maybe_preview(&mut self, msg: &Value) {
         let f = &msg["file"];
-        if f["image"] != true || f["size"].as_u64().unwrap_or(u64::MAX) > PREVIEW_MAX {
+        if f["image"] != true || f["onSender"] == true || f["size"].as_u64().unwrap_or(u64::MAX) > PREVIEW_MAX {
             return;
         }
         let aid = f["aid"].as_u64().unwrap_or(0) as u32;
         if let (Some(c), false) = (&self.conn, self.previews.contains_key(&aid)) {
             self.previews.insert(aid, false);
-            c.fetch(aid, client::Fetch { dir: preview_dir(self.gen), preview: true });
+            c.fetch(aid, client::Fetch { dir: std::path::PathBuf::new(), preview: true });
         }
     }
 

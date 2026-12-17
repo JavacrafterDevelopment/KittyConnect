@@ -1751,7 +1751,7 @@ function renderMessages(v, chObj) {
                ${pinned ? '<span class="dc-msg-pin" title="Pinned message">📌</span>' : ''}
              </div>`}
         ${bodyHtml}
-        ${m.file ? attachmentHtml(m.file, v) : ''}
+        ${m.file ? attachmentHtml(m.file, v, mine ? null : m.name) : ''}
         ${reactionsHtml}
       </div>`;
   }).join('');
@@ -2739,13 +2739,21 @@ $('voip-chat').addEventListener('scroll', () => {
   chatPinned = list.scrollHeight - list.scrollTop - list.clientHeight < 30;
 });
 
-function attachmentHtml(f, v) {
+/* `from` is who posted it, or null for your own. Files over 100 MB stay on
+   the sender's PC (not with the host) and only come across when downloaded. */
+function attachmentHtml(f, v, from) {
   const d = v.downloads[String(f.aid)];
   const img = v.previews.includes(f.aid)
     ? `<span class="att-img-slot" data-src="/att/${v.gen}/${f.aid}" data-alt="${esc(f.name)}"></span>`
     : '';
   let action = `<button class="btn small" data-dl="${f.aid}">${ICON_DL} Download</button>`;
   let meta = size(f.size);
+  if (f.onSender) {
+    meta += from
+      ? ` · on ${from}'s PC, sent when you download it`
+      : ' · stays on your PC, sent when someone downloads it (stay in the room)';
+    if (!from) action = '';
+  }
   if (d && d.st === 'downloading') {
     action = '';
     meta = d.size ? `${size(d.got)} of ${size(d.size)} · ${pct(d.got, d.size)}%` : 'Starting…';
