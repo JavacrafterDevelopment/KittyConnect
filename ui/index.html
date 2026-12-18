@@ -588,6 +588,17 @@
                 <div class="dc-ch-list" id="voip-tchannels"></div>
               </div>
 
+              <!-- Direct Messages (end-to-end encrypted between the two) -->
+              <div class="dc-cat hide" id="voip-dm-cat">
+                <div class="dc-cat-head">
+                  <button type="button" class="dc-cat-toggle" data-cat-toggle="dm">
+                    <span class="dc-cat-label">Direct Messages</span>
+                    <svg class="dc-cat-chev" width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M4 6l4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                  </button>
+                </div>
+                <div class="dc-ch-list" id="voip-dms"></div>
+              </div>
+
               <!-- Voice Channels Category -->
               <div class="dc-cat" id="voip-vc-cat">
                 <div class="dc-cat-head">
@@ -1393,6 +1404,18 @@
         <span class="dc-field-label">Channel Topic (optional)</span>
         <input id="voip-tc-topic" class="dc-modal-input" maxlength="200" placeholder="Let everyone know what this channel is for" autocomplete="off">
       </label>
+      <label class="dc-field">
+        <span class="dc-field-label">Disappearing Messages</span>
+        <select id="voip-tc-ttl" class="dc-modal-input">
+          <option value="0">Off</option>
+          <option value="30">30 seconds</option>
+          <option value="300">5 minutes</option>
+          <option value="3600">1 hour</option>
+          <option value="86400">24 hours</option>
+          <option value="604800">7 days</option>
+        </select>
+        <span class="dc-hint">New messages, and their photos and videos, are deleted for everyone after this long.</span>
+      </label>
       <div class="dc-modal-foot">
         <button type="button" class="dc-btn danger hide" id="voip-tc-delete">Delete Channel</button>
         <span class="grow"></span>
@@ -1400,6 +1423,26 @@
         <button type="submit" class="dc-btn primary" id="voip-tc-submit">Create Channel</button>
       </div>
     </form>
+  </div>
+
+  <!-- Safety code: compare it to rule out anyone in the middle -->
+  <div class="modal dc-modal hide" id="voip-verify-modal" role="dialog" aria-labelledby="voip-verify-title">
+    <div class="modal-card dc-modal-card small">
+      <div class="card-head">
+        <h3 id="voip-verify-title">Safety code</h3>
+        <button type="button" class="dc-ico-btn" data-close-modal="voip-verify-modal" title="Close">×</button>
+      </div>
+      <p class="dc-hint" id="voip-verify-who"></p>
+      <code class="dc-safety" id="voip-verify-code"></code>
+      <p class="dc-hint">Everything in this room is end-to-end encrypted (with post-quantum hybrid keys, X25519 and ML-KEM-768):
+        the host's PC passes it along without being able to read or hear it. Compare this code with theirs, out loud in voice
+        or another way you trust. If it's the same, nobody is in the middle. If it isn't, someone is: leave the room.
+        The code is new each time either of you joins.</p>
+      <div class="dc-modal-foot">
+        <span class="grow"></span>
+        <button type="button" class="dc-btn primary" data-close-modal="voip-verify-modal">Done</button>
+      </div>
+    </div>
   </div>
 
   <!-- Create / Edit Voice Channel Modal -->
