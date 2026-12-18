@@ -77,7 +77,7 @@ fn outdated(v: u32, keep_from: Option<u32>) -> bool {
 }
 
 /// One person's code for the hub.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct Entry {
     pub name: String,
     pub code: String,
@@ -93,6 +93,21 @@ pub struct Entry {
     /// merged message really is theirs (see [`crate::roomhist`]).
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub sign: String,
+    /// Their fixed address for the saved rooms of this hub they host (a
+    /// `kitty:voip:` code, 0.20.9 on; empty before), so anyone opening a
+    /// saved room can look for whoever has it open, hub open or not.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room: String,
+}
+
+/// A room address from a message: a hybrid `kitty:voip:` code written out
+/// clean, or nothing.
+pub fn clean_room(s: &str) -> String {
+    code::parse(s)
+        .ok()
+        .filter(|c| c.kind == Kind::Voip && crate::tailcat::to_hybrid(&c.addr).as_deref() == Some(c.addr.as_str()))
+        .and_then(|c| code::canonical(&c))
+        .unwrap_or_default()
 }
 
 /// A signing key from a message: a real Ed25519 key, or nothing.
@@ -148,6 +163,14 @@ pub struct Saved {
     /// The format it was saved in ([`HUB_FORMAT`]; 0 if it didn't say).
     #[serde(default)]
     pub v: u32,
+    /// Our fixed address for the saved rooms of this hub we host: the local
+    /// port the room listens on, and its code (our own TailCat key for it,
+    /// `room.key.private.json`, made with `tailcat genkey` like the hub's).
+    /// 0 and empty until it's made (0.20.9 on).
+    #[serde(default)]
+    pub room_port: u16,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub room_code: String,
 }
 
 pub fn now() -> u64 {
@@ -210,6 +233,11 @@ impl Store {
     /// Where TailCat keeps our key for this hub.
     pub fn key_path(&self, id: &str) -> Option<PathBuf> {
         self.dir(id).map(|d| d.join("key.private.json"))
+    }
+
+    /// Where TailCat keeps our key for hosting this hub's saved rooms.
+    pub fn room_key_path(&self, id: &str) -> Option<PathBuf> {
+        self.dir(id).map(|d| d.join("room.key.private.json"))
     }
 
     /// Every saved hub that hasn't expired, soonest to expire first. Expired
@@ -276,7 +304,7 @@ pub fn entry(name: &str, code_text: &str, at: u64, v: u32) -> Option<Entry> {
     if name.is_empty() {
         name = "Someone".into();
     }
-    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v, sign: String::new() })
+    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v, ..Entry::default() })
 }
 
 /// A format number from a message (`"v"`): 0 if it doesn't say.
@@ -353,9 +381,10 @@ fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry],
         if outdated(e.v, keep_from) {
             continue;
         }
-        let sign = clean_sign(&e.sign);
+        let (sign, room) = (clean_sign(&e.sign), clean_room(&e.room));
         let Some(mut e) = entry(&e.name, &e.code, e.at, e.v) else { continue };
         e.sign = sign;
+        e.room = room;
         if let Some(g) = gone.iter().find(|g| g.code == e.code) {
             if g.at >= e.at {
                 continue;
@@ -368,11 +397,20 @@ fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry],
             // that doesn't say can't make it look older.
             let v = b.v.max(e.v);
             if e.at > b.at {
+                // A newer entry from an app that doesn't know about room
+                // addresses (or a name change) keeps the one we know.
+                let room = if e.room.is_empty() { std::mem::take(&mut b.room) } else { e.room.clone() };
                 *b = e;
-            } else if e.at == b.at && b.sign.is_empty() && !e.sign.is_empty() {
-                // The same entry from a copy that knows their signing key
-                // (an older app passing it on leaves it out).
-                b.sign = e.sign;
+                b.room = room;
+            } else if e.at == b.at {
+                // The same entry from a copy that knows their signing key or
+                // room address (an older app passing it on leaves them out).
+                if b.sign.is_empty() && !e.sign.is_empty() {
+                    b.sign = e.sign;
+                }
+                if b.room.is_empty() && !e.room.is_empty() {
+                    b.room = e.room;
+                }
             }
             b.v = v;
         } else if book.len() < MAX_BOOK {
@@ -468,7 +506,7 @@ mod tests {
     }
 
     fn e(name: &str, code: &str, at: u64) -> Entry {
-        Entry { name: name.into(), code: code.into(), at, v: 0, sign: String::new() }
+        Entry { name: name.into(), code: code.into(), at, ..Entry::default() }
     }
 
     fn g(code: &str, at: u64) -> Gone {
@@ -495,6 +533,26 @@ mod tests {
 
     /// Away for two weeks with an old book: rejoining brings the new people
     /// in, and the old book changes nothing that's newer.
+    #[test]
+    fn room_addresses_ride_along_in_the_book_and_old_apps_cant_drop_them() {
+        let room = code::voip(23000, &crate::tailcat::to_hybrid(&addr_a()).unwrap());
+        assert_eq!(clean_room(&room), room);
+        assert_eq!(clean_room("kitty:voip:nonsense"), "");
+        assert_eq!(clean_room(&code::hub(23000, &addr_a())), "", "a hub code isn't a room address");
+        let (mut book, mut gone) = (vec![e("Kit", &code::hub(21001, &addr_a()), 10)], Vec::new());
+        // Kit's room address arrives with the same entry from a newer app.
+        let with = Entry { room: room.clone(), ..e("Kit", &code::hub(21001, &addr_a()), 10) };
+        assert!(merge(&mut book, &mut gone, &[with], &[]));
+        assert_eq!(book[0].room, room);
+        // A newer entry from an older app (a name change) keeps it.
+        assert!(merge(&mut book, &mut gone, &[e("Kitty", &code::hub(21001, &addr_a()), 20)], &[]));
+        assert_eq!((book[0].name.as_str(), book[0].room.as_str()), ("Kitty", room.as_str()));
+        // Junk is never kept.
+        let junk = Entry { room: "kitty:voip:junk".into(), ..e("Kitty", &code::hub(21001, &addr_a()), 30) };
+        merge(&mut book, &mut gone, &[junk], &[]);
+        assert_eq!(book[0].room, room);
+    }
+
     #[test]
     fn an_old_copy_catches_up_and_cant_undo_anything() {
         let (kit, jo, sam, zed) = (code::hub(21001, &addr_a()), code::hub(21002, &addr_b()), code::hub(21003, &addr_a()), code::hub(21004, &addr_b()));
@@ -562,6 +620,8 @@ mod tests {
             gone: vec![g(&old(4), 40)],
             updated: 5,
             v: 0,
+            room_port: 0,
+            room_code: String::new(),
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "the key").unwrap();
@@ -596,6 +656,8 @@ mod tests {
             gone: Vec::new(),
             updated: 0,
             v: HUB_FORMAT,
+            room_port: 0,
+            room_code: String::new(),
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "{}").unwrap();
@@ -639,7 +701,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kc-hubs-{}", new_id()));
         let st = Store::at(root.clone());
         let save = |v: u32, book: Vec<Entry>| {
-            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, &addr_a()), book, gone: Vec::new(), updated: 0, v };
+            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, &addr_a()), book, gone: Vec::new(), updated: 0, v, room_port: 0, room_code: String::new() };
             std::fs::write(st.prepare(&s.id).unwrap(), "{}").unwrap();
             st.store(&s).unwrap();
             s

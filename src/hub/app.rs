@@ -112,6 +112,8 @@ pub struct Hub {
     pub(super) sessions_sent: Vec<(String, Value)>,
     /// The activity we've told the hub, if any: (app name, text).
     pub(super) activity_sent: Option<(String, String)>,
+    /// Saved hubs whose room key is being made (None) or failed to be (when).
+    pub(super) room_keys: HashMap<String, Option<Instant>>,
 }
 
 /// How long a saved hub's host can be gone before someone else takes over.
@@ -171,6 +173,7 @@ impl Default for Hub {
             sessions: Vec::new(),
             sessions_sent: Vec::new(),
             activity_sent: None,
+            room_keys: HashMap::new(),
         }
     }
 }
@@ -324,6 +327,8 @@ impl Hub {
             gone: Vec::new(),
             updated: 0,
             v: hubstore::HUB_FORMAT,
+            room_port: 0,
+            room_code: String::new(),
         };
         self.make_key(saved, true, proxy, "create");
     }
@@ -350,6 +355,8 @@ impl Hub {
             gone: self.gone.clone(),
             updated: 0,
             v: hubstore::HUB_FORMAT,
+            room_port: 0,
+            room_code: String::new(),
         };
         self.make_key(saved, false, proxy, "save");
     }
@@ -393,7 +400,7 @@ impl Hub {
         };
         saved.code = code::hub(saved.port, &addr);
         let me = clean(my_name, crate::peers::MAX_NAME);
-        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now(), v: hubstore::HUB_FORMAT, sign: String::new() };
+        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now(), v: hubstore::HUB_FORMAT, ..Entry::default() };
         hubstore::merge(&mut saved.book, &mut saved.gone, &[mine], &[]);
         if let Err(e) = self.store.store(&saved) {
             self.store.delete(&saved.id);
@@ -467,7 +474,8 @@ impl Hub {
         let (Some(c), Some(s)) = (&self.conn, self.saved_id.as_ref().and_then(|id| self.saved.iter().find(|s| s.id == *id))) else { return };
         // Our key for signing saved room history goes in the address book.
         let sign = self.store.dir_of(&s.id).and_then(|d| crate::roomhist::Identity::load_or_make(&d).ok()).map(|i| i.public());
-        c.send(json!({ "op": "address", "code": s.code, "v": s.v, "sign": sign }));
+        // And our fixed address for the saved rooms we host (0.20.9 on).
+        c.send(json!({ "op": "address", "code": s.code, "v": s.v, "sign": sign, "room": s.room_code }));
         c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone }));
     }
 
@@ -655,14 +663,10 @@ impl Hub {
                 expires: s.expires,
                 keys: s.book.iter().filter(|e| !e.sign.is_empty()).map(|e| (e.sign.clone(), e.name.clone())).collect(),
                 dir: self.store.dir_of(&s.id),
+                rooms: self.room_addrs(&s.id),
+                mine: self.my_room_addr(&s.id),
             })
             .collect()
-    }
-
-    /// Offers in the hub for a saved room: whoever has it open (their hub
-    /// member id and the room's code).
-    pub fn room_offers(&self, room: &str) -> Vec<(u64, String)> {
-        self.offers.iter().filter(|o| o["room"] == room).filter_map(|o| Some((o["from"].as_u64()?, o["code"].as_str()?.to_string()))).collect()
     }
 
     /// The game API: the sessions our games host now, as (sid, app id,

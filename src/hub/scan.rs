@@ -7,6 +7,9 @@ use super::*;
 pub(super) const SCAN_AT_ONCE: usize = 8;
 /// How long Scan waits for each copy to answer.
 pub(super) const SCAN_WAIT: Duration = Duration::from_secs(20);
+/// Open: if nobody has answered by now, ours opens straight away (the rest
+/// of the looks go on; a copy found later joins up with ours).
+pub(super) const OPEN_FIRST: Duration = Duration::from_secs(5);
 /// While we host a saved hub, how long until we look again for another copy
 /// of it that's open too (someone took over while we were gone, or opened
 /// theirs not knowing where it was): soon at first, then every minute.
@@ -49,32 +52,34 @@ pub(super) struct Scan {
     pub(super) no: u64,
     /// Ends the checks still going, once they're no use.
     pub(super) stop: Arc<Stop>,
+    /// When it started.
+    pub(super) started: Option<Instant>,
 }
 
 /// Ends a scan's checks early (we joined or opened a hub, or Cancel): none
 /// more start, and the TailCat of each one still going is closed, which ends
 /// its wait at once.
 #[derive(Default)]
-pub(super) struct Stop {
-    pub(super) stopped: AtomicBool,
+pub struct Stop {
+    pub(crate) stopped: AtomicBool,
     pub(super) running: Mutex<Vec<Arc<Mutex<Option<Proc>>>>>,
 }
 
 impl Stop {
-    pub(super) fn stop(&self) {
+    pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         for p in self.running.lock().unwrap().drain(..) {
             p.lock().unwrap().take();
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
 
     /// Keeps a check's TailCat where `stop` can close it; None (and it's
     /// closed) if the scan has been stopped already.
-    pub(super) fn hold(&self, p: Proc) -> Option<Arc<Mutex<Option<Proc>>>> {
+    pub fn hold(&self, p: Proc) -> Option<Arc<Mutex<Option<Proc>>>> {
         let mut running = self.running.lock().unwrap();
         if self.is_stopped() {
             return None;
@@ -126,7 +131,7 @@ impl Hub {
         let no = self.scan_no;
         let seen = targets.iter().map(|e| e.code.clone()).collect();
         let stop = Arc::new(Stop::default());
-        self.scans.insert(id.to_string(), Scan { total: targets.len(), open_after, quiet, no, seen, stop: stop.clone(), ..Scan::default() });
+        self.scans.insert(id.to_string(), Scan { total: targets.len(), open_after, quiet, no, seen, stop: stop.clone(), started: Some(Instant::now()), ..Scan::default() });
         // Our own looks while we host it say so, so a copy we find looks back.
         let mine = quiet.then(|| self.saved.iter().find(|s| s.id == id).map(|s| s.code.clone())).flatten();
         if quiet {
@@ -135,6 +140,15 @@ impl Hub {
         if !targets.is_empty() {
             look(targets, id.to_string(), no, self.tag, mine, stop, proxy);
         }
+    }
+
+    /// Every second: an Open whose scan has found nobody within
+    /// [`OPEN_FIRST`] opens ours now rather than wait for every look to
+    /// time out. Returns the hub to open.
+    pub fn open_due(&mut self) -> Option<String> {
+        let (id, sc) = self.scans.iter_mut().find(|(_, sc)| sc.open_after && sc.hits.is_empty() && sc.started.is_some_and(|t| t.elapsed() >= OPEN_FIRST))?;
+        sc.open_after = false;
+        Some(id.clone())
     }
 
     /// Ends the checks still going (of hub `only`, or every hub's): we've
@@ -176,7 +190,7 @@ impl Hub {
         }
         // Whose it is, if they're in our book; the look finds out anyway.
         let name = s.book.iter().find(|e| e.code == code).map(|e| e.name.clone()).unwrap_or_else(|| "Someone".into());
-        let target = Entry { name, code: code.to_string(), at: 0, v: 0, sign: String::new() };
+        let target = Entry { name, code: code.to_string(), ..Entry::default() };
         self.start_scan(&id, vec![target], false, true, &proxy);
     }
 

@@ -406,11 +406,16 @@ impl Drop for Engine {
     }
 }
 
-fn collect_device_names<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::DevicesError>) -> Vec<String> {
+/// A device's name, as people know it (cpal 0.18: from its description).
+pub(crate) fn device_name(d: &cpal::Device) -> Result<String, cpal::Error> {
+    d.description().map(|desc| desc.name().to_string())
+}
+
+fn collect_device_names<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::Error>) -> Vec<String> {
     let mut out = Vec::new();
     if let Ok(iter) = devs {
         for d in iter {
-            if let Ok(name) = d.name() {
+            if let Ok(name) = device_name(&d) {
                 let name = name.trim().to_string();
                 if !name.is_empty() && !out.contains(&name) {
                     out.push(name);
@@ -421,8 +426,8 @@ fn collect_device_names<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::
     out
 }
 
-fn find_device_by_name<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::DevicesError>, name: &str) -> Option<cpal::Device> {
-    devs.ok()?.find(|d| d.name().is_ok_and(|n| n.trim() == name))
+fn find_device_by_name<I: Iterator<Item = cpal::Device>>(devs: Result<I, cpal::Error>, name: &str) -> Option<cpal::Device> {
+    devs.ok()?.find(|d| device_name(d).is_ok_and(|n| n.trim() == name))
 }
 
 /// Available audio device names: (microphones, speakers/headphones).
@@ -486,7 +491,7 @@ impl Engine {
             let sink: Sink = Box::new(move |d| out.urgent(d));
             let input = mic.as_ref().map(|d| Capture::new(sink, m, l, t, settings, played).and_then(|c| build_input(d, c)));
             let mic_name = match (&mic, &input) {
-                (Some(d), Some(Ok(_))) => d.name().unwrap_or_else(|_| "Microphone".into()),
+                (Some(d), Some(Ok(_))) => device_name(d).unwrap_or_else(|_| "Microphone".into()),
                 (Some(_), Some(Err(e))) => format!("Microphone unavailable ({e})"),
                 _ => "No microphone found".into(),
             };
@@ -497,7 +502,7 @@ impl Engine {
             if let Some(Ok(i)) = &input {
                 let _ = i.play();
             }
-            let _ = ready_tx.send(Ok((mic_name, speaker.name().unwrap_or_else(|_| "Speakers".into()))));
+            let _ = ready_tx.send(Ok((mic_name, device_name(&speaker).unwrap_or_else(|_| "Speakers".into()))));
             // The streams live on this thread (they aren't Send) until stopped.
             while !s.load(Ordering::Relaxed) {
                 std::thread::sleep(Duration::from_millis(50));
@@ -668,7 +673,7 @@ impl Capture {
 fn build_input(device: &cpal::Device, mut cap: Capture) -> Result<cpal::Stream, String> {
     let config = device.default_input_config().map_err(|e| e.to_string())?;
     cap.channels = config.channels().max(1) as usize;
-    cap.resampler = Resampler::new(config.sample_rate().0, RATE);
+    cap.resampler = Resampler::new(config.sample_rate(), RATE);
     let stream_config: cpal::StreamConfig = config.clone().into();
     match config.sample_format() {
         SampleFormat::F32 => input_stream::<f32>(device, &stream_config, cap),
@@ -687,7 +692,7 @@ where
     let mut scratch: Vec<f32> = Vec::new();
     device
         .build_input_stream(
-            config,
+            config.clone(),
             move |data: &[T], _| {
                 scratch.clear();
                 scratch.extend(data.iter().map(|s| f32::from_sample_(*s)));
@@ -730,7 +735,7 @@ fn build_output(device: &cpal::Device, mixer: Arc<Mixer>, played: Arc<aec::Refer
         mixer,
         played,
         channels: config.channels().max(1) as usize,
-        resampler: Resampler::new(RATE, config.sample_rate().0),
+        resampler: Resampler::new(RATE, config.sample_rate()),
         chunk: vec![0.0; 480],
         ready: VecDeque::new(),
         scratch: Vec::new(),
@@ -751,7 +756,7 @@ where
 {
     device
         .build_output_stream(
-            config,
+            config.clone(),
             move |data: &mut [T], _| {
                 let ch = pb.channels;
                 for frame in data.chunks_mut(ch) {
@@ -770,6 +775,21 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Listing the PC's microphones and speakers doesn't crash. cpal 0.16
+    /// crashed here on macOS, only in an optimised (release) build: CI also
+    /// runs this test that way on macOS. A PC with no audio devices passes
+    /// with empty lists.
+    #[test]
+    fn audio_devices_can_be_listed() {
+        let (mics, speakers) = list_devices();
+        let host = cpal::default_host();
+        let _ = host.default_input_device().map(|d| device_name(&d));
+        let _ = host.default_output_device().map(|d| device_name(&d));
+        for name in mics.iter().chain(&speakers) {
+            assert!(!name.trim().is_empty());
+        }
+    }
 
     fn capture(settings: Arc<Settings>) -> (Capture, std::sync::mpsc::Receiver<Vec<u8>>) {
         let (tx, rx) = std::sync::mpsc::sync_channel(256);

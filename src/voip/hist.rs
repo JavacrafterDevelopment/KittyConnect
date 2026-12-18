@@ -43,6 +43,11 @@ pub struct HubCtx {
     pub keys: HashMap<String, String>,
     /// Its folder (our signing key for it lives there).
     pub dir: Option<PathBuf>,
+    /// Everyone else's fixed room address in it (0.20.9 on), to look for
+    /// whoever has one of its saved rooms open.
+    pub rooms: Vec<crate::hub::RoomAddr>,
+    /// Ours: the port, TailCat's key file and the code (None until made).
+    pub mine: Option<(u16, PathBuf, String)>,
 }
 
 /// The room we're in, when it's a saved one.
@@ -71,6 +76,8 @@ const PURGE_EVERY: Duration = Duration::from_secs(600);
 const COMPACT_AFTER: usize = 200;
 /// The page is shown this many of a channel's saved messages.
 const VIEW: usize = 500;
+/// How often who's here is written to our copy (when nobody came or went).
+const SEEN_EVERY: Duration = Duration::from_secs(60);
 
 #[derive(Default)]
 pub struct Hist {
@@ -100,6 +107,11 @@ pub struct Hist {
     last_purge: Option<Instant>,
     /// The Hub has said which hubs are saved (until then nothing is swept).
     hubs_known: bool,
+    /// Who has been in the room and when they were last here (by their hub
+    /// key), merged with what other members' copies remember.
+    seen: Vec<roomhist::Seen>,
+    /// When `seen` was last brought up to date (and kept).
+    seen_at: Option<Instant>,
 }
 
 fn aad(from: u16, to: u16) -> Vec<u8> {
@@ -156,6 +168,16 @@ impl Hist {
         self.room.as_ref()
     }
 
+    /// One of our saved hubs, as the Hub last said.
+    pub fn hub_ctx(&self, hub: &str) -> Option<&HubCtx> {
+        self.hubs.get(hub)
+    }
+
+    /// True if the unlocked copy is of the room we're in.
+    pub fn is_open(&self) -> bool {
+        self.opened.is_some()
+    }
+
     /// Our saved hubs (from the Hub). Saved rooms of hubs that are gone go,
     /// history and all.
     pub fn set_hubs(&mut self, list: Vec<HubCtx>) {
@@ -165,7 +187,12 @@ impl Hist {
         let now: HashSet<String> = self.hubs.keys().cloned().collect();
         if before != now || !self.hubs_known {
             self.hubs_known = true;
-            let hubs: Vec<String> = now.into_iter().collect();
+            let mut hubs: Vec<String> = now.into_iter().collect();
+            // The room we're in stays until we leave it, even if its hub
+            // has just expired.
+            if let Some(r) = self.room.as_ref().filter(|r| !hubs.contains(&r.hub)) {
+                hubs.push(r.hub.clone());
+            }
             self.store.sweep(&hubs);
             if self.opened.as_ref().is_some_and(|o| !hubs.contains(&o.room().hub)) {
                 self.opened = None;
@@ -197,7 +224,7 @@ impl Hist {
             return Err("Pick one of your saved hubs.".into());
         }
         let owner = self.key_for(hub).ok_or("Couldn't make your key for that hub.")?;
-        SavedRoom { id: roomhist::new_uid(), hub: hub.into(), name: name.into(), owner, chans: Vec::new(), voice: Vec::new() }
+        SavedRoom { id: roomhist::new_uid(), hub: hub.into(), name: name.into(), owner, ..Default::default() }
             .clean()
             .ok_or_else(|| "That room can't be saved.".to_string())
     }
@@ -209,6 +236,8 @@ impl Hist {
         self.error.clear();
         self.declined = false;
         self.history = None;
+        roomhist::merge_seen(&mut self.seen, &o.room().seen);
+        self.seen_at = None;
         self.opened = Some(o);
         self.refresh_list();
         self.days_sent.clear();
@@ -220,6 +249,7 @@ impl Hist {
     /// The unlocked room, taken out to move to another copy of the same
     /// room (its log written first).
     pub fn take_opened(&mut self) -> Option<Opened> {
+        self.note_seen(true);
         self.flush();
         self.history = None;
         self.opened.take()
@@ -243,7 +273,13 @@ impl Hist {
 
     /// We left the room (or it closed): the room's key goes from memory.
     pub fn leave_room(&mut self) {
+        self.note_seen(true);
         self.flush();
+        // A hub that expired while we were in one of its rooms: its rooms
+        // go now that we've left.
+        self.hubs_known = false;
+        self.seen.clear();
+        self.seen_at = None;
         self.room = None;
         self.details = None;
         self.opened = None;
@@ -252,6 +288,42 @@ impl Hist {
         self.claims.clear();
         self.helloed.clear();
         self.days_sent.clear();
+    }
+
+    /// Everyone here (whose hub key checked out) and us were seen now: kept
+    /// in memory, and in our copy once a minute (or `now`, when someone
+    /// came or went, or we leave).
+    fn note_seen(&mut self, now: bool) {
+        if !self.keeping() || (!now && self.seen_at.is_some_and(|t| t.elapsed() < SEEN_EVERY)) {
+            return;
+        }
+        self.seen_at = Some(Instant::now());
+        let at = crate::hubstore::now();
+        let mut here: Vec<roomhist::Seen> = self.claims.values().filter(|k| self.known(k)).map(|k| roomhist::Seen { k: k.clone(), at }).collect();
+        if let Some(k) = self.my_key() {
+            here.push(roomhist::Seen { k, at });
+        }
+        roomhist::merge_seen(&mut self.seen, &here);
+        let id = self.room.as_ref().map(|r| r.id.clone());
+        if let Some(o) = self.opened.as_mut().filter(|o| Some(&o.room().id) == id.as_ref()) {
+            let _ = o.put_seen(&self.seen);
+        }
+    }
+
+    /// People in the room's hub who have been in it but aren't now, with
+    /// when they were last here (latest first).
+    pub fn offline(&self, _members: &[Value]) -> Vec<(String, u64)> {
+        let Some(c) = self.ctx() else { return Vec::new() };
+        let here: HashSet<&String> = self.claims.values().collect();
+        let me = self.room.as_ref().and_then(|r| self.ids.get(&r.hub)).map(Identity::public);
+        let mut out: Vec<(String, u64)> = self
+            .seen
+            .iter()
+            .filter(|s| !here.contains(&s.k) && Some(&s.k) != me.as_ref())
+            .filter_map(|s| Some((c.keys.get(&s.k)?.clone(), s.at)))
+            .collect();
+        out.sort_by_key(|(_, at)| std::cmp::Reverse(*at));
+        out
     }
 
     /// Writes the room's log whole if it changed a lot.
@@ -287,7 +359,7 @@ impl Hist {
             })
             .collect();
         let voice: Vec<String> = voice.iter().filter_map(|v| v["name"].as_str().map(str::to_string)).collect();
-        self.details = Some(SavedRoom { id: r.id.clone(), hub: r.hub.clone(), name: name.to_string(), owner: r.owner.clone(), chans, voice });
+        self.details = Some(SavedRoom { id: r.id.clone(), hub: r.hub.clone(), name: name.to_string(), owner: r.owner.clone(), chans, voice, seen: Vec::new() });
         if !self.hubs.contains_key(&r.hub) {
             return;
         }
@@ -448,6 +520,10 @@ impl Hist {
     /// the messages to send.
     pub fn tick(&mut self, crypt: &Crypt, members: &[u16]) -> Vec<Value> {
         let mut out = Vec::new();
+        // Someone left: when they were last here is kept now.
+        if self.claims.keys().any(|m| !members.contains(m)) {
+            self.note_seen(true);
+        }
         self.claims.retain(|m, _| members.contains(m));
         self.helloed.retain(|m| members.contains(m));
         self.days_sent.retain(|m| members.contains(m));
@@ -476,6 +552,7 @@ impl Hist {
                 out.extend(self.days_msg(crypt, p));
             }
         }
+        self.note_seen(false);
         if self.last_purge.is_none_or(|t| t.elapsed() > PURGE_EVERY) {
             self.last_purge = Some(Instant::now());
             if let (Some(cut), Some(h)) = (self.cutoff(), self.history.as_mut()) {
@@ -505,8 +582,24 @@ impl Hist {
                     return (out, false);
                 }
                 self.claims.insert(from, k.to_string());
-                if self.trusted(from) && self.history.is_some() {
-                    out.extend(self.days_msg(crypt, from));
+                if self.trusted(from) {
+                    self.seen_at = None;
+                    out.extend(self.sealed(crypt, from, &json!({ "t": "seen", "l": self.seen })));
+                    if self.history.is_some() {
+                        out.extend(self.days_msg(crypt, from));
+                    }
+                }
+            }
+            // Who their copy remembers being here, and when.
+            "seen" => {
+                if !self.trusted(from) {
+                    return (out, false);
+                }
+                let theirs: Vec<roomhist::Seen> = serde_json::from_value(v["l"].clone()).unwrap_or_default();
+                let theirs: Vec<roomhist::Seen> = theirs.into_iter().filter(|s| self.known(&s.k)).collect();
+                if roomhist::merge_seen(&mut self.seen, &theirs) {
+                    self.seen_at = None;
+                    return (out, true);
                 }
             }
             "days" => {
@@ -588,6 +681,8 @@ impl Hist {
         hubs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.hub.cmp(&b.hub)));
         json!({
             "busy": self.busy,
+            // Passwords shorter than this are called weak (but allowed).
+            "weakBelow": roomhist::WEAK_BELOW,
             "error": self.error,
             "notice": self.notice,
             "room": self.room.as_ref().map(|r| json!({

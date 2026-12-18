@@ -85,6 +85,7 @@ use crate::{Log, UserEvent};
 mod app;
 mod client;
 mod events;
+mod rooms;
 mod scan;
 mod server;
 #[cfg(test)]
@@ -92,6 +93,7 @@ mod tests;
 
 pub use app::*;
 pub use client::*;
+pub use rooms::*;
 pub use scan::*;
 pub use server::*;
 

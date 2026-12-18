@@ -16,8 +16,10 @@ pub mod aec;
 pub mod audio;
 pub mod client;
 pub mod crypt;
+pub mod find;
 pub mod hist;
 pub mod media;
+pub mod moves;
 pub mod server;
 pub mod share_audio;
 pub mod wire;
@@ -154,6 +156,8 @@ struct NativeShare {
 }
 
 const CHAT_KEEP: usize = 1200;
+/// How long joining a room may take before it's given up on.
+const JOIN_WAIT: Duration = Duration::from_secs(45);
 /// A file whose message hasn't opened yet (its sender's key hasn't come).
 const NO_KEY: &str = "This file's key hasn't arrived yet. Try again in a moment.";
 /// How often a sharer sends the room a new preview of their share.
@@ -227,6 +231,10 @@ pub struct Voip {
     mode: Mode,
     /// "off" | "starting" | "live" | "ended"
     st: &'static str,
+    /// When joining started: a room that hasn't answered in [`JOIN_WAIT`] is given up on.
+    joining_since: Option<Instant>,
+    /// The code of a room we couldn't reach, for Try again.
+    pub retry: Option<String>,
     error: String,
     pub notice: String,
     room: String,
@@ -313,6 +321,8 @@ pub struct Voip {
     /// Saved room history: the encrypted store, and the room we're in if
     /// it's a saved one (see [`hist`]).
     pub hist: hist::Hist,
+    /// Saved rooms finding each other, joining up and carrying on (see [`moves`]).
+    mv: moves::Moves,
 }
 
 impl Default for Voip {
@@ -321,6 +331,8 @@ impl Default for Voip {
             gen: 0,
             mode: Mode::Off,
             st: "off",
+            joining_since: None,
+            retry: None,
             error: String::new(),
             notice: String::new(),
             room: String::new(),
@@ -384,6 +396,7 @@ impl Default for Voip {
             gains: HashMap::new(),
             audio: Arc::default(),
             hist: hist::Hist::default(),
+            mv: moves::Moves::default(),
         }
     }
 }
@@ -441,6 +454,7 @@ impl Voip {
 
     fn reset(&mut self) {
         self.hist.leave_room();
+        self.mv.reset();
         self.stop_voice();
         self.conn = None;
         self.media_proc = None;
@@ -448,6 +462,7 @@ impl Voip {
         self.server = None;
         self.mode = Mode::Off;
         self.code = None;
+        self.joining_since = None;
         self.my_key.clear();
         self.media_addr = None;
         self.media_error.clear();
@@ -486,10 +501,20 @@ impl Voip {
     /// exposed via official TailCat (TCP); voice and screen sharing via
     /// `kc-voip --udp` (UDP).
     pub fn host(&mut self, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
-        self.host_with(None, room, name, proxy);
+        self.mv.find = None;
+        self.host_with(None, room, name, None, proxy);
     }
 
-    fn host_with(&mut self, saved: Option<&crate::roomhist::SavedRoom>, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+    /// `fixed`: our fixed address for a saved room (port, TailCat's key file,
+    /// code), so whoever opens it finds it there.
+    fn host_with(
+        &mut self,
+        saved: Option<&crate::roomhist::SavedRoom>,
+        room: &str,
+        name: &str,
+        fixed: Option<(u16, std::path::PathBuf, String)>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         self.reset();
         self.proxy = Some(proxy.clone());
         self.error.clear();
@@ -501,7 +526,7 @@ impl Voip {
             Err(e) => return self.error = e,
         };
         let started = match saved {
-            Some(s) => server::RoomServer::start_saved(s),
+            Some(s) => server::RoomServer::start_saved(s, fixed.as_ref().map(|f| f.0)),
             None => server::RoomServer::start(room),
         };
         let srv = match started {
@@ -509,7 +534,10 @@ impl Voip {
             Err(e) => return self.error = e,
         };
         // 1. Official TailCat TCP tunnel for text channels, room control & file attachments.
-        let tcp_args = vec!["serve".into(), "--key=new".into(), srv.port.to_string()];
+        let fixed = fixed.filter(|f| f.0 == srv.port && saved.is_some());
+        let key = fixed.as_ref().map_or_else(|| "--key=new".to_string(), |f| format!("--key={}", f.1.display()));
+        self.mv.fixed = fixed.map(|f| f.2);
+        let tcp_args = vec!["serve".into(), key, srv.port.to_string()];
         match tailcat::spawn(Role::VoipHost, &tcp_args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
@@ -547,6 +575,7 @@ impl Voip {
     /// Joins someone else's room through official TailCat (TCP) and attaches
     /// the dedicated `kc-voip --udp` media tunnel once announced by the room.
     pub fn join(&mut self, input: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+        self.mv.find = None;
         self.reset();
         self.proxy = Some(proxy.clone());
         self.error.clear();
@@ -576,6 +605,8 @@ impl Voip {
         }
         self.conn = Some(client::connect(local, None, name.clone(), None, self.audio.clone(), self.gen, proxy.clone()));
         self.code = Some(code::voip(c.ports[0], &c.addr));
+        self.joining_since = Some(Instant::now());
+        self.retry = None;
         self.my_name = name;
         self.mode = Mode::Joined;
         self.st = "starting";
@@ -659,6 +690,7 @@ impl Voip {
         }
         Some(json!({
             "st": self.st,
+            "retry": self.retry.is_some(),
             "mode": self.mode_name(),
             "room": self.room,
             "me": self.me,
@@ -671,15 +703,22 @@ impl Voip {
     }
 
     pub fn leave(&mut self) {
+        self.mv.find = None;
+        self.mv.after = None;
         self.reset();
         self.st = "off";
         self.chat.clear();
     }
 
     fn end(&mut self, why: String) {
+        // A saved room kept here carries on, at whoever's next in line.
+        let follow = self.plan_follow();
         self.reset();
         self.st = "ended";
         self.notice = why;
+        if let Some((room, opened, next, voice)) = follow {
+            self.follow(room, opened, next, voice);
+        }
     }
 
     // --------------------------------------------------- Discord chat & rooms
@@ -808,10 +847,6 @@ impl Voip {
         }
     }
 
-    /// Opens a saved room again on this PC, and joins it.
-    pub fn host_saved(&mut self, room: &crate::roomhist::SavedRoom, name: &str, proxy: &EventLoopProxy<UserEvent>) {
-        self.host_with(Some(room), &room.name, name, proxy);
-    }
 
     /// The active text channel's saved messages the room no longer has.
     fn history_view(&self) -> Vec<Value> {
@@ -1601,6 +1636,16 @@ impl Voip {
                             }
                         }
                         self.follow_share_sound();
+                        self.on_members();
+                    }
+                    // Our saved room joined another open copy of itself: follow.
+                    "moved" => {
+                        let (code, host) = (m["code"].as_str().unwrap_or("").to_string(), m["host"].as_str().unwrap_or("").to_string());
+                        self.on_moved(&code, &host);
+                    }
+                    // It's about to, at the next quiet moment in voice.
+                    "moving" => {
+                        self.mv.note = (m["on"] == true).then(|| server::clean(m["host"].as_str().unwrap_or(""), 32));
                     }
                     "chat" => {
                         let mut m = m;
@@ -1919,8 +1964,17 @@ impl Voip {
                 c.send(o);
             }
         }
+        let moved = self.mv_tick();
+        // A room that never answers: give up (and offer Try again) rather
+        // than say "Connecting" forever.
+        if self.mode == Mode::Joined && self.st == "starting" && self.joining_since.is_some_and(|t| t.elapsed() > JOIN_WAIT) {
+            let code = self.code.clone();
+            self.end("Couldn't reach the room within 45 seconds. The host may have closed it, or the connection is slow.".into());
+            self.retry = code;
+            return true;
+        }
         if self.mode != Mode::Joined || !self.is_live() {
-            return purged;
+            return purged || moved;
         }
         let now = Instant::now();
         let mut changed = false;
@@ -1941,7 +1995,7 @@ impl Voip {
                 c.send(json!({ "t": "ping", "n": self.ping_n }));
             }
         }
-        changed || purged
+        changed || purged || moved
     }
 
     pub fn shutdown(&mut self) {
@@ -1990,6 +2044,7 @@ impl Voip {
     pub fn json(&self) -> Value {
         json!({
             "st": self.st,
+            "retry": self.retry.is_some(),
             "mode": self.mode_name(),
             "error": self.error,
             "notice": self.notice,
@@ -2032,6 +2087,8 @@ impl Voip {
             // ones the room no longer has), and how history is set up.
             "history": self.history_view(),
             "hist": self.hist.json(),
+            // Saved rooms: a search or move under way, who's connecting, who's offline.
+            "mv": self.moves_json(),
             "activeTextChannel": self.active_channel(),
             "activeDm": match self.active { client::Tgt::Dm(d) => json!(d), _ => Value::Null },
             "dmTimers": self.dm_timers.iter().map(|(id, t)| (id.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),

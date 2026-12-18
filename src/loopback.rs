@@ -28,6 +28,17 @@ pub fn listen() -> io::Result<(TcpListener, Option<TcpListener>)> {
     Err(last.unwrap_or_else(|| io::Error::new(ErrorKind::AddrInUse, "no free port")))
 }
 
+/// Port `port` on 127.0.0.1, with its `[::1]` twin if this PC has IPv6 (a
+/// fixed port a saved code names).
+pub fn listen_at(port: u16) -> io::Result<(TcpListener, Option<TcpListener>)> {
+    let v4 = TcpListener::bind((Ipv4Addr::LOCALHOST, port))?;
+    match TcpListener::bind((Ipv6Addr::LOCALHOST, port)) {
+        Ok(v6) => Ok((v4, Some(v6))),
+        Err(e) if e.kind() == ErrorKind::AddrInUse => Err(e),
+        Err(_) => Ok((v4, None)),
+    }
+}
+
 /// "Share on my network" for a joined port: listens on every address of this
 /// PC at `port` and passes each connection to 127.0.0.1:`to` (where TailCat's
 /// near end is). Only the ports picked are shared this way; TailCat itself,

@@ -959,7 +959,7 @@ fn udp_room(welcome: &Value) -> Option<(u16, &str)> {
     let id = welcome["you"].as_u64().filter(|v| *v <= u16::MAX as u64)? as u16;
     let key = welcome["key"].as_str().filter(|k| !k.is_empty())?;
     let ver = welcome["v"].as_u64().unwrap_or(0);
-    (welcome["udp"] == true && ver >= super::server::PROTOCOL).then_some((id, key))
+    (welcome["udp"] == true && ver >= super::server::MIN_PROTOCOL).then_some((id, key))
 }
 
 /// This member's UDP socket for voice and video: on 127.0.0.1, connected to
@@ -1067,6 +1067,7 @@ impl WriteFrame for TcpStream {
 mod tests {
     use super::super::server::{expire_now, RoomServer, PROTOCOL};
     use super::*;
+    use crate::roomhist::{self, SavedRoom};
 
     fn hello(name: &str, host: Option<&str>) -> Value {
         json!({ "t": "hello", "v": PROTOCOL, "layers": true, "name": name, "host": host, "e2e": super::super::crypt::Crypt::new().hello() })
@@ -1349,13 +1350,78 @@ mod tests {
     #[test]
     fn old_clients_are_told_to_update() {
         let room = RoomServer::start("Test").unwrap();
-        for v in 1..PROTOCOL {
+        for v in 1..super::super::server::MIN_PROTOCOL {
             let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all_frame(&json!({ "t": "hello", "v": v, "name": "Old" })).unwrap();
             let bye = next_json(&mut s, "closed");
             assert!(bye["reason"].as_str().unwrap().contains("newer Portside"));
         }
+    }
+
+    /// A saved room turns away 0.20.8 (protocol 6) and says to update; a
+    /// temporary room still takes it.
+    #[test]
+    fn saved_rooms_ask_older_apps_to_update() {
+        let saved = SavedRoom { id: roomhist::new_uid(), hub: crate::hubstore::new_id(), name: "Saved".into(), ..Default::default() };
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let old = json!({ "t": "hello", "v": 6, "name": "Old", "e2e": super::super::crypt::Crypt::new().hello() });
+        let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all_frame(&old).unwrap();
+        assert!(next_json(&mut s, "closed")["reason"].as_str().unwrap().contains("0.20.9"));
+        let temp = RoomServer::start("Temp").unwrap();
+        let (_s, w) = try_join(SocketAddr::from((Ipv4Addr::LOCALHOST, temp.port)), &old).unwrap();
+        assert_eq!(w["t"], "welcome");
+    }
+
+    /// Two copies of a saved room join up: channels made in the one that
+    /// moved, while they were apart, are added to the other (and nothing
+    /// is removed or added twice). Its members hear where it went.
+    #[test]
+    fn a_saved_room_that_moves_brings_its_new_channels_and_tells_everyone() {
+        let general = roomhist::new_uid();
+        let saved = SavedRoom {
+            id: roomhist::new_uid(),
+            hub: crate::hubstore::new_id(),
+            name: "Saved".into(),
+            chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            voice: vec!["General".into()],
+            ..Default::default()
+        };
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut kit, _) = try_join(addr, &hello("Kit", Some(&room.host_token))).unwrap();
+        let (mut jo, _) = try_join(addr, &hello("Jo", None)).unwrap();
+        let raid = roomhist::new_uid();
+        jo.write_all_frame(&json!({ "t": "chans.merge",
+            "text": [{ "uid": general, "name": "general" }, { "uid": raid, "name": "raid-plans", "topic": "Friday", "ttl": 0 }, { "uid": "nope", "name": "bad" }],
+            "voice": ["General", "Lounge"] })).unwrap();
+        let m = loop {
+            let m = next_json(&mut kit, "members");
+            if m["textChannels"].as_array().unwrap().len() > 1 {
+                break m;
+            }
+        };
+        let tcs = m["textChannels"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!((tcs[1]["uid"].as_str(), tcs[1]["name"].as_str()), (Some(raid.as_str()), Some("raid-plans")));
+        let vcs: Vec<&str> = m["channels"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(vcs, ["General", "Lounge"]);
+        // The host's copy joins another one: everyone hears where.
+        room.send_moving("Sam", true);
+        assert_eq!(next_json(&mut jo, "moving")["host"], "Sam");
+        room.send_moved("kitty:voip:1:somewhere", "Sam");
+        assert_eq!(next_json(&mut jo, "moved")["code"], "kitty:voip:1:somewhere");
+        // A temporary room takes no channels this way.
+        let temp = RoomServer::start("Temp").unwrap();
+        let taddr = SocketAddr::from((Ipv4Addr::LOCALHOST, temp.port));
+        let (mut t1, _) = try_join(taddr, &hello("A", Some(&temp.host_token))).unwrap();
+        t1.write_all_frame(&json!({ "t": "chans.merge", "text": [{ "uid": roomhist::new_uid(), "name": "x" }] })).unwrap();
+        t1.write_all_frame(&json!({ "t": "ping", "n": 9 })).unwrap();
+        next_json(&mut t1, "pong");
+        let (_t2, w) = try_join(taddr, &hello("B", None)).unwrap();
+        assert_eq!(w["textChannels"].as_array().unwrap().len(), 1);
     }
 
     /// Voice and video only come from an address registered with the right
@@ -1980,6 +2046,7 @@ mod tests {
             owner: ann_key.clone(),
             chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["Lounge".into()],
+            seen: Vec::new(),
         };
         // Bo kept what Dee said last night, in this room.
         let dee = Identity::load_or_make(&dee_dir).unwrap();
@@ -1989,7 +2056,7 @@ mod tests {
         // Each keeps their own copy, with their own password.
         let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>, kept: &[Rec]| {
             let mut h = Hist::with_store(Store::at(base.join(who).join("voip")));
-            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
+            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()), ..Default::default() }]);
             let o = h.store.create(saved.clone(), &format!("{who}'s own password")).unwrap();
             o.append(kept).unwrap();
             h.on_opened(o);
@@ -2004,7 +2071,7 @@ mod tests {
         let forged = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Ann".into(), a: ann_key.clone(), x: "forged".into(), ..Default::default() };
         let forged = Rec { s: Identity::new_random().sign(b"x"), ..forged };
 
-        let room = RoomServer::start_saved(&saved).unwrap();
+        let room = RoomServer::start_saved(&saved, None).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
         let mut bo = Member::join(addr, "Bo", None);

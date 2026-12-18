@@ -10,6 +10,7 @@ mod beacon;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod capture;
 mod code;
+mod crashlog;
 // The end-to-end encryption check (tools/encryption-check/run.sh).
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
@@ -106,6 +107,11 @@ pub enum UserEvent {
     /// A saved hub's key was made (for the Hub with this tag): the hub, the
     /// key's address or why not, and whether to open it now.
     HubKey(u64, hubstore::Saved, Result<String, String>, bool),
+    /// A saved hub's room key was made (for the Hub with this tag): the
+    /// hub, the port picked, and the key's address or why not.
+    RoomKey(u64, String, u16, Result<String, String>),
+    /// A look at someone's room address (for that search): what answered.
+    RoomPeek(u64, hub::RoomAddr, Result<voip::find::Peeked, String>),
     /// Scan: one code of a saved hub's address book (for that scan of that
     /// hub), and what answered there.
     HubScan(u64, String, u64, hubstore::Entry, Result<hub::Peeked, String>),
@@ -512,6 +518,8 @@ impl PortJoin {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// The note the last crash left, until it's dismissed.
+    crash: Option<String>,
     share: ShareHost,
     recv: Recv,
     hosts: Vec<PortHost>,
@@ -563,6 +571,7 @@ fn main() {
         }
     }
 
+    crashlog::install();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -808,6 +817,14 @@ fn main() {
             }
             Event::UserEvent(UserEvent::HubKey(_, saved, result, open_after)) => {
                 app.on_hub_key(saved, result, open_after);
+                true
+            }
+            Event::UserEvent(UserEvent::RoomPeek(no, addr, result)) => {
+                app.on_room_peek(no, addr, result);
+                true
+            }
+            Event::UserEvent(UserEvent::RoomKey(_, id, port, result)) => {
+                app.hub.on_room_key(&id, port, result);
                 true
             }
             Event::UserEvent(UserEvent::HubScan(_, id, no, entry, result)) => {
@@ -1181,6 +1198,7 @@ impl App {
         });
         App {
             api: api::Api::new(api::load(), emit),
+            crash: crashlog::last(),
             proxy,
             share: ShareHost {
                 st: St::Off,
@@ -1551,6 +1569,27 @@ impl App {
                     self.set_status("Joining the room through TailCat…", "busy");
                 }
             }
+            "crash.dismiss" => {
+                crashlog::dismiss();
+                self.crash = None;
+            }
+            "voip.retry" => {
+                if let Some(code) = self.voip.retry.take() {
+                    self.voip.join(&code, &self.name, &self.proxy);
+                    self.set_status("Joining the room through TailCat…", "busy");
+                }
+            }
+            // Stop looking for whoever has a saved room open.
+            "voip.findCancel" => {
+                self.voip.cancel_find();
+                self.set_status("Stopped looking.", "idle");
+            }
+            // Move this saved room to the other open copy now, not at a quiet moment.
+            "voip.moveNow" => {
+                if let Some((text, kind)) = self.voip.move_now() {
+                    self.set_status(text, kind);
+                }
+            }
             "voip.leave" => {
                 self.voip.leave();
                 self.set_status("Left the room", "idle");
@@ -1821,6 +1860,7 @@ impl App {
         json!({
             "type": "state",
             "status": { "text": self.status.0, "kind": self.status.1 },
+            "crash": self.crash,
             "name": self.name,
             "share": {
                 "st": self.share.st.name(),

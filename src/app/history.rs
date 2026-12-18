@@ -33,8 +33,8 @@ impl App {
     }
 
     fn check_password(&mut self, password: &str) -> bool {
-        if password.chars().count() < roomhist::MIN_PASSWORD {
-            self.voip.hist.error = format!("Use at least {} characters.", roomhist::MIN_PASSWORD);
+        if password.is_empty() {
+            self.voip.hist.error = "Type a password.".into();
             return false;
         }
         true
@@ -89,7 +89,7 @@ impl App {
             }
             // Its details went with the old copy: the room fills them in
             // again (and who owns it) when someone who has it opens it.
-            let room = roomhist::SavedRoom { id: stub.id, hub: stub.hub, name: stub.name, owner: String::new(), chans: Vec::new(), voice: Vec::new() };
+            let room = roomhist::SavedRoom { id: stub.id, hub: stub.hub, name: stub.name, ..Default::default() };
             self.hist_run("create", HistThen::Open, move |s| s.create(room, &password));
         } else {
             let id = id.to_string();
@@ -106,42 +106,25 @@ impl App {
                 return;
             }
         };
-        if then == HistThen::Open {
-            let room = o.room().clone();
-            if !self.open_saved(&room) {
-                self.voip.hist.busy = "";
-                self.voip.hist.refresh_list();
-                return;
-            }
+        if then == HistThen::Here {
+            return self.voip.hist.on_opened(o);
         }
-        self.voip.hist.on_opened(o);
-    }
-
-    /// Opens a saved room: joins whoever has it open in its hub, or opens
-    /// it on this PC. Returns true if a room is starting.
-    fn open_saved(&mut self, room: &roomhist::SavedRoom) -> bool {
-        if self.voip.saved_room().is_some_and(|(r, _)| r == room.id) {
-            return true;
-        }
-        if self.voip.is_on() {
-            self.voip.leave();
-        }
-        let open = if self.hub.is_live() && self.hub.hub_id() == room.hub { self.hub.room_offers(&room.id) } else { Vec::new() };
-        match open.first() {
-            Some((_, code)) => {
-                self.voip.join(code, &self.name, &self.proxy);
-                self.set_status("Joining the room through TailCat…", "busy");
-            }
-            None => {
-                self.voip.host_saved(room, &self.name, &self.proxy);
-                self.set_status("Opening the saved room…", "busy");
-            }
-        }
+        // Open: join whoever has it open, or open ours.
+        self.voip.hist.busy = "";
+        let (text, kind) = self.voip.open_saved(o, &self.name, &self.proxy);
         if let Some(err) = self.voip.status_error() {
             self.set_status(err.to_string(), "bad");
-            return false;
+            self.voip.hist.refresh_list();
+        } else if !text.is_empty() {
+            self.set_status(text, kind);
         }
-        true
+    }
+
+    /// A look at someone's room address answered (or didn't).
+    pub(crate) fn on_room_peek(&mut self, no: u64, addr: hub::RoomAddr, r: Result<voip::find::Peeked, String>) {
+        if let Some((text, kind)) = self.voip.on_peek(no, addr, r) {
+            self.set_status(text, kind);
+        }
     }
 
     pub(crate) fn hist_remove(&mut self, id: &str) {
@@ -150,25 +133,11 @@ impl App {
         }
     }
 
-    /// Every second: our saved hubs (for history), and two copies of the
-    /// same saved room opened at once joining up (the one who opened
-    /// second, by hub member number, moves to the other).
+    /// Every second: our saved hubs (for history), and room addresses for
+    /// any that don't have one yet.
     pub(crate) fn hist_tick(&mut self) -> bool {
+        self.hub.ensure_room_keys(&self.proxy);
         self.voip.hist.set_hubs(self.hub.hist_hubs());
-        let (Some((room, hub)), true) = (self.voip.saved_room(), self.voip.is_hosting()) else { return false };
-        if !self.hub.is_live() || self.hub.hub_id() != hub {
-            return false;
-        }
-        let me = self.hub.my_id();
-        let Some((_, code)) = self.hub.room_offers(&room).into_iter().find(|(from, _)| *from < me) else { return false };
-        // Our copy stays unlocked across the move.
-        let opened = self.voip.hist.take_opened();
-        self.voip.leave();
-        self.voip.join(&code, &self.name, &self.proxy);
-        if let Some(o) = opened {
-            self.voip.hist.on_opened(o);
-        }
-        self.set_status("Someone else opened this saved room at the same moment: joining theirs.", "busy");
-        true
+        false
     }
 }

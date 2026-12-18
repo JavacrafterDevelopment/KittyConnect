@@ -2191,6 +2191,29 @@ code {
 }
 .dc-net-dot.direct { background: var(--dc-green); }
 .dc-net-dot.relay { background: var(--dc-gold); }
+.dc-net-tag {
+  display: inline-block;
+  padding: 0 5px;
+  border-radius: 4px;
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 15px;
+  background: var(--dc-bg-pill);
+  color: var(--dc-ink-muted);
+}
+.dc-net-tag.direct { color: var(--dc-green); }
+.dc-net-tag.relay { color: var(--dc-gold); }
+.dc-status-dot.idle { background: var(--dc-gold); }
+.dc-status-dot.off { background: var(--dc-ink-faint); }
+.dc-mem-row.slow .dc-mem-sub { color: var(--dc-red-hi); }
+.dc-mem-row.offline { opacity: .55; cursor: default; }
+.dc-mem-row.offline .avatar { filter: grayscale(1); }
+#voip-moving { display: flex; align-items: center; gap: 10px; }
+
+#voip-moving span { flex: 1; }
+.card.finding { display: flex; align-items: center; gap: 10px; }
+
+.card.finding span:not(.dc-spinner) { flex: 1; }
 
 /* Search Results Panel */
 .dc-search-panel { width: 290px; flex-basis: 290px; }
@@ -3121,7 +3144,11 @@ select.input { padding: 7px 9px; }
 #voip-kind-desc { margin-top: 6px; }
 .hist-room .hist-av { --h: 210; font-weight: 700; }
 .hist-fields { display: grid; gap: 8px; margin: 10px 0 4px; }
+.hist-weak { color: var(--warn, #b7791f); font-size: 12.5px; margin: 2px 0 0; }
 .dc-msg.hist { opacity: 0.85; }
 .hist-gone { color: var(--dc-ink-muted); }
 .hist-divider { display: flex; align-items: center; gap: 10px; margin: 10px 16px; color: var(--dc-ink-muted); font-size: 12px; }
 .hist-divider::before, .hist-divider::after { content: ""; flex: 1; border-top: 1px solid var(--dc-line, rgba(127, 127, 127, 0.3)); }
+
+/* The last run crashed. */
+.crash-banner { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 10px; max-width: 640px; padding: 10px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--rule); box-shadow: 0 6px 24px var(--shadow-drop); font-size: 13px; }

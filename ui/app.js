@@ -159,6 +159,16 @@ function speed(bps) {
   return bps > 0 ? `${size(bps)}/s` : '';
 }
 
+/* "5 min ago", "3 h ago", "2 days ago": for Last seen. */
+function agoText(secs) {
+  const s = Math.max(0, Math.round(secs));
+  if (s < 60) return 'just now';
+  if (s < 3600) return `${Math.floor(s / 60)} min ago`;
+  if (s < 86400) return `${Math.floor(s / 3600)} h ago`;
+  const d = Math.floor(s / 86400);
+  return d === 1 ? 'yesterday' : `${d} days ago`;
+}
+
 function ago(at) {
   const s = Math.max(0, Math.round(Date.now() / 1000 - at));
   if (s < 5) return 'checked just now';
@@ -670,6 +680,17 @@ function savedHtml(h) {
   return h.saved.map((s) => savedTile(s, h)).join('');
 }
 
+/* The last run's crash note. */
+let crashNote = null;
+$('crash-copy').addEventListener('click', () => {
+  if (crashNote && navigator.clipboard) navigator.clipboard.writeText(crashNote).catch(() => {});
+  $('crash-copy').textContent = 'Copied';
+});
+$('crash-dismiss').addEventListener('click', () => {
+  hide($('crash-banner'), true);
+  post({ cmd: 'crash.dismiss' });
+});
+
 /* ------------------------------------------------------------ saved rooms */
 
 let histState = null;
@@ -711,9 +732,9 @@ function renderSavedRooms(hs) {
 }
 
 const HIST_TEXT = {
-  new: ['Make a saved room', 'Pick the hub to save it to. It lasts as long as the hub does. Then set a password: your copy of the room is encrypted on this PC with it (AES-256, with Argon2id so guessing it is slow). Everyone who joins sets their own. Use at least 8 characters; it can\'t be recovered.', 'Create room'],
+  new: ['Make a saved room', 'Pick the hub to save it to. It lasts as long as the hub does. Then set a password: your copy of the room is encrypted on this PC with it (AES-256, with Argon2id so guessing it is slow). Everyone who joins sets their own. It can\'t be recovered, so pick one you\'ll remember.', 'Create room'],
   unlock: ['Unlock this saved room', 'You kept this room on this PC before. Type its password to keep it and catch up on what you missed.', 'Unlock'],
-  create: ['Keep this saved room?', 'Set a password to keep this room\'s messages on this PC, encrypted with it (AES-256, with Argon2id so guessing it is slow). It\'s only for your copy; nobody else needs it. Use at least 8 characters; it can\'t be recovered.', 'Keep it'],
+  create: ['Keep this saved room?', 'Set a password to keep this room\'s messages on this PC, encrypted with it (AES-256, with Argon2id so guessing it is slow). It\'s only for your copy; nobody else needs it. It can\'t be recovered, so pick one you\'ll remember.', 'Keep it'],
   reset: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted, and the people in the room send you theirs.', 'Set password'],
   open: ['Open saved room', 'Type this room\'s password to open it.', 'Open'],
   fresh: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted and the room starts again; the others fill it in when they join.', 'Open'],
@@ -735,6 +756,7 @@ function openHist(mode, id, name) {
   $('hist-pass').value = '';
   $('hist-pass2').value = '';
   $('hist-err').textContent = '';
+  hide($('hist-weak'), true);
   const hubs = (histState && histState.hubs) || [];
   hide($('hist-hubs'), mode !== 'new');
   if (mode === 'new') {
@@ -786,6 +808,14 @@ function renderHistModal(hs) {
   }
 }
 
+/* Any password is allowed; a short or all-digit one is called weak. */
+function renderWeak() {
+  const p = $('hist-pass').value;
+  const below = (histState && histState.weakBelow) || 8;
+  const weak = HIST_NEW_PASS.has(histMode) && p.length > 0 && (p.length < below || /^\d+$/.test(p));
+  hide($('hist-weak'), !weak);
+}
+$('hist-pass').addEventListener('input', renderWeak);
 $('hist-hubs').addEventListener('change', (e) => {
   if (e.target.name === 'hist-hub') histHub = e.target.value;
 });
@@ -794,7 +824,7 @@ $('hist-form').addEventListener('submit', (e) => {
   if (!histMode || (histState && histState.busy)) return;
   const pass = $('hist-pass').value;
   if (HIST_NEW_PASS.has(histMode)) {
-    if (pass.length < 8) { $('hist-err').textContent = 'Use at least 8 characters.'; return; }
+    if (!pass) { $('hist-err').textContent = 'Type a password.'; return; }
     if (pass !== $('hist-pass2').value) { $('hist-err').textContent = 'The two don\'t match.'; return; }
   } else if (!pass) return;
   switch (histMode) {
@@ -1567,6 +1597,9 @@ $('voip-host').addEventListener('click', () => {
   if (voipKind === 'saved') return openHist('new');
   post({ cmd: 'voip.host', room: $('voip-room-name').value.trim() || 'Hangout' });
 });
+$('voip-retry').addEventListener('click', () => post({ cmd: 'voip.retry' }));
+$('voip-find-cancel').addEventListener('click', () => post({ cmd: 'voip.findCancel' }));
+$('voip-move-now').addEventListener('click', () => post({ cmd: 'voip.moveNow' }));
 $('voip-join').addEventListener('click', () => {
   post({ cmd: 'voip.join', code: $('voip-code').value });
 });
@@ -2070,52 +2103,77 @@ function renderMessages(v, chObj) {
 }
 
 function renderMembersSidebar(v, speaking) {
-  const inVoice = v.members.filter((m) => m.voice);
-  const online = v.members.filter((m) => !m.voice);
+  const mv = v.mv || {};
+  const connecting = new Map((mv.connecting || []).map((c) => [c.id, c]));
+  const settled = v.members.filter((m) => !connecting.has(m.id));
+  const inVoice = settled.filter((m) => m.voice);
+  const online = settled.filter((m) => !m.voice);
+  const waiting = v.members.filter((m) => connecting.has(m.id));
+
+  /* Direct or Relay, with the ping each person's app reports (never an address). */
+  const netTag = (m) => {
+    if (m.host || !m.path || m.path === 'unknown') return '';
+    const label = m.path === 'direct' ? 'Direct' : 'Relay';
+    const tip = m.path === 'direct' ? 'Connected to the room directly (peer to peer)' : 'Connected to the room through a TailCat relay';
+    return `<span class="dc-net-tag ${m.path}" title="${tip}">${label}${m.rtt != null ? ` · ${m.rtt} ms` : ''}</span>`;
+  };
 
   const row = (m) => {
     const you = m.id === v.me;
     const watching = (v.watching || []).includes(m.id);
+    const wait = connecting.get(m.id);
     const icons = m.deaf ? `<span class="ico" title="Deafened">${ICON_DEAF}</span>`
       : m.muted || m.smuted ? `<span class="ico" title="${m.smuted ? 'Muted by host' : 'Muted'}">${ICON_MUTED}</span>` : '';
     let sub = '';
-    if (m.screen) sub = `Streaming${m.screen.label ? ` ${m.screen.label}` : ''}`;
+    if (wait) sub = wait.slow ? 'Having trouble connecting' : 'Connecting…';
+    else if (m.screen) sub = `Streaming${m.screen.label ? ` ${m.screen.label}` : ''}`;
     else if (m.voice) sub = `In ${channelName(v, m.channel || 1)}`;
     const crown = m.host ? `<span class="dc-crown" title="Room Host">${ICON_CROWN}</span>` : '';
-    const netDot = !m.host && m.path && m.path !== 'unknown'
-      ? `<span class="dc-net-dot ${m.path}" title="${m.path === 'direct' ? 'Direct P2P' : 'Relay'}${m.rtt != null ? ` · ${m.rtt} ms` : ''}"></span>`
-      : '';
     let action = '';
     if (m.screen && !you) {
       action = `<button type="button" class="dc-vc-live${watching ? ' watching' : ''}" data-watch="${m.id}">${watching ? 'Watching' : 'LIVE'}</button>`;
-    } else if (!you && !m.voice && v.inVoice) {
+    } else if (!you && !m.voice && v.inVoice && !wait) {
       action = `<button type="button" class="dc-mem-btn ghost" data-ring="${m.id}" title="Ring ${esc(m.name)} into voice">Ring</button>`;
     }
-    if (!you) action += `<button type="button" class="dc-mem-btn ghost" data-dm-open="${m.id}" title="Message ${esc(m.name)} (end-to-end encrypted)">💬</button>`;
+    if (!you && !wait) action += `<button type="button" class="dc-mem-btn ghost" data-dm-open="${m.id}" title="Message ${esc(m.name)} (end-to-end encrypted)">💬</button>`;
+    const tag = wait ? '' : netTag(m);
     return `
-      <div class="dc-mem-row" data-member="${m.id}" title="Right-click for options">
+      <div class="dc-mem-row${wait ? ' connecting' : ''}${wait && wait.slow ? ' slow' : ''}" data-member="${m.id}" title="Right-click for options">
         <span class="dc-av-wrap">
           <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
-          <span class="dc-status-dot online"></span>
+          <span class="dc-status-dot ${wait ? 'idle' : 'online'}"></span>
         </span>
         <div class="dc-mem-info">
           <div class="dc-mem-top">
             <span class="dc-mem-name">${esc(m.name)}</span>
             ${crown}
           </div>
-          ${sub ? `<span class="dc-mem-sub">${esc(sub)}</span>` : ''}
+          ${sub || tag ? `<span class="dc-mem-sub">${tag}${sub && tag ? ' ' : ''}${esc(sub)}</span>` : ''}
         </div>
-        <span class="dc-mem-right">${icons}${action}${netDot}</span>
+        <span class="dc-mem-right">${icons}${action}</span>
       </div>`;
   };
 
+  const offRow = (o) => `
+      <div class="dc-mem-row offline" title="${esc(o.name)} was last here ${agoText(o.ago)}">
+        <span class="dc-av-wrap">
+          <span class="avatar" style="--h:${hue(o.name)}">${esc(initials(o.name))}</span>
+          <span class="dc-status-dot off"></span>
+        </span>
+        <div class="dc-mem-info">
+          <div class="dc-mem-top"><span class="dc-mem-name">${esc(o.name)}</span></div>
+          <span class="dc-mem-sub">Last seen ${agoText(o.ago)}</span>
+        </div>
+      </div>`;
+
   const groups = [];
-  if (inVoice.length) {
-    groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">In Voice — ${inVoice.length}</div>${inVoice.map(row).join('')}</div>`);
-  }
-  if (online.length) {
-    groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">Online — ${online.length}</div>${online.map(row).join('')}</div>`);
-  }
+  const group = (title, list, fn = row) => {
+    if (list.length) groups.push(`<div class="dc-mem-group"><div class="dc-mem-heading">${title} — ${list.length}</div>${list.map(fn).join('')}</div>`);
+  };
+  group('In Voice', inVoice);
+  group('Online', online);
+  group('Connecting', waiting);
+  group('Offline', mv.offline || [], offRow);
   setHtml($('voip-members'), groups.join(''));
 }
 
@@ -2142,6 +2200,14 @@ function renderVoip(v) {
   show($('voip-error'), !inRoom && v.error);
   $('voip-notice').textContent = v.notice;
   show($('voip-notice'), !inRoom && v.notice);
+  hide($('voip-retry-row'), inRoom || !v.retry);
+  const finding = v.mv && v.mv.finding;
+  hide($('voip-finding'), inRoom || !finding);
+  if (finding) {
+    $('voip-finding-text').textContent = finding.follow
+      ? `The host left ${finding.room}. Looking for where it carries on…`
+      : `Looking for whoever has ${finding.room} open…`;
+  }
   if (!inRoom) {
     voipLastGen = null;
     voipCenterView = 'chat';
@@ -2258,6 +2324,14 @@ function renderVoip(v) {
   // Inline banners
   $('voip-room-notice').textContent = v.roomNotice || '';
   hide($('voip-room-notice'), !v.roomNotice);
+  const moving = v.mv && v.mv.moving;
+  hide($('voip-moving'), !moving);
+  hide($('voip-move-now'), !(moving && moving.mine));
+  if (moving) {
+    $('voip-moving-text').textContent = moving.mine
+      ? `${moving.host} has this saved room open too. Everyone here moves there at the next quiet moment in voice (or press Move now). Screen shares will need starting again.`
+      : `This saved room is joining ${moving.host}'s copy at the next quiet moment in voice. You'll come along automatically.`;
+  }
   $('voip-voice-error').textContent = v.voiceError || '';
   hide($('voip-voice-error'), !v.voiceError);
   const mediaText = v.st !== 'live' ? '' : v.mediaError || {
@@ -4334,6 +4408,8 @@ window.onHost = (msg) => {
       break;
     case 'state': {
       lastInvitables = msg.invitables || [];
+      crashNote = msg.crash || null;
+      hide($('crash-banner'), !crashNote);
       histState = msg.voip && msg.voip.hist;
       renderHistModal(histState);
       renderSavedRooms(histState);
@@ -4796,7 +4872,9 @@ if (window.ipc) {
         { id: 3, name: 'Jo', host: false, voice: true, muted: false, deaf: false, smuted: true, path: 'relay', rtt: 88, screen: null, channel: 1 },
         { id: 4, name: 'Priya', host: false, voice: true, muted: false, deaf: false, smuted: false, path: 'direct', rtt: 31, screen: null, channel: 5 },
         { id: 5, name: 'Kit', host: false, voice: false, muted: false, deaf: false, smuted: false, path: 'relay', rtt: 64, screen: null, channel: 1 },
+        { id: 6, name: 'Morgan', host: false, voice: false, muted: false, deaf: false, smuted: false, path: 'unknown', rtt: null, screen: null, channel: 1 },
       ],
+      mv: { finding: null, moving: null, connecting: [{ id: 6, slow: false }], offline: [{ name: 'Dee', ago: 840 }, { name: 'Rowan', ago: 190000 }] },
       textChannels: [
         { id: 1, name: 'general', topic: 'Hangout chat & file drops over TailCat TCP' },
         { id: 2, name: 'minecraft', topic: 'SMP coords, seeds & modpacks' },

@@ -60,8 +60,8 @@ pub const KDF_LANES: u32 = 1;
 /// guessing cheap.
 const KDF_MIN_MEM_KIB: u32 = 19 * 1024;
 const KDF_MAX_MEM_KIB: u32 = 4 * 1024 * 1024;
-/// The shortest history password.
-pub const MIN_PASSWORD: usize = 8;
+/// Passwords shorter than this are allowed, but the page calls them weak.
+pub const WEAK_BELOW: usize = 8;
 /// Records are padded to a multiple of this many bytes before sealing, so
 /// the log doesn't give away how long each message is.
 pub const PAD: usize = 128;
@@ -245,8 +245,8 @@ impl Store {
     /// Saves a room with a new password, and opens it. Any copy already on
     /// this PC (its password forgotten) is deleted first.
     pub fn create(&self, room: SavedRoom, password: &str) -> Result<Opened, String> {
-        if password.chars().count() < MIN_PASSWORD {
-            return Err(format!("Use at least {MIN_PASSWORD} characters."));
+        if password.is_empty() {
+            return Err("Type a password.".into());
         }
         let room = room.clean().ok_or("That room can't be saved.")?;
         self.delete(&room.id)?;
@@ -350,8 +350,45 @@ pub struct Chan {
     pub ttl: u64,
 }
 
-/// A saved room: everything needed to open it again.
+/// When someone in a saved room was last there: their signing key for the
+/// hub (so their name comes from the hub's address book) and when (seconds
+/// since 1970). Kept sealed with the room's details, and merged between
+/// copies, latest wins.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Seen {
+    pub k: String,
+    pub at: u64,
+}
+
+/// The most people a saved room remembers as last seen.
+pub const MAX_SEEN: usize = 64;
+
+/// Merges `theirs` into `ours`, latest wins. True if ours changed.
+pub fn merge_seen(ours: &mut Vec<Seen>, theirs: &[Seen]) -> bool {
+    let mut changed = false;
+    let now = crate::hubstore::now();
+    for t in theirs.iter().filter(|t| is_key(&t.k) && t.at <= now + 86_400) {
+        match ours.iter_mut().find(|o| o.k == t.k) {
+            Some(o) if t.at > o.at => {
+                o.at = t.at;
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                ours.push(t.clone());
+                changed = true;
+            }
+        }
+    }
+    if ours.len() > MAX_SEEN {
+        ours.sort_by_key(|o| std::cmp::Reverse(o.at));
+        ours.truncate(MAX_SEEN);
+    }
+    changed
+}
+
+/// A saved room: everything needed to open it again.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedRoom {
     pub id: String,
     /// The saved hub it belongs to (its life, its address book).
@@ -366,6 +403,9 @@ pub struct SavedRoom {
     /// Voice channel names, General first.
     #[serde(default)]
     pub voice: Vec<String>,
+    /// Who has been in it, and when they were last there (0.20.9 on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<Seen>,
 }
 
 impl SavedRoom {
@@ -390,6 +430,8 @@ impl SavedRoom {
             c.ttl = if crate::voip::server::TIMERS.contains(&c.ttl) { c.ttl } else { 0 };
         }
         self.voice = self.voice.iter().map(|v| crate::voip::server::clean(v, 32)).filter(|v| !v.is_empty()).take(8).collect();
+        let seen = std::mem::take(&mut self.seen);
+        merge_seen(&mut self.seen, &seen);
         Some(self)
     }
 }
@@ -431,12 +473,23 @@ impl Opened {
     pub fn put_room(&mut self, room: SavedRoom) -> Result<(), String> {
         let room = room.clean().ok_or("That room can't be saved.")?;
         let owner = if self.room.owner.is_empty() { room.owner.clone() } else { self.room.owner.clone() };
-        let room = SavedRoom { id: self.room.id.clone(), hub: self.room.hub.clone(), owner, ..room };
+        // Who was last seen when is kept, whatever the room says.
+        let mut seen = self.room.seen.clone();
+        merge_seen(&mut seen, &room.seen);
+        let room = SavedRoom { id: self.room.id.clone(), hub: self.room.hub.clone(), owner, seen, ..room };
         if room == self.room {
             return Ok(());
         }
         self.room = room;
         self.write()
+    }
+
+    /// Who was last seen when, merged in (latest wins) and kept if it changed.
+    pub fn put_seen(&mut self, seen: &[Seen]) -> Result<bool, String> {
+        if !merge_seen(&mut self.room.seen, seen) {
+            return Ok(false);
+        }
+        self.write().map(|_| true)
     }
 
     fn log_file(&self) -> PathBuf {
@@ -1039,6 +1092,7 @@ mod tests {
             owner: owner.into(),
             chans: vec![Chan { uid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["General".into()],
+            seen: Vec::new(),
         }
     }
 
@@ -1060,7 +1114,8 @@ mod tests {
         let root = tmp("plain");
         let s = Store::at(root.clone());
         let me = Identity::new_random();
-        assert!(s.create(saved_room(&me.public()), "short").is_err(), "too short");
+        assert!(s.create(saved_room(&me.public()), "").is_err(), "empty");
+        assert!(Store::at(tmp("weak")).create(saved_room(""), "abc").is_ok(), "weak is allowed");
         let o = s.create(saved_room(&me.public()), "correct horse battery").unwrap();
         let secret_text = "the treasure is under the oak tree";
         let recs = vec![msg(&me, &uid(1), 1_000_000, secret_text), msg(&me, &uid(2), 1_000_500, "second message")];
@@ -1245,6 +1300,27 @@ mod tests {
         assert_eq!(stand_in(file_kind("cat.PNG")), "Old photo no longer available");
         assert_eq!(stand_in(file_kind("clip.mp4")), "Old video no longer available");
         assert_eq!(stand_in(file_kind("notes.txt")), "Old file no longer available");
+    }
+
+    #[test]
+    fn last_seen_merges_latest_wins_and_survives_new_details() {
+        let (a, b) = (Identity::new_random().public(), Identity::new_random().public());
+        let mut ours = vec![Seen { k: a.clone(), at: 100 }];
+        assert!(merge_seen(&mut ours, &[Seen { k: a.clone(), at: 50 }, Seen { k: b.clone(), at: 70 }, Seen { k: "junk".into(), at: 1 }]));
+        assert_eq!(ours, vec![Seen { k: a.clone(), at: 100 }, Seen { k: b.clone(), at: 70 }]);
+        assert!(!merge_seen(&mut ours, &[Seen { k: b.clone(), at: 60 }]), "an older time changes nothing");
+        // Kept sealed with the room, and not lost when the room's details
+        // (which don't carry it) are put again.
+        let root = tmp("seen");
+        let s = Store::at(root.clone());
+        let mut o = s.create(saved_room(&a), "correct horse battery").unwrap();
+        assert!(o.put_seen(&ours).unwrap());
+        o.put_room(SavedRoom { name: "Renamed".into(), ..saved_room(&a) }).unwrap();
+        drop(o);
+        let o = s.unlock(&room_id(), "correct horse battery").unwrap();
+        assert_eq!((o.room().name.as_str(), o.room().seen.len()), ("Renamed", 2));
+        let file = std::fs::read_to_string(root.join("rooms").join(room_id()).join("room.json")).unwrap();
+        assert!(!file.contains(&b), "who was here is sealed");
     }
 
     #[test]

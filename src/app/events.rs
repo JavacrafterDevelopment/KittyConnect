@@ -247,10 +247,16 @@ impl App {
             self.set_status(text, kind);
             changed = true;
         }
+        if let Some(id) = self.hub.open_due() {
+            self.open_saved_hub(&id);
+            changed = true;
+        }
         changed |= self.hist_tick();
         // "Show in hub": what's open goes to the hub (and stops once it closes).
         let open = self.invitables().into_iter().map(|i| (i.what, i.kind, i.title, i.code)).collect();
-        self.hub.sync_offers(open, self.voip.saved_room());
+        // A saved room is listed in its hub by its host only: someone who
+        // joined it must never look like another open copy of it.
+        self.hub.sync_offers(open, self.voip.saved_room().filter(|_| self.voip.is_hosting()));
         // The game API: sessions and activity to the hub, and anyone asking too long.
         changed |= self.api_tick();
         changed

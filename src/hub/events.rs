@@ -48,7 +48,7 @@ impl Hub {
         let old = std::mem::replace(&mut s.code, served.to_string());
         let name = s.book.iter().find(|e| e.code == old).map_or(fallback, |e| e.name.clone());
         let now = hubstore::now();
-        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT, sign: String::new() }], &[Gone { code: old.clone(), at: now }]);
+        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT, ..Entry::default() }], &[Gone { code: old.clone(), at: now }]);
         let _ = self.store.store(s);
         self.log.push("This hub's code changed to what TailCat serves it at; the old one is gone from its address book.");
         if let Some(c) = &self.conn {
