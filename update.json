@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.0",
-      "published": "2026-12-18T10:43:18Z",
-      "notes": "## What's Changed\n* v0.21.0: Fix saved VOIP history, host handover, open discovery, and macOS confirm dialogs by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/25\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.9...v0.21.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.0",
+      "version": "0.21.1",
+      "published": "2026-12-18T16:42:10Z",
+      "notes": "## What's Changed\n* 0.21.1: saved rooms keep everyone's messages (keys travel in the room, guests, one timeline) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/26\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.0...v0.21.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.0/KittyConnect-windows-x64.zip",
-        "size": 15247577,
-        "sha256": "fef092c0292560617603276700747fa8042c1919ce643ead1cdca008a539363e"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.1/KittyConnect-windows-x64.zip",
+        "size": 15254282,
+        "sha256": "b063ced8f36ed8b142cc7043b6daff5b5ead6167bccfdf724006407ae7775f0c"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6074880,
-          "sha256": "f40ef9378cae0cff114b1e5cc39305c7db756cf637d263cb85dd8d1b5feb8e70"
+          "size": 6094336,
+          "sha256": "507108f784a264a0aa91a949313a784abc55efa5f38e56dd8e949337242b94ee"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "6cc3f9f9ac7d0b767a7f0b1cdac9a80b453987a5dd3480c2582e8fccbc9506f8"
+          "sha256": "8bf521dc53414e976b4c23370b1a5ee74a3d27ef79c927b86aa29eaecad78712"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.21.0",
-      "published": "2026-12-18T10:43:18Z",
-      "notes": "## What's Changed\n* v0.21.0: Fix saved VOIP history, host handover, open discovery, and macOS confirm dialogs by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/25\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.9...v0.21.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.0",
+      "version": "0.21.1",
+      "published": "2026-12-18T16:42:10Z",
+      "notes": "## What's Changed\n* 0.21.1: saved rooms keep everyone's messages (keys travel in the room, guests, one timeline) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/26\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.0...v0.21.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.0/KittyConnect-windows-x64.zip",
-        "size": 15247577,
-        "sha256": "fef092c0292560617603276700747fa8042c1919ce643ead1cdca008a539363e"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.1/KittyConnect-windows-x64.zip",
+        "size": 15254282,
+        "sha256": "b063ced8f36ed8b142cc7043b6daff5b5ead6167bccfdf724006407ae7775f0c"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6074880,
-          "sha256": "f40ef9378cae0cff114b1e5cc39305c7db756cf637d263cb85dd8d1b5feb8e70"
+          "size": 6094336,
+          "sha256": "507108f784a264a0aa91a949313a784abc55efa5f38e56dd8e949337242b94ee"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "6cc3f9f9ac7d0b767a7f0b1cdac9a80b453987a5dd3480c2582e8fccbc9506f8"
+          "sha256": "8bf521dc53414e976b4c23370b1a5ee74a3d27ef79c927b86aa29eaecad78712"
         },
         {
           "path": "Start KittyConnect.bat",
