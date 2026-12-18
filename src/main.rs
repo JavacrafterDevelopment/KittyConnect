@@ -25,6 +25,7 @@ mod mount;
 mod overlay;
 mod peers;
 mod portable;
+mod roomhist;
 mod share;
 mod tailcat;
 mod voip;
