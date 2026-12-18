@@ -247,6 +247,10 @@ impl App {
             self.set_status(text, kind);
             changed = true;
         }
+        if let Some(id) = self.hub.open_due() {
+            self.open_saved_hub(&id);
+            changed = true;
+        }
         changed |= self.hist_tick();
         // "Show in hub": what's open goes to the hub (and stops once it closes).
         let open = self.invitables().into_iter().map(|i| (i.what, i.kind, i.title, i.code)).collect();

@@ -418,8 +418,10 @@ impl Voip {
             })
             .collect();
         let now = crate::hubstore::now();
+        // Someone here whose keys are still being checked isn't offline.
+        let here: Vec<&str> = self.members.iter().filter_map(|m| m["name"].as_str()).collect();
         let offline: Vec<Value> = if self.hist.keeping() {
-            self.hist.offline(&self.members).into_iter().map(|(n, at)| json!({ "name": n, "ago": now.saturating_sub(at) })).collect()
+            self.hist.offline(&self.members).into_iter().filter(|(n, _)| !here.contains(&n.as_str())).map(|(n, at)| json!({ "name": n, "ago": now.saturating_sub(at) })).collect()
         } else {
             self.mv.offline.iter().map(|(n, at)| json!({ "name": n, "ago": now.saturating_sub(*at) })).collect()
         };

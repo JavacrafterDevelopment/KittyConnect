@@ -1067,6 +1067,7 @@ impl WriteFrame for TcpStream {
 mod tests {
     use super::super::server::{expire_now, RoomServer, PROTOCOL};
     use super::*;
+    use crate::roomhist::{self, SavedRoom};
 
     fn hello(name: &str, host: Option<&str>) -> Value {
         json!({ "t": "hello", "v": PROTOCOL, "layers": true, "name": name, "host": host, "e2e": super::super::crypt::Crypt::new().hello() })
@@ -1356,6 +1357,71 @@ mod tests {
             let bye = next_json(&mut s, "closed");
             assert!(bye["reason"].as_str().unwrap().contains("newer Portside"));
         }
+    }
+
+    /// A saved room turns away 0.20.8 (protocol 6) and says to update; a
+    /// temporary room still takes it.
+    #[test]
+    fn saved_rooms_ask_older_apps_to_update() {
+        let saved = SavedRoom { id: roomhist::new_uid(), hub: crate::hubstore::new_id(), name: "Saved".into(), ..Default::default() };
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let old = json!({ "t": "hello", "v": 6, "name": "Old", "e2e": super::super::crypt::Crypt::new().hello() });
+        let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        s.write_all_frame(&old).unwrap();
+        assert!(next_json(&mut s, "closed")["reason"].as_str().unwrap().contains("0.20.9"));
+        let temp = RoomServer::start("Temp").unwrap();
+        let (_s, w) = try_join(SocketAddr::from((Ipv4Addr::LOCALHOST, temp.port)), &old).unwrap();
+        assert_eq!(w["t"], "welcome");
+    }
+
+    /// Two copies of a saved room join up: channels made in the one that
+    /// moved, while they were apart, are added to the other (and nothing
+    /// is removed or added twice). Its members hear where it went.
+    #[test]
+    fn a_saved_room_that_moves_brings_its_new_channels_and_tells_everyone() {
+        let general = roomhist::new_uid();
+        let saved = SavedRoom {
+            id: roomhist::new_uid(),
+            hub: crate::hubstore::new_id(),
+            name: "Saved".into(),
+            chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            voice: vec!["General".into()],
+            ..Default::default()
+        };
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut kit, _) = try_join(addr, &hello("Kit", Some(&room.host_token))).unwrap();
+        let (mut jo, _) = try_join(addr, &hello("Jo", None)).unwrap();
+        let raid = roomhist::new_uid();
+        jo.write_all_frame(&json!({ "t": "chans.merge",
+            "text": [{ "uid": general, "name": "general" }, { "uid": raid, "name": "raid-plans", "topic": "Friday", "ttl": 0 }, { "uid": "nope", "name": "bad" }],
+            "voice": ["General", "Lounge"] })).unwrap();
+        let m = loop {
+            let m = next_json(&mut kit, "members");
+            if m["textChannels"].as_array().unwrap().len() > 1 {
+                break m;
+            }
+        };
+        let tcs = m["textChannels"].as_array().unwrap();
+        assert_eq!(tcs.len(), 2);
+        assert_eq!((tcs[1]["uid"].as_str(), tcs[1]["name"].as_str()), (Some(raid.as_str()), Some("raid-plans")));
+        let vcs: Vec<&str> = m["channels"].as_array().unwrap().iter().filter_map(|c| c["name"].as_str()).collect();
+        assert_eq!(vcs, ["General", "Lounge"]);
+        // The host's copy joins another one: everyone hears where.
+        room.send_moving("Sam", true);
+        assert_eq!(next_json(&mut jo, "moving")["host"], "Sam");
+        room.send_moved("kitty:voip:1:somewhere", "Sam");
+        assert_eq!(next_json(&mut jo, "moved")["code"], "kitty:voip:1:somewhere");
+        // A temporary room takes no channels this way.
+        let temp = RoomServer::start("Temp").unwrap();
+        let taddr = SocketAddr::from((Ipv4Addr::LOCALHOST, temp.port));
+        let (mut t1, _) = try_join(taddr, &hello("A", Some(&temp.host_token))).unwrap();
+        t1.write_all_frame(&json!({ "t": "chans.merge", "text": [{ "uid": roomhist::new_uid(), "name": "x" }] })).unwrap();
+        t1.write_all_frame(&json!({ "t": "ping", "n": 9 })).unwrap();
+        next_json(&mut t1, "pong");
+        let (_t2, w) = try_join(taddr, &hello("B", None)).unwrap();
+        assert_eq!(w["textChannels"].as_array().unwrap().len(), 1);
     }
 
     /// Voice and video only come from an address registered with the right

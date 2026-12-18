@@ -1303,6 +1303,27 @@ mod tests {
     }
 
     #[test]
+    fn last_seen_merges_latest_wins_and_survives_new_details() {
+        let (a, b) = (Identity::new_random().public(), Identity::new_random().public());
+        let mut ours = vec![Seen { k: a.clone(), at: 100 }];
+        assert!(merge_seen(&mut ours, &[Seen { k: a.clone(), at: 50 }, Seen { k: b.clone(), at: 70 }, Seen { k: "junk".into(), at: 1 }]));
+        assert_eq!(ours, vec![Seen { k: a.clone(), at: 100 }, Seen { k: b.clone(), at: 70 }]);
+        assert!(!merge_seen(&mut ours, &[Seen { k: b.clone(), at: 60 }]), "an older time changes nothing");
+        // Kept sealed with the room, and not lost when the room's details
+        // (which don't carry it) are put again.
+        let root = tmp("seen");
+        let s = Store::at(root.clone());
+        let mut o = s.create(saved_room(&a), "correct horse battery").unwrap();
+        assert!(o.put_seen(&ours).unwrap());
+        o.put_room(SavedRoom { name: "Renamed".into(), ..saved_room(&a) }).unwrap();
+        drop(o);
+        let o = s.unlock(&room_id(), "correct horse battery").unwrap();
+        assert_eq!((o.room().name.as_str(), o.room().seen.len()), ("Renamed", 2));
+        let file = std::fs::read_to_string(root.join("rooms").join(room_id()).join("room.json")).unwrap();
+        assert!(!file.contains(&b), "who was here is sealed");
+    }
+
+    #[test]
     fn saved_rooms_and_hubs() {
         let root = tmp("rooms");
         let s = Store::at(root.clone());

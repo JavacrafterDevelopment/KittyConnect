@@ -575,6 +575,7 @@ impl Voip {
     /// Joins someone else's room through official TailCat (TCP) and attaches
     /// the dedicated `kc-voip --udp` media tunnel once announced by the room.
     pub fn join(&mut self, input: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+        self.mv.find = None;
         self.reset();
         self.proxy = Some(proxy.clone());
         self.error.clear();

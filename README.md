@@ -220,7 +220,37 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   hubs it belongs to, and a password. The room lasts as long as that hub
   does, and shows up under **Saved rooms** on the VOIP page, where **Open**
   asks for its password and opens it again: if someone in the hub already
-  has it open you join them, otherwise you host it.
+  has it open you join them, otherwise you host it. Any password is allowed;
+  one under 8 characters, or only digits, is marked **Weak password**.
+  - **Finding an open copy** (0.20.9): everyone who saved a hub has their own
+    fixed address for hosting its saved rooms (a TailCat key made once, like
+    their hub code), kept in the hub's address book. **Open** looks at
+    everyone's address at once, with or without the hub open, and joins the
+    first copy that answers. If nobody answers within 5 seconds, your copy
+    opens and the search carries on in the background.
+  - **Two copies open at once join up by themselves.** While you host a saved
+    room, Portside looks now and then for another open copy. The copy at the
+    lower address stays (the same answer on both sides, whoever is in which).
+    The other host tells everyone in their copy where to go and they all move
+    across, back into the voice channel of the same name, still muted or
+    deafened. If anyone is talking in voice, the move waits for a quiet
+    moment (30 seconds with nobody talking, at most 10 minutes) and shows a
+    banner, with **Move now** for that host. Screen shares stop in a move and
+    have to be started again. Channels made in the copy that moved, while the
+    two were apart, are added to the other.
+  - **The host leaves or drops**: the person next in line (lowest member
+    number) opens their copy straight away and everyone else finds it, so
+    the room carries on. Only the host lists a saved room in the hub, so
+    someone who joined it never looks like a second copy.
+  - **People list**: **Connecting** shows people still setting up keys or
+    their connection (after 45 seconds it says *Having trouble connecting*).
+    Everyone shows **Direct** or **Relay** with their ping, as each person's
+    app reports it (never an IP address). **Offline** lists hub members who
+    have been in the room, with *Last seen*: saved rooms remember this,
+    sealed in your copy and merged with the others' copies (latest wins);
+    temporary rooms remember it only while they're open.
+  - Joining a room gives up after 45 seconds with **Try again**, instead of
+    saying Connecting forever.
   - **Everyone keeps their own copy, with their own password.** When you
     join a saved room in one of your hubs, Portside checks whether you kept
     it before: if so it asks for your password, if not it asks you to set
@@ -246,11 +276,14 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   - Files, photos and videos are never saved: they show as *Old photo no
     longer available* (or video, file). Messages in channels with a
     disappearing timer, and DMs, aren't saved at all. Reactions aren't saved.
-  - When a hub is deleted or expires, its saved rooms go too.
+  - When a hub is deleted or expires, its saved rooms go too (if you're in
+    one of them at the time, once you leave).
   - The host still sees what it sees in any room, plus that a room is saved
     and when sealed history blobs pass between two people (not what's in
-    them). Saved rooms need Portside 0.20.8 for everyone involved; 0.20.7's
-    saved history (one password for everything) is cleared on update.
+    them). Saved rooms need Portside 0.20.9 for everyone involved (room
+    protocol v7; 0.20.8 is told to update, temporary rooms still take it);
+    0.20.7's saved history (one password for everything) is cleared on
+    update.
 - **Share screen**: pick a whole **screen** or one **window** (a game, a
   browser...). A window keeps streaming when other windows cover it; when it's
   minimized, Windows and macOS stop drawing it, so viewers keep the last
@@ -398,6 +431,11 @@ share kills its code for good, and the next start gets a new one.
   says. When there's nowhere writable beside it, such as when macOS runs an app
   opened straight from Downloads from a read-only copy, it's
   `~/Library/Application Support/KittyConnect`.
+- **Crash log** (0.20.9): if Portside hits an internal error, it writes
+  `crash.log` in the data folder (version, OS, the error and where in the
+  code it happened) and shows it at the next start, with **Copy** so you
+  can send it. Crashes the operating system ends outright
+  (such as macOS's own crash reports) aren't caught this way.
 
 It needs the Microsoft Edge WebView2 runtime, which comes with Windows 11 and
 most Windows 10 installs. For machines without it, drop a fixed-version

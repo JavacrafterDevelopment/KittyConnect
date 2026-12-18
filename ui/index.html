@@ -546,6 +546,12 @@
           <p class="err" id="voip-error"></p>
           <p class="warn" id="voip-notice"></p>
           <div class="actions hide" id="voip-retry-row"><button class="btn primary" id="voip-retry">Try again</button></div>
+          <!-- Opening a saved room: looking at everyone's room address for whoever has it open. -->
+          <div class="card finding hide" id="voip-finding">
+            <span class="dc-spinner"></span>
+            <span id="voip-finding-text"></span>
+            <button class="btn small" id="voip-find-cancel">Cancel</button>
+          </div>
         </div>
 
         <!-- In a room: Discord 3-column layout (channels + dock | chat/stage | members). -->
@@ -739,6 +745,11 @@
             <!-- Inline status banners (only visible when relevant) -->
             <div class="dc-banners">
               <div class="dc-banner warn hide" id="voip-room-notice"></div>
+              <!-- Two copies of this saved room are open: this one joins the other at a quiet moment. -->
+              <div class="dc-banner info hide" id="voip-moving">
+                <span id="voip-moving-text"></span>
+                <button type="button" class="btn small hide" id="voip-move-now">Move now</button>
+              </div>
               <div class="dc-banner warn hide" id="voip-voice-error"></div>
               <div class="dc-banner warn hide" id="voip-media-state"></div>
               <div class="dc-banner info hide" id="voip-watching-bar">

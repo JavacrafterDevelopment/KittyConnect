@@ -534,6 +534,26 @@ mod tests {
     /// Away for two weeks with an old book: rejoining brings the new people
     /// in, and the old book changes nothing that's newer.
     #[test]
+    fn room_addresses_ride_along_in_the_book_and_old_apps_cant_drop_them() {
+        let room = code::voip(23000, &crate::tailcat::to_hybrid(&addr_a()).unwrap());
+        assert_eq!(clean_room(&room), room);
+        assert_eq!(clean_room("kitty:voip:nonsense"), "");
+        assert_eq!(clean_room(&code::hub(23000, &addr_a())), "", "a hub code isn't a room address");
+        let (mut book, mut gone) = (vec![e("Kit", &code::hub(21001, &addr_a()), 10)], Vec::new());
+        // Kit's room address arrives with the same entry from a newer app.
+        let with = Entry { room: room.clone(), ..e("Kit", &code::hub(21001, &addr_a()), 10) };
+        assert!(merge(&mut book, &mut gone, &[with], &[]));
+        assert_eq!(book[0].room, room);
+        // A newer entry from an older app (a name change) keeps it.
+        assert!(merge(&mut book, &mut gone, &[e("Kitty", &code::hub(21001, &addr_a()), 20)], &[]));
+        assert_eq!((book[0].name.as_str(), book[0].room.as_str()), ("Kitty", room.as_str()));
+        // Junk is never kept.
+        let junk = Entry { room: "kitty:voip:junk".into(), ..e("Kitty", &code::hub(21001, &addr_a()), 30) };
+        merge(&mut book, &mut gone, &[junk], &[]);
+        assert_eq!(book[0].room, room);
+    }
+
+    #[test]
     fn an_old_copy_catches_up_and_cant_undo_anything() {
         let (kit, jo, sam, zed) = (code::hub(21001, &addr_a()), code::hub(21002, &addr_b()), code::hub(21003, &addr_a()), code::hub(21004, &addr_b()));
         // The hub's book now: Jo renamed, Sam joined, Zed joined and later left.
