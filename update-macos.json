@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.5",
-      "published": "2026-12-18T01:00:09Z",
-      "notes": "## What's Changed\n* Host keeps only photos and videos; play videos in chat (v0.20.5) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/20\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.4...v0.20.5",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.5",
+      "version": "0.20.6",
+      "published": "2026-12-18T03:33:30Z",
+      "notes": "## What's Changed\n* v0.20.6: end-to-end encrypted rooms, DMs, disappearing messages, Show in hub by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/21\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.5...v0.20.6",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.6",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.5/KittyConnect-macos.zip",
-        "size": 17605873,
-        "sha256": "89b6df6bfb5b70bd41ba55b27f1106af339f0f9dc84930a2546b7de55a114af0"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.6/KittyConnect-macos.zip",
+        "size": 17825841,
+        "sha256": "130c9de4679e6048442985ef55a379c76de244ac55533cccd67b7f694e4b41b3"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "a788592a8d460fa8bab76e9d84d3be8db8f6d13c4e7261cd52684bb7da292700"
+          "sha256": "3d9848b9d4117feda29712abdc118dde7dd1785e70f42cb403fc617e3d1c1005"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "b39fd67cdff8349d371482c4e1ba9ae9ba94d3e952f7595fd89b7981692c8e26"
+          "sha256": "9c3217593856e22f712661d43bb8dd2de00f31517d118911282fafdad62ff1b0"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 9801760,
-          "sha256": "c755c9b355079f72701bb5bfe96e8298106503363615859ac2f6cd2e874e21aa"
+          "size": 10179296,
+          "sha256": "3df6f2eeaae158b7657825a909597b2fd87842af308695c1779d7b76aa9f1a11"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "3c587786ed514eef8d548888574e166f19c410ab4dc804e10efbc9346a2d256f"
+          "sha256": "02e5eee2062d8b5493200336ff7607fe09720ce268bd096994db99908b9d75df"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.20.5",
-      "published": "2026-12-18T01:00:09Z",
-      "notes": "## What's Changed\n* Host keeps only photos and videos; play videos in chat (v0.20.5) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/20\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.4...v0.20.5",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.5",
+      "version": "0.20.6",
+      "published": "2026-12-18T03:33:30Z",
+      "notes": "## What's Changed\n* v0.20.6: end-to-end encrypted rooms, DMs, disappearing messages, Show in hub by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/21\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.5...v0.20.6",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.6",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.5/KittyConnect-macos.zip",
-        "size": 17605873,
-        "sha256": "89b6df6bfb5b70bd41ba55b27f1106af339f0f9dc84930a2546b7de55a114af0"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.6/KittyConnect-macos.zip",
+        "size": 17825841,
+        "sha256": "130c9de4679e6048442985ef55a379c76de244ac55533cccd67b7f694e4b41b3"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "a788592a8d460fa8bab76e9d84d3be8db8f6d13c4e7261cd52684bb7da292700"
+          "sha256": "3d9848b9d4117feda29712abdc118dde7dd1785e70f42cb403fc617e3d1c1005"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "b39fd67cdff8349d371482c4e1ba9ae9ba94d3e952f7595fd89b7981692c8e26"
+          "sha256": "9c3217593856e22f712661d43bb8dd2de00f31517d118911282fafdad62ff1b0"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 9801760,
-          "sha256": "c755c9b355079f72701bb5bfe96e8298106503363615859ac2f6cd2e874e21aa"
+          "size": 10179296,
+          "sha256": "3df6f2eeaae158b7657825a909597b2fd87842af308695c1779d7b76aa9f1a11"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "3c587786ed514eef8d548888574e166f19c410ab4dc804e10efbc9346a2d256f"
+          "sha256": "02e5eee2062d8b5493200336ff7607fe09720ce268bd096994db99908b9d75df"
         },
         {
           "path": "Start KittyConnect.command",
