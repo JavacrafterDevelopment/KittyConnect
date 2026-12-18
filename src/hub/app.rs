@@ -189,7 +189,9 @@ pub(super) type Status = Option<(String, &'static str)>;
 impl Hub {
     /// The Hub tab, with the hubs saved in `store`.
     pub fn with_store(store: Store) -> Hub {
-        Hub { saved: store.load_all(), store, ..Hub::default() }
+        let mut h = Hub { saved: store.load_all(), store, ..Hub::default() };
+        h.ensure_own_book_fields();
+        h
     }
 
     pub fn is_live(&self) -> bool {
@@ -400,7 +402,15 @@ impl Hub {
         };
         saved.code = code::hub(saved.port, &addr);
         let me = clean(my_name, crate::peers::MAX_NAME);
-        let mine = Entry { name: me, code: saved.code.clone(), at: hubstore::now(), v: hubstore::HUB_FORMAT, ..Entry::default() };
+        let sign = self.own_sign(&saved.id);
+        let mine = Entry {
+            name: me,
+            code: saved.code.clone(),
+            at: hubstore::now(),
+            v: hubstore::HUB_FORMAT,
+            sign,
+            room: saved.room_code.clone(),
+        };
         hubstore::merge(&mut saved.book, &mut saved.gone, &[mine], &[]);
         if let Err(e) = self.store.store(&saved) {
             self.store.delete(&saved.id);
@@ -423,8 +433,50 @@ impl Hub {
         None
     }
 
+    pub(super) fn own_sign(&self, id: &str) -> String {
+        self.store
+            .dir_of(id)
+            .and_then(|d| crate::roomhist::Identity::load_or_make(&d).ok())
+            .map(|i| i.public())
+            .unwrap_or_default()
+    }
+
+    /// Fills in our own missing signing key or fixed room address on saved
+    /// hubs' address books (e.g. from older versions or clock skew). Returns
+    /// true if the hub we're in right now changed so it can be re-shared.
+    pub(super) fn ensure_own_book_fields(&mut self) -> bool {
+        let mut live_changed = false;
+        for s in &mut self.saved {
+            let sign = self
+                .store
+                .dir_of(&s.id)
+                .and_then(|d| crate::roomhist::Identity::load_or_make(&d).ok())
+                .map(|i| i.public())
+                .unwrap_or_default();
+            let Some(e) = s.book.iter_mut().find(|e| e.code == s.code) else { continue };
+            let mut dirty = false;
+            if e.sign.is_empty() && !sign.is_empty() {
+                e.sign = sign;
+                dirty = true;
+            }
+            if e.room.is_empty() && !s.room_code.is_empty() {
+                e.room = s.room_code.clone();
+                dirty = true;
+            }
+            if dirty {
+                e.at = hubstore::now().max(e.at + 1);
+                let _ = self.store.store(s);
+                if self.saved_id.as_deref() == Some(s.id.as_str()) {
+                    live_changed = true;
+                }
+            }
+        }
+        live_changed
+    }
+
     /// Opens our copy of a saved hub, under our same code as always.
     pub fn open_saved(&mut self, id: &str, my_name: &str, proxy: &EventLoopProxy<UserEvent>) {
+        self.ensure_own_book_fields();
         let Some(s) = self.saved.iter().find(|s| s.id == id).cloned() else { return };
         self.begin();
         let Some((me, _)) = self.names(&s.name, my_name) else { return };
@@ -473,7 +525,8 @@ impl Hub {
     pub(super) fn share_address(&self) {
         let (Some(c), Some(s)) = (&self.conn, self.saved_id.as_ref().and_then(|id| self.saved.iter().find(|s| s.id == *id))) else { return };
         // Our key for signing saved room history goes in the address book.
-        let sign = self.store.dir_of(&s.id).and_then(|d| crate::roomhist::Identity::load_or_make(&d).ok()).map(|i| i.public());
+        let sign = self.own_sign(&s.id);
+        let sign = (!sign.is_empty()).then_some(sign);
         // And our fixed address for the saved rooms we host (0.20.9 on).
         c.send(json!({ "op": "address", "code": s.code, "v": s.v, "sign": sign, "room": s.room_code }));
         c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone }));
@@ -665,6 +718,27 @@ impl Hub {
                 dir: self.store.dir_of(&s.id),
                 rooms: self.room_addrs(&s.id),
                 mine: self.my_room_addr(&s.id),
+            })
+            .collect()
+    }
+
+    pub fn active_hub_id(&self) -> Option<&str> {
+        self.is_live().then_some(self.id.as_str())
+    }
+
+    /// Open copies of saved room `room_id` currently offered in live hub `hub_id`,
+    /// as `(host_name, voip_code)`.
+    pub fn room_offers(&self, hub_id: &str, room_id: &str) -> Vec<(String, String)> {
+        if !self.is_live() || self.id != hub_id {
+            return Vec::new();
+        }
+        self.offers
+            .iter()
+            .filter(|o| o["kind"] == "voip" && o["room"].as_str() == Some(room_id))
+            .filter_map(|o| {
+                let code = o["code"].as_str()?.to_string();
+                let name = o["name"].as_str().unwrap_or("Someone").to_string();
+                Some((name, code))
             })
             .collect()
     }

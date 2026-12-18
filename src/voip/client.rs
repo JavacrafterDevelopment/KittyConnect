@@ -2392,4 +2392,57 @@ mod tests {
         *stop.0.lock().unwrap() = true;
         stop.1.notify_all();
     }
+
+    #[test]
+    fn saved_room_hand_over_prefers_eligible_member_with_address_and_marks_kick() {
+        let saved = crate::roomhist::SavedRoom {
+            id: crate::roomhist::new_uid(),
+            hub: crate::hubstore::new_id(),
+            name: "Hangout".into(),
+            owner: String::new(),
+            chans: Vec::new(),
+            voice: Vec::new(),
+            seen: Vec::new(),
+        };
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (mut host, _wh) = try_join(addr, &hello("Host", Some(&room.host_token))).unwrap();
+        let (mut guest, wg) = try_join(addr, &hello("Guest", None)).unwrap();
+        let (mut peer_no_addr, wp1) = try_join(addr, &hello("PeerNoAddr", None)).unwrap();
+        let (mut peer_ready, wp2) = try_join(addr, &hello("PeerReady", None)).unwrap();
+        let guest_id = wg["you"].as_u64().unwrap() as u16;
+        let peer1_id = wp1["you"].as_u64().unwrap() as u16;
+        let peer2_id = wp2["you"].as_u64().unwrap() as u16;
+
+        // With nobody reporting saved.ready yet, hand_over falls back to lowest non-host (guest).
+        assert_eq!(room.hand_over().map(|(id, _, _)| id), Some(guest_id));
+        assert_eq!(next_json(&mut guest, "handover")["to"], guest_id);
+        assert_eq!(next_json(&mut peer_ready, "handover")["to"], guest_id);
+
+        // PeerNoAddr reports saved.ready without a room address yet; PeerReady reports a fixed room address.
+        let fixed_addr = crate::tailcat::to_hybrid(&crate::hubstore::test_addr(7, true)).unwrap();
+        let fixed_code = crate::code::voip(24001, &fixed_addr);
+        peer_no_addr.write_all_frame(&json!({ "t": "saved.ready", "code": "" })).unwrap();
+        peer_ready.write_all_frame(&json!({ "t": "saved.ready", "code": fixed_code })).unwrap();
+
+        // Wait until members reflect both updates.
+        loop {
+            let m = next_json(&mut host, "members");
+            let list = m["members"].as_array().unwrap();
+            let p1 = list.iter().find(|x| x["id"] == peer1_id).is_some_and(|x| x["canHost"] == true);
+            let p2 = list.iter().find(|x| x["id"] == peer2_id).is_some_and(|x| x["canHost"] == true && x["roomCode"] == fixed_code);
+            if p1 && p2 {
+                break;
+            }
+        }
+
+        // hand_over now skips Guest (lowest id) and PeerNoAddr (no roomCode) and picks PeerReady!
+        assert_eq!(room.hand_over(), Some((peer2_id, "PeerReady".into(), fixed_code.clone())));
+        let ho = next_json(&mut peer_ready, "handover");
+        assert_eq!((ho["to"].as_u64(), ho["code"].as_str(), ho["host"].as_str()), (Some(peer2_id as u64), Some(fixed_code.as_str()), Some("PeerReady")));
+
+        // Kicking marks closed frame with kicked=true so peer doesn't trigger handover/follow.
+        host.write_all_frame(&json!({ "t": "mod", "action": "kick", "id": guest_id })).unwrap();
+        assert_eq!(next_json(&mut guest, "closed")["kicked"], true);
+    }
 }

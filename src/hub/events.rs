@@ -41,14 +41,23 @@ impl Hub {
     pub(super) fn adopt_code(&mut self, served: &str) {
         let Some(id) = self.saved_id.clone().filter(|_| self.mode == Mode::Hosting) else { return };
         let fallback = self.me_name.clone();
+        let sign = self.own_sign(&id);
         let Some(s) = self.saved.iter_mut().find(|s| s.id == id) else { return };
         if s.code == served {
             return;
         }
         let old = std::mem::replace(&mut s.code, served.to_string());
-        let name = s.book.iter().find(|e| e.code == old).map_or(fallback, |e| e.name.clone());
+        let prev = s.book.iter().find(|e| e.code == old);
+        let name = prev.map_or(fallback, |e| e.name.clone());
+        let prev_sign = prev.map(|e| e.sign.clone()).filter(|v| !v.is_empty()).unwrap_or(sign);
+        let room = prev.map(|e| e.room.clone()).filter(|v| !v.is_empty()).unwrap_or_else(|| s.room_code.clone());
         let now = hubstore::now();
-        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT, ..Entry::default() }], &[Gone { code: old.clone(), at: now }]);
+        hubstore::merge(
+            &mut s.book,
+            &mut s.gone,
+            &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT, sign: prev_sign, room }],
+            &[Gone { code: old.clone(), at: now }],
+        );
         let _ = self.store.store(s);
         self.log.push("This hub's code changed to what TailCat serves it at; the old one is gone from its address book.");
         if let Some(c) = &self.conn {

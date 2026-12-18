@@ -222,26 +222,29 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   asks for its password and opens it again: if someone in the hub already
   has it open you join them, otherwise you host it. Any password is allowed;
   one under 8 characters, or only digits, is marked **Weak password**.
-  - **Finding an open copy** (0.20.9): everyone who saved a hub has their own
-    fixed address for hosting its saved rooms (a TailCat key made once, like
-    their hub code), kept in the hub's address book. **Open** looks at
-    everyone's address at once, with or without the hub open, and joins the
-    first copy that answers. If nobody answers within 5 seconds, your copy
-    opens and the search carries on in the background.
+  - **Finding an open copy**: everyone who saved a hub has their own fixed
+    address for hosting its saved rooms (a TailCat key made once, like their
+    hub code), kept in the hub's address book. **Open** checks live hub
+    offers and everyone's address at once: the moment an open copy is found,
+    it is shown with **Join** while any remaining addresses finish scanning
+    (so duplicate copies can't be opened). Only when every check finishes
+    with nobody hosting does your own copy open.
   - **Two copies open at once join up by themselves.** While you host a saved
-    room, Portside looks now and then for another open copy. The copy at the
-    lower address stays (the same answer on both sides, whoever is in which).
-    The other host tells everyone in their copy where to go and they all move
-    across, back into the voice channel of the same name, still muted or
-    deafened. If anyone is talking in voice, the move waits for a quiet
-    moment (30 seconds with nobody talking, at most 10 minutes) and shows a
-    banner, with **Move now** for that host. Screen shares stop in a move and
-    have to be started again. Channels made in the copy that moved, while the
-    two were apart, are added to the other.
-  - **The host leaves or drops**: the person next in line (lowest member
-    number) opens their copy straight away and everyone else finds it, so
-    the room carries on. Only the host lists a saved room in the hub, so
-    someone who joined it never looks like a second copy.
+    room, Portside watches hub offers and looks now and then for another open
+    copy. The copy at the lower address stays (the same answer on both sides,
+    whoever is in which). The other host tells everyone in their copy where
+    to go and they all move across, back into the voice channel of the same
+    name, still muted or deafened. If anyone is talking in voice, the move
+    waits for a quiet moment (30 seconds with nobody talking, at most 10
+    minutes) and shows a banner, with **Move now** for that host. Screen
+    shares stop in a move and have to be started again. Channels made in the
+    copy that moved, while the two were apart, are added to the other.
+  - **The host leaves or drops**: when the host leaves a saved room with
+    others in it, hosting cleanly hands over to the lowest-numbered eligible
+    hub member (and on an unexpected drop, eligible members follow the same
+    order — even if they haven't unlocked history yet), so the room keeps
+    going. Only the host lists a saved room in the hub, so someone who joined
+    it never looks like a second copy.
   - **People list**: **Connecting** shows people still setting up keys or
     their connection (after 45 seconds it says *Having trouble connecting*).
     Everyone shows **Direct** or **Relay** with their ping, as each person's

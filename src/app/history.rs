@@ -11,7 +11,9 @@ use crate::*;
 pub enum HistThen {
     /// It's the room we're in: start keeping it.
     Here,
-    /// Open it: join whoever has it open in its hub, or host it.
+    /// Newly created saved room: host it straight away without scanning peers.
+    Create,
+    /// Open it: find whoever has it open in its hub, or host it if none.
     Open,
 }
 
@@ -52,7 +54,7 @@ impl App {
             Err(e) => return self.voip.hist.error = e,
         };
         let password = zeroize::Zeroizing::new(password);
-        self.hist_run("create", HistThen::Open, move |s| s.create(saved, &password));
+        self.hist_run("create", HistThen::Create, move |s| s.create(saved, &password));
     }
 
     /// Unlocks our copy of the saved room we're in.
@@ -109,9 +111,15 @@ impl App {
         if then == HistThen::Here {
             return self.voip.hist.on_opened(o);
         }
-        // Open: join whoever has it open, or open ours.
         self.voip.hist.busy = "";
-        let (text, kind) = self.voip.open_saved(o, &self.name, &self.proxy);
+        let (text, kind) = match then {
+            HistThen::Create => self.voip.host_new_saved(o, &self.name, &self.proxy),
+            HistThen::Open => {
+                let offers = self.hub.room_offers(&o.room().hub, &o.room().id);
+                self.voip.open_saved(o, offers, &self.name, &self.proxy)
+            }
+            HistThen::Here => unreachable!(),
+        };
         if let Some(err) = self.voip.status_error() {
             self.set_status(err.to_string(), "bad");
             self.voip.hist.refresh_list();
@@ -128,16 +136,25 @@ impl App {
     }
 
     pub(crate) fn hist_remove(&mut self, id: &str) {
+        self.voip.cancel_find_for(id);
         if let Err(e) = self.voip.hist.remove(id) {
             self.voip.hist.error = e;
         }
     }
 
-    /// Every second: our saved hubs (for history), and room addresses for
-    /// any that don't have one yet.
+    /// Every second: our saved hubs (for history), room addresses for any
+    /// that don't have one yet, and open copies offered in the active hub.
     pub(crate) fn hist_tick(&mut self) -> bool {
         self.hub.ensure_room_keys(&self.proxy);
         self.voip.hist.set_hubs(self.hub.hist_hubs());
+        if let Some(hub_id) = self.hub.active_hub_id().map(str::to_string) {
+            if let Some((room_id, room_hub)) = self.voip.active_saved_room() {
+                if room_hub == hub_id {
+                    let offers = self.hub.room_offers(&hub_id, &room_id);
+                    return self.voip.on_hub_room_offers(&hub_id, &offers);
+                }
+            }
+        }
         false
     }
 }

@@ -153,6 +153,10 @@ struct Member {
     /// to everyone so members can make keys the room never has.
     e2e_x: String,
     e2e_k: String,
+    /// Saved rooms: whether this member also saved the room's hub and can host
+    /// if the current host leaves, plus their fixed room address (once ready).
+    can_host: bool,
+    room_code: Option<String>,
 }
 
 impl Member {
@@ -483,6 +487,27 @@ impl RoomServer {
         }
     }
 
+    /// Cleanly hands a saved room over to the next eligible member when the host
+    /// leaves, returning `(id, name, room_code)`. Prefers members who have saved
+    /// the hub and published a fixed room address, then any member who saved the
+    /// hub, then falls back to the lowest non-host member for older clients.
+    pub fn hand_over(&self) -> Option<(u16, String, String)> {
+        let r = self.room.lock().ok()?;
+        r.saved.as_ref()?;
+        let next = r
+            .members
+            .iter()
+            .filter(|m| !m.host && m.can_host && m.room_code.is_some())
+            .min_by_key(|m| m.id)
+            .or_else(|| r.members.iter().filter(|m| !m.host && m.can_host).min_by_key(|m| m.id))
+            .or_else(|| r.members.iter().filter(|m| !m.host).min_by_key(|m| m.id))?;
+        let code = next.room_code.clone().unwrap_or_default();
+        let name = next.name.clone();
+        let id = next.id;
+        broadcast(&r, &json!({ "t": "handover", "to": id, "code": code, "host": name }));
+        Some((id, name, code))
+    }
+
     pub fn set_media(&self, addr: String) {
         if let Ok(mut r) = self.room.lock() {
             r.media_addr = Some(addr.clone());
@@ -715,6 +740,8 @@ fn members_json(room: &Room) -> Value {
             "muted": m.muted, "deaf": m.deaf, "smuted": m.server_muted,
             "path": m.path, "rtt": m.rtt, "screen": m.screen,
             "channel": m.channel,
+            "canHost": m.can_host,
+            "roomCode": m.room_code,
             "watchers": if m.screen.is_some() { room.members.iter().filter(|o| o.watches(m.id)).count() } else { 0 },
         })).collect::<Vec<_>>(),
         "channels": room.channels.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
@@ -1244,6 +1271,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             thin: HashMap::new(),
             e2e_x: ex.clone(),
             e2e_k: ek.clone(),
+            can_host: false,
+            room_code: None,
         });
         // Everyone else's public keys, for the newcomer to make pair keys with.
         let pubs: Vec<Value> =
@@ -1810,7 +1839,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         let m = r.members.remove(t);
                         forget_member_files(&mut r, m.id);
                         forget_dms(&mut r, m.id);
-                        let bye = json!({ "t": "closed", "reason": format!("{host_name} disconnected you from the room.") });
+                        let bye = json!({ "t": "closed", "reason": format!("{host_name} disconnected you from the room."), "kicked": true });
                         let _ = m.tx.try_send(Out::Frame(wire::json(&bye)));
                         m.close();
                         for o in r.members.iter_mut() {
@@ -1821,6 +1850,19 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         system(&mut r, format!("{target_name} was disconnected by the host"));
                     }
                     _ => {}
+                }
+            }
+            "saved.ready" => {
+                if r.saved.is_none() {
+                    continue;
+                }
+                let code = crate::hubstore::clean_room(msg["code"].as_str().unwrap_or_default());
+                let code = (!code.is_empty()).then_some(code);
+                if !r.members[me].can_host || r.members[me].room_code != code {
+                    r.members[me].can_host = true;
+                    r.members[me].room_code = code;
+                    let members = members_json(&r);
+                    broadcast(&r, &members);
                 }
             }
             _ => {}

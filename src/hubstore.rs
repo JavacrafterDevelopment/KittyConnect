@@ -397,14 +397,17 @@ fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry],
             // that doesn't say can't make it look older.
             let v = b.v.max(e.v);
             if e.at > b.at {
-                // A newer entry from an app that doesn't know about room
-                // addresses (or a name change) keeps the one we know.
+                // A newer entry from an app (or a clock slightly ahead / name
+                // change) that leaves out the signing key or room address
+                // keeps the ones we already know.
+                let sign = if e.sign.is_empty() { std::mem::take(&mut b.sign) } else { e.sign.clone() };
                 let room = if e.room.is_empty() { std::mem::take(&mut b.room) } else { e.room.clone() };
                 *b = e;
+                b.sign = sign;
                 b.room = room;
-            } else if e.at == b.at {
-                // The same entry from a copy that knows their signing key or
-                // room address (an older app passing it on leaves them out).
+            } else {
+                // An entry from a copy that knows their signing key or room
+                // address heals one that lost them (e.g. clock skew or rename).
                 if b.sign.is_empty() && !e.sign.is_empty() {
                     b.sign = e.sign;
                 }
@@ -551,6 +554,29 @@ mod tests {
         let junk = Entry { room: "kitty:voip:junk".into(), ..e("Kitty", &code::hub(21001, &addr_a()), 30) };
         merge(&mut book, &mut gone, &[junk], &[]);
         assert_eq!(book[0].room, room);
+    }
+
+    #[test]
+    fn signing_keys_survive_newer_entries_and_backfill_on_older_entries() {
+        let kit = code::hub(21001, &addr_a());
+        let dir = std::env::temp_dir().join(format!("kc-sign-{}", new_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sign = crate::roomhist::Identity::load_or_make(&dir).unwrap().public();
+        let (mut book, mut gone) = (vec![Entry { sign: sign.clone(), ..e("Kit", &kit, 100) }], Vec::new());
+
+        // Newer entry from clock skew, rename, or room_key update omits sign: kept!
+        assert!(merge(&mut book, &mut gone, &[e("Kitty", &kit, 200)], &[]));
+        assert_eq!((book[0].name.as_str(), book[0].sign.as_str()), ("Kitty", sign.as_str()));
+
+        // Invalid sign never overwrites valid sign.
+        merge(&mut book, &mut gone, &[Entry { sign: "bad-key".into(), ..e("Kitty", &kit, 300) }], &[]);
+        assert_eq!(book[0].sign, sign);
+
+        // A copy whose entry lost its sign heals even if the entry carrying sign has an older timestamp.
+        let (mut stale_book, mut stale_gone) = (vec![e("Kit", &kit, 500)], Vec::new());
+        assert!(merge(&mut stale_book, &mut stale_gone, &[Entry { sign: sign.clone(), ..e("KitOld", &kit, 100) }], &[]));
+        assert_eq!((stale_book[0].name.as_str(), stale_book[0].sign.as_str()), ("Kit", sign.as_str()));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

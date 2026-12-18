@@ -401,9 +401,15 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     if let (Some(code), true) = (code, st.meta.expires.is_some()) {
                         let st = &mut *st;
                         let at = st.stamp(&code);
-                        // A new name, same code: same format.
-                        let v = st.book.iter().find(|e| e.code == code).map_or(0, |e| e.v);
-                        if let Some(e) = hubstore::entry(&name, &code, at, v) {
+                        // A new name, same code: same format, signing key, and room address.
+                        let (v, sign, room) = st
+                            .book
+                            .iter()
+                            .find(|e| e.code == code)
+                            .map_or((0, String::new(), String::new()), |e| (e.v, e.sign.clone(), e.room.clone()));
+                        if let Some(mut e) = hubstore::entry(&name, &code, at, v) {
+                            e.sign = sign;
+                            e.room = room;
                             if hubstore::merge(&mut st.book, &mut st.gone, &[e], &[]) {
                                 st.broadcast(&st.book_msg());
                             }

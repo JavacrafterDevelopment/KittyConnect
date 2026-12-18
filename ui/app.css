@@ -2211,9 +2211,12 @@ code {
 #voip-moving { display: flex; align-items: center; gap: 10px; }
 
 #voip-moving span { flex: 1; }
-.card.finding { display: flex; align-items: center; gap: 10px; }
-
-.card.finding span:not(.dc-spinner) { flex: 1; }
+.card.finding { display: flex; flex-direction: column; gap: 8px; }
+.card.finding .finding-head { display: flex; align-items: center; gap: 10px; }
+.card.finding .finding-head span:not(.dc-spinner) { flex: 1; }
+.card.finding .finding-hits { display: flex; flex-direction: column; gap: 6px; }
+.card.finding .finding-hits .person { cursor: default; }
+.card.finding .okline, .card.finding .meta { margin: 0; }
 
 /* Search Results Panel */
 .dc-search-panel { width: 290px; flex-basis: 290px; }
@@ -2651,6 +2654,7 @@ select.input { padding: 7px 9px; }
 }
 /* The name popup when the app opens. */
 #name-modal { z-index: 120; background: var(--name-backdrop); }
+#confirm-modal { z-index: 115; }
 .namecard { display: flex; flex-direction: column; gap: 12px; padding: 6px 22px 18px; }
 .namecard .set-desc { margin: 0; line-height: 1.5; }
 .namerow { display: flex; gap: 8px; align-items: center; }

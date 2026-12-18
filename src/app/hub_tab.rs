@@ -107,8 +107,11 @@ impl App {
                 self.set_status("Disconnected", "idle");
             }
             "voip" => {
-                self.voip.leave();
-                self.set_status("Left the room", "idle");
+                if self.voip.leave() && !self.voip.notice.is_empty() {
+                    self.set_status(self.voip.notice.clone(), "idle");
+                } else {
+                    self.set_status("Left the room", "idle");
+                }
             }
             "voip-member" => self.voip.moderate("kick", n.min(u16::MAX as u64) as u16),
             _ => {}

@@ -1268,14 +1268,14 @@ impl App {
         self.stop_recv();
         self.hosts.clear();
         self.joins.clear();
-        self.voip.shutdown();
+        let voip_handed = self.voip.shutdown();
         // Games' sessions end (their tunnels close).
         self.api.hosted.clear();
         self.api.joined.clear();
-        // Hosting a saved hub: someone in it takes over; in someone else's
-        // hub: they see us go. Either way, a moment for them to hear.
+        // Hosting a saved hub or room: someone in it takes over; in someone
+        // else's hub: they see us go. Either way, a moment for them to hear.
         let joined = self.hub.is_on() && !self.hub.is_host();
-        if self.hub.leave() || joined {
+        if self.hub.leave() || joined || voip_handed {
             std::thread::sleep(Duration::from_millis(800));
         }
     }
@@ -1579,6 +1579,12 @@ impl App {
                     self.set_status("Joining the room through TailCat…", "busy");
                 }
             }
+            // Join an open copy found during saved-room Open discovery.
+            "voip.findJoin" => {
+                if let Some((text, kind)) = self.voip.join_found(&s("code")) {
+                    self.set_status(text, kind);
+                }
+            }
             // Stop looking for whoever has a saved room open.
             "voip.findCancel" => {
                 self.voip.cancel_find();
@@ -1591,8 +1597,11 @@ impl App {
                 }
             }
             "voip.leave" => {
-                self.voip.leave();
-                self.set_status("Left the room", "idle");
+                if self.voip.leave() && !self.voip.notice.is_empty() {
+                    self.set_status(self.voip.notice.clone(), "idle");
+                } else {
+                    self.set_status("Left the room", "idle");
+                }
             }
             // Saved room history.
             // Saved rooms.
