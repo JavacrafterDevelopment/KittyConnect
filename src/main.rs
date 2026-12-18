@@ -754,8 +754,8 @@ fn main() {
             Event::UserEvent(UserEvent::Recv(ev)) => app.on_recv(ev),
             Event::UserEvent(UserEvent::Dropped(paths)) if app.page == "voip" && app.voip.is_live() => {
                 // Dropped on a room: send them into the active text channel.
-                let ch = app.voip.active_text_channel();
-                app.voip.attach(paths.into_iter().filter(|p| p.is_file()).collect(), ch, String::new(), None, &app.proxy);
+                let to = app.voip.active_target();
+                app.voip.attach(paths.into_iter().filter(|p| p.is_file()).collect(), to, String::new(), None, &app.proxy);
                 true
             }
             Event::UserEvent(UserEvent::Dropped(paths)) => {
@@ -1544,38 +1544,17 @@ impl App {
                 self.voip.leave();
                 self.set_status("Left the room", "idle");
             }
-            "voip.chat" => self.voip.chat(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-                &s("text"),
-                msg["replyTo"].as_u64(),
-            ),
-            "voip.edit" => self.voip.edit_chat(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-                msg["id"].as_u64().unwrap_or(0),
-                &s("text"),
-            ),
-            "voip.delete" => self.voip.delete_chat(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-                msg["id"].as_u64().unwrap_or(0),
-            ),
-            "voip.react" => self.voip.react_chat(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-                msg["id"].as_u64().unwrap_or(0),
-                &s("emoji"),
-            ),
-            "voip.pin" => self.voip.pin_chat(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-                msg["id"].as_u64().unwrap_or(0),
-                msg["pin"].as_bool().unwrap_or(true),
-            ),
-            "voip.typing" => self.voip.typing(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-            ),
+            // Each of these goes to a text channel ("channel") or a DM ("dm").
+            "voip.chat" => self.voip.chat(voip::client::Tgt::of(msg), &s("text"), msg["replyTo"].as_u64()),
+            "voip.edit" => self.voip.edit_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0), &s("text")),
+            "voip.delete" => self.voip.delete_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0)),
+            "voip.react" => self.voip.react_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0), &s("emoji")),
+            "voip.pin" => self.voip.pin_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0), msg["pin"].as_bool().unwrap_or(true)),
+            "voip.typing" => self.voip.typing(voip::client::Tgt::of(msg)),
+            "voip.dmTimer" => self.voip.dm_timer(msg["dm"].as_u64().unwrap_or(0) as u16, msg["ttl"].as_u64().unwrap_or(0)),
             "voip.tchannels" => self.voip.text_channels(msg),
             "voip.renameRoom" => self.voip.rename_room(&s("name")),
-            "voip.selectTextChannel" => self.voip.select_text_channel(
-                msg["channel"].as_u64().unwrap_or(voip::server::TEXT_GENERAL as u64) as u16,
-            ),
+            "voip.selectTextChannel" => self.voip.select_target(voip::client::Tgt::of(msg)),
             "voip.voice" => self.voip.voice(msg["on"].as_bool().unwrap_or(false), msg["channel"].as_u64().map(|c| c as u16), &self.proxy),
             "voip.ring" => self.voip.ring(msg["id"].as_u64().unwrap_or(0) as u16),
             "voip.channels" => self.voip.channels(msg),
@@ -1618,7 +1597,7 @@ impl App {
             ),
             "voip.keyframe" => self.voip.request_keyframe(msg["id"].as_u64().unwrap_or(0) as u16),
             "voip.attach" => {
-                let ch = msg["channel"].as_u64().unwrap_or(self.voip.active_text_channel() as u64) as u16;
+                let ch = if msg["channel"].is_null() && msg["dm"].is_null() { self.voip.active_target() } else { voip::client::Tgt::of(msg) };
                 let reply_to = msg["replyTo"].as_u64();
                 if let Some(files) = rfd::FileDialog::new().set_title("Send files in chat").set_parent(window).pick_files() {
                     if !files.is_empty() && self.voip.is_live() {

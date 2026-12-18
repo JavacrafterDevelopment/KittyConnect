@@ -32,6 +32,12 @@
 //! member's id and the key from their welcome, so nothing else on the PC can
 //! inject voice or video.
 //!
+//! End to end (from 0.20.6): what follows `seq` in VOICE and SHARE AUDIO, and
+//! each whole frame of VIDEO before it's cut into pieces, is sealed by the
+//! member who sent it (see `crypt`): `[epoch u32][counter u64][ciphertext]`,
+//! voice with their voice channel key, the rest with their room key. The room
+//! passes it on without being able to hear or see it.
+//!
 //! Screen video: each encoded frame is cut into pieces of [`PIECE`] bytes and
 //! sent paced ([`Sender`]), never in one burst. The room forwards pieces to
 //! the watchers as they arrive and keeps the last second of them. A watcher
@@ -237,6 +243,9 @@ enum Item {
 #[derive(Clone)]
 pub struct Sender {
     tx: SyncSender<Item>,
+    /// Seals voice, a share's sound and screen video end to end (None only in
+    /// tests that check the room itself).
+    crypt: Option<Arc<super::crypt::Crypt>>,
     /// Video bytes waiting to be paced out.
     queued: Arc<AtomicUsize>,
     /// The pacing rate, bits per second.
@@ -252,17 +261,34 @@ const BURST: usize = 6 * MAX_DATAGRAM;
 const DEFAULT_PACE: u64 = 10_000_000;
 
 impl Sender {
-    pub fn new(sock: UdpSocket) -> Sender {
+    pub fn new(sock: UdpSocket, crypt: Option<Arc<super::crypt::Crypt>>) -> Sender {
         let (tx, rx) = sync_channel::<Item>(1024);
         let queued = Arc::new(AtomicUsize::new(0));
         let rate = Arc::new(AtomicU64::new(DEFAULT_PACE));
         let (q, r) = (queued.clone(), rate.clone());
         std::thread::spawn(move || pace(sock, rx, q, r));
-        Sender { tx, queued, rate }
+        Sender { tx, crypt, queued, rate }
     }
 
+    /// Voice or a share's sound, out now; sealed end to end on the way.
     pub fn urgent(&self, datagram: Vec<u8>) {
+        let datagram = match &self.crypt {
+            Some(c) => match seal_audio(c, &datagram) {
+                Some(d) => d,
+                None => return,
+            },
+            None => datagram,
+        };
         let _ = self.tx.try_send(Item::Urgent(datagram));
+    }
+
+    /// One whole frame of our screen share, sealed end to end (before it's
+    /// cut into pieces, so it costs a few bytes per frame, not per piece).
+    pub fn seal_frame(&self, data: &[u8]) -> Vec<u8> {
+        match &self.crypt {
+            Some(c) => c.seal(super::crypt::ROOM, &frame_aad(c.me()), data),
+            None => data.to_vec(),
+        }
     }
 
     /// Queues a frame's pieces. A non-key frame is refused (false) while the
@@ -293,6 +319,44 @@ impl Sender {
     pub fn pace_for(bitrate: u32) -> u64 {
         (bitrate as u64 * 5 / 2).max(1_500_000)
     }
+}
+
+/// What a sealed voice or share sound packet is bound to: its kind, sender and number.
+fn audio_aad(kind: u8, from: u16, seq: u32) -> [u8; 7] {
+    let mut a = [0u8; 7];
+    a[0] = kind;
+    a[1..3].copy_from_slice(&from.to_be_bytes());
+    a[3..].copy_from_slice(&seq.to_be_bytes());
+    a
+}
+
+fn frame_aad(from: u16) -> [u8; 3] {
+    let f = from.to_be_bytes();
+    [VIDEO, f[0], f[1]]
+}
+
+/// [kind][seq][opus] → [kind][seq][sealed opus]. Voice with the voice
+/// channel's key, a share's sound with the room key.
+fn seal_audio(c: &super::crypt::Crypt, d: &[u8]) -> Option<Vec<u8>> {
+    let scope = match d.first() {
+        Some(&VOICE) => super::crypt::VOICE,
+        Some(&SHARE_AUDIO) => super::crypt::ROOM,
+        _ => return Some(d.to_vec()),
+    };
+    if d.len() < 6 || c.me() == 0 {
+        return None;
+    }
+    let seq = u32_at(d, 1);
+    let mut out = d[..5].to_vec();
+    out.extend(c.seal(scope, &audio_aad(d[0], c.me(), seq), &d[5..]));
+    Some(out)
+}
+
+/// Opens what a member sealed, as the room passes it on: `body` follows the
+/// room's [kind][from][seq] header (audio) or is a whole frame (video).
+fn open_audio(c: &super::crypt::Crypt, kind: u8, from: u16, seq: u32, body: &[u8]) -> Option<Vec<u8>> {
+    let scope = if kind == VOICE { super::crypt::VOICE } else { super::crypt::ROOM };
+    c.open(from, scope, &audio_aad(kind, from, seq), body)
 }
 
 fn pace(sock: UdpSocket, rx: Receiver<Item>, queued: Arc<AtomicUsize>, rate: Arc<AtomicU64>) {
@@ -1037,10 +1101,12 @@ const LINK_FAILED: Duration = Duration::from_secs(40);
 /// A member's UDP to and from the room, after the welcome: registers and keeps
 /// registering (the keepalive), feeds voice to the mixer, reassembles each share
 /// being watched, and reports on them. Ends when `link` is stopped.
+#[allow(clippy::too_many_arguments)]
 pub fn run_member(
     sock: UdpSocket,
     id: u16,
     key: String,
+    crypt: Option<Arc<super::crypt::Crypt>>,
     mixer: Arc<Mixer>,
     shared_sound: Arc<ShareAudio>,
     link: Arc<Link>,
@@ -1095,16 +1161,36 @@ pub fn run_member(
                 let now = Instant::now();
                 match d.first() {
                     Some(&REGISTERED) => answered = Some(now),
-                    Some(&VOICE) if d.len() > 7 => mixer.push_packet(u16_at(d, 1), u32_at(d, 3), &d[7..]),
+                    Some(&VOICE) if d.len() > 7 => {
+                        let (from, seq) = (u16_at(d, 1), u32_at(d, 3));
+                        match &crypt {
+                            Some(c) => {
+                                if let Some(opus) = open_audio(c, VOICE, from, seq, &d[7..]) {
+                                    mixer.push_packet(from, seq, &opus);
+                                }
+                            }
+                            None => mixer.push_packet(from, seq, &d[7..]),
+                        }
+                    }
                     // Only the shares being watched; the room sends no other.
                     Some(&SHARE_AUDIO) if d.len() > 7 && watching.contains(&u16_at(d, 1)) => {
-                        shared_sound.push(u16_at(d, 1), u32_at(d, 3), &d[7..])
+                        let (from, seq) = (u16_at(d, 1), u32_at(d, 3));
+                        match &crypt {
+                            Some(c) => {
+                                if let Some(opus) = open_audio(c, SHARE_AUDIO, from, seq, &d[7..]) {
+                                    shared_sound.push(from, seq, &opus);
+                                }
+                            }
+                            None => shared_sound.push(from, seq, &d[7..]),
+                        }
                     }
                     Some(&VIDEO) if d.len() > 3 => {
                         let from = u16_at(d, 1);
                         if let Some(a) = asms.iter_mut().find(|a| a.sharer() == from) {
                             for f in a.datagram(d, now) {
-                                emit(VoipEvent::Video { from, key: f.key, ts: f.ts, data: f.data });
+                                if let Some(data) = open_frame(&crypt, from, f.data) {
+                                    emit(VoipEvent::Video { from, key: f.key, ts: f.ts, data });
+                                }
                             }
                         }
                     }
@@ -1128,7 +1214,9 @@ pub fn run_member(
                     let _ = sock.send(d);
                 }
                 for f in t.frames {
-                    emit(VoipEvent::Video { from: a.sharer(), key: f.key, ts: f.ts, data: f.data });
+                    if let Some(data) = open_frame(&crypt, a.sharer(), f.data) {
+                        emit(VoipEvent::Video { from: a.sharer(), key: f.key, ts: f.ts, data });
+                    }
                 }
                 if t.want_key {
                     ask_key(a.sharer());
@@ -1139,6 +1227,14 @@ pub fn run_member(
             }
         }
     });
+}
+
+/// A whole screen frame from `from`, opened (dropped if it won't open).
+fn open_frame(crypt: &Option<Arc<super::crypt::Crypt>>, from: u16, data: Vec<u8>) -> Option<Vec<u8>> {
+    match crypt {
+        Some(c) => c.open(from, super::crypt::ROOM, &frame_aad(from), &data),
+        None => Some(data),
+    }
 }
 
 #[cfg(test)]
@@ -1477,7 +1573,7 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.connect(rx.local_addr().unwrap()).unwrap();
-        let s = Sender::new(tx);
+        let s = Sender::new(tx, None);
         s.set_rate(2_000_000); // 250 KB/s
         assert!(s.video(true, video_pieces(0, true, 0, &frame_bytes(120_000, 0))));
         std::thread::sleep(Duration::from_millis(20));
@@ -1521,7 +1617,7 @@ mod tests {
         let rx = UdpSocket::bind("127.0.0.1:0").unwrap();
         let tx = UdpSocket::bind("127.0.0.1:0").unwrap();
         tx.connect(rx.local_addr().unwrap()).unwrap();
-        let s = Sender::new(tx);
+        let s = Sender::new(tx, None);
         s.set_rate(500_000);
         assert!(s.video(true, video_pieces(0, true, 0, &frame_bytes(400_000, 0))));
         assert!(!s.video(false, video_pieces(1, false, 0, &frame_bytes(5_000, 1))), "delta refused while backed up");

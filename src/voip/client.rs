@@ -28,19 +28,213 @@ use super::VoipEvent;
 use crate::UserEvent;
 
 /// Where an attachment being fetched should go: the user's folder (a download)
-/// or memory (an inline preview, never written to disk).
+/// or memory (an inline preview, never written to disk), and its key.
 #[derive(Clone)]
 pub struct Fetch {
     pub dir: PathBuf,
     pub preview: bool,
+    key: FileKey,
+}
+
+/// A file's own key and real name and size: they travel sealed inside its
+/// chat message (the room only has a stand-in name and the sealed size).
+#[derive(Clone)]
+pub struct FileKey {
+    key: [u8; 32],
+    name: String,
+    size: u64,
+}
+
+/// Where a message goes, as the sender sees it: a text channel or a DM.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Tgt {
+    Channel(u16),
+    Dm(u16),
+}
+
+impl Tgt {
+    /// From the page's {"channel"} or {"dm"}.
+    pub fn of(v: &Value) -> Tgt {
+        match v["dm"].as_u64() {
+            Some(d) if d > 0 => Tgt::Dm(d as u16),
+            _ => Tgt::Channel(v["channel"].as_u64().unwrap_or(super::server::TEXT_GENERAL as u64) as u16),
+        }
+    }
+
+    /// Adds "channel" or "dm" to a message for the room.
+    pub fn put(self, v: &mut Value) {
+        match self {
+            Tgt::Channel(c) => v["channel"] = json!(c),
+            Tgt::Dm(d) => v["dm"] = json!(d),
+        }
+    }
+}
+
+fn chat_aad(t: Tgt, from: u16, to: u16) -> Vec<u8> {
+    let mut a = Vec::with_capacity(8);
+    match t {
+        Tgt::Channel(c) => {
+            a.extend_from_slice(b"chat");
+            a.extend_from_slice(&c.to_be_bytes());
+            a.extend_from_slice(&from.to_be_bytes());
+        }
+        Tgt::Dm(_) => {
+            a.extend_from_slice(b"dm");
+            a.extend_from_slice(&from.to_be_bytes());
+            a.extend_from_slice(&to.to_be_bytes());
+        }
+    }
+    a
+}
+
+fn tagged(tag: &[u8], id: u16) -> Vec<u8> {
+    let mut a = tag.to_vec();
+    a.extend_from_slice(&id.to_be_bytes());
+    a
+}
+
+/// A stand-in name for the room: just the kind of file (it decides whether a
+/// photo or video is kept in memory and how it's shown), never the real name.
+fn stand_in(name: &str) -> String {
+    if super::server::is_media(name) {
+        let ext = name.rsplit('.').next().unwrap_or("").to_ascii_lowercase();
+        format!("file.{ext}")
+    } else {
+        "file".into()
+    }
+}
+
+/// Messages we can't open yet (their sender's key hasn't come), kept to try again.
+const LOCKED_KEEP: usize = 1000;
+
+/// A member's end-to-end side of the room: keys (see [`super::crypt`]), the
+/// keys of files posted, and messages waiting for a key.
+pub struct Sealing {
+    pub crypt: Arc<super::crypt::Crypt>,
+    files: Mutex<HashMap<u32, FileKey>>,
+    locked: Mutex<Vec<Value>>,
+}
+
+impl Sealing {
+    fn new() -> Sealing {
+        Sealing { crypt: Arc::new(super::crypt::Crypt::new()), files: Mutex::default(), locked: Mutex::default() }
+    }
+
+    /// Seals a message's contents (text, reply, file details) for `t`. None
+    /// for a DM whose pair key isn't made yet.
+    pub fn seal_chat(&self, t: Tgt, payload: &Value) -> Option<String> {
+        let me = self.crypt.me();
+        let plain = serde_json::to_vec(payload).unwrap_or_default();
+        match t {
+            Tgt::Channel(_) => Some(self.crypt.seal_text(&chat_aad(t, me, 0), &plain)),
+            Tgt::Dm(peer) => self.crypt.seal_dm(peer, &chat_aad(t, me, peer), &plain),
+        }
+    }
+
+    /// Seals our screen share's label (the window's app) for the room.
+    pub fn seal_label(&self, label: &str) -> String {
+        self.crypt.seal_text(&tagged(b"label", self.crypt.me()), label.as_bytes())
+    }
+
+    /// Seals a preview picture of our share (base64 of the sealed JPEG).
+    pub fn seal_thumb(&self, jpeg: &[u8]) -> String {
+        self.crypt.seal_text(&tagged(b"thumb", self.crypt.me()), jpeg)
+    }
+
+    /// Opens a chat message or edit in place. False if it can't be opened yet
+    /// (it's marked "locked" and kept to try again).
+    fn open_chat(&self, m: &mut Value) -> bool {
+        if m["system"] == true {
+            return true;
+        }
+        let Some(enc) = m["enc"].as_str().map(str::to_string) else {
+            // Only the room's own notes come unsealed; anything else is dropped.
+            m["text"] = json!("");
+            return true;
+        };
+        let me = self.crypt.me();
+        let from = m["from"].as_u64().unwrap_or(0) as u16;
+        let t = Tgt::of(m);
+        let plain = match t {
+            Tgt::Channel(_) => self.crypt.open_text(from, &chat_aad(t, from, 0), &enc),
+            Tgt::Dm(peer) => self.crypt.open_dm(peer, &chat_aad(t, from, if from == me { peer } else { me }), &enc),
+        };
+        let Some(p) = plain.and_then(|b| serde_json::from_slice::<Value>(&b).ok()) else {
+            m["text"] = json!("");
+            m["locked"] = json!(true);
+            return false;
+        };
+        let text = p["text"].as_str().unwrap_or("");
+        m["text"] = json!(super::server::clean(text, 2000));
+        for k in ["replyAuthor", "replyText"] {
+            if let Some(v) = p[k].as_str() {
+                m[k] = json!(super::server::clean(v, 120));
+            }
+        }
+        if let (Some(aid), Some(key)) = (m["file"]["aid"].as_u64(), p["file"]["key"].as_str().and_then(super::crypt::key_from_b64)) {
+            let name = super::server::clean(p["file"]["name"].as_str().unwrap_or("file"), 120);
+            let size = p["file"]["size"].as_u64().unwrap_or(0);
+            m["file"]["name"] = json!(name);
+            m["file"]["size"] = json!(size);
+            self.files.lock().unwrap().insert(aid as u32, FileKey { key, name, size });
+        }
+        if let Some(o) = m.as_object_mut() {
+            o.remove("enc");
+            o.remove("locked");
+        }
+        true
+    }
+
+    /// Opens a message, or keeps it to try again once its key comes.
+    fn open_or_keep(&self, m: &mut Value) {
+        if !self.open_chat(m) {
+            let mut l = self.locked.lock().unwrap();
+            if l.len() >= LOCKED_KEEP {
+                l.remove(0);
+            }
+            let mut raw = m.clone();
+            raw["text"] = Value::Null;
+            l.push(raw);
+        }
+    }
+
+    /// A key came: what can be opened now.
+    fn unlock(&self) -> Vec<Value> {
+        let mut l = self.locked.lock().unwrap();
+        let mut out = Vec::new();
+        l.retain(|raw| {
+            let mut m = raw.clone();
+            if self.open_chat(&mut m) {
+                out.push(m);
+                false
+            } else {
+                true
+            }
+        });
+        out
+    }
+
+    /// Opens a member list's sealed share labels.
+    fn open_members(&self, v: &mut Value) {
+        for m in v["members"].as_array_mut().into_iter().flatten() {
+            let id = m["id"].as_u64().unwrap_or(0) as u16;
+            if let Some(enc) = m["screen"]["labelEnc"].as_str().filter(|e| !e.is_empty()).map(str::to_string) {
+                let label = self.crypt.open_text(id, &tagged(b"label", id), &enc).map(|b| String::from_utf8_lossy(&b).to_string());
+                m["screen"]["label"] = json!(super::server::clean(&label.unwrap_or_default(), 60));
+            }
+            if let Some(o) = m["screen"].as_object_mut() {
+                o.remove("labelEnc");
+            }
+        }
+    }
 }
 
 /// Files over the host's limit that this member has posted: they stay on this
 /// PC and are streamed to the room each time someone downloads one.
 #[derive(Default)]
 pub struct Offers {
-    /// By upload id: the file and the size it had when it was posted.
-    files: Mutex<HashMap<u32, (PathBuf, u64)>>,
+    /// By upload id: the file, the size it had when it was posted, and its key.
+    files: Mutex<HashMap<u32, (PathBuf, u64, [u8; 32])>>,
     /// Streams the room has called off (their downloader left).
     cancelled: Mutex<std::collections::HashSet<u32>>,
 }
@@ -72,6 +266,8 @@ pub struct Conn {
     room_media: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
+    /// End-to-end keys: everything this member sends is sealed with them.
+    pub sealing: Arc<Sealing>,
 }
 
 impl Conn {
@@ -101,6 +297,7 @@ impl Conn {
             udp_port,
             id,
             key,
+            self.sealing.crypt.clone(),
             self.media.clone(),
             self.mixer.clone(),
             self.shared_sound.clone(),
@@ -120,20 +317,26 @@ impl Conn {
     }
 
     /// Asks the room for an attachment; it arrives in chunks on the files
-    /// connection (or the main one).
-    pub fn fetch(&self, aid: u32, to: Fetch) {
-        self.fetches.lock().unwrap().insert(aid, to);
+    /// connection (or the main one). False if we don't have its key (its
+    /// message hasn't opened).
+    pub fn fetch(&self, aid: u32, dir: PathBuf, preview: bool) -> bool {
+        let Some(key) = self.sealing.files.lock().unwrap().get(&aid).cloned() else { return false };
+        self.fetches.lock().unwrap().insert(aid, Fetch { dir, preview, key });
         self.send(json!({ "t": "attach.get", "aid": aid }));
+        true
     }
 
     /// Sends a file into chat from its own thread, waiting for room in the
     /// queue (never dropping chunks), with progress as it goes.
+    /// `payload` is what goes sealed with the file: the text, and the reply's
+    /// author and text.
+    #[allow(clippy::too_many_arguments)]
     pub fn upload(
         &self,
         tid: u32,
         path: PathBuf,
-        channel: u16,
-        text: String,
+        to: Tgt,
+        payload: Value,
         reply_to: Option<u64>,
         gen: u64,
         proxy: EventLoopProxy<UserEvent>,
@@ -141,6 +344,7 @@ impl Conn {
         let tx = self.files_tx();
         let (offers, room_offers) = (self.offers.clone(), self.room_offers.load(Ordering::Relaxed));
         let room_media = self.room_media.load(Ordering::Relaxed);
+        let sealing = self.sealing.clone();
         std::thread::spawn(move || {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let fail = |e: String| emit(&proxy, gen, VoipEvent::Upload { tid, name: name.clone(), sent: 0, size: 0, error: Some(e) });
@@ -149,26 +353,31 @@ impl Conn {
                 Err(e) => return fail(format!("Couldn't open {name}: {e}")),
             };
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-            // What the host keeps: photos and videos up to the limit, or on an
-            // older host (0.20.4 and before) any file up to 100 MB.
-            const OLD_LIMIT: u64 = 100 * 1024 * 1024;
-            let to_host = if room_media {
-                super::server::is_media(&name) && size <= super::server::MAX_ATTACHMENT
-            } else {
-                size <= OLD_LIMIT
+            if size == 0 {
+                return fail(format!("{name} is empty."));
+            }
+            // Sealed with its own key, which goes (sealed) in its message
+            // with its real name and size; the room only sees a stand-in name
+            // and the sealed size.
+            let key = super::crypt::file_key();
+            let sealed = super::crypt::sealed_size(size);
+            let mut payload = payload;
+            payload["file"] = json!({ "name": name, "size": size, "key": super::crypt::key_b64(&key) });
+            let Some(enc) = sealing.seal_chat(to, &payload) else {
+                return fail("Still setting up encryption with them. Try again in a moment.".into());
             };
+            // What the host keeps: photos and videos up to the limit.
+            let to_host = room_media && super::server::is_media(&name) && sealed <= super::server::MAX_ATTACHMENT;
             if !to_host {
                 if !room_offers {
-                    return fail(format!(
-                        "{name} is too big. This room's host has an older Portside, which takes files up to {} MB.",
-                        OLD_LIMIT / 1024 / 1024
-                    ));
+                    return fail(format!("{name} is too big. This room's host has an older Portside."));
                 }
-                // Not kept by the host: only its name and size are posted,
-                // and it's sent from here when someone downloads it.
+                // Not kept by the host: it's posted, and sent from here
+                // (sealed) when someone downloads it.
                 drop(f);
-                offers.files.lock().unwrap().insert(tid, (path.clone(), size));
-                let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": name, "size": size, "channel": channel, "text": text });
+                offers.files.lock().unwrap().insert(tid, (path.clone(), size, key));
+                let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": stand_in(&name), "size": sealed, "enc": enc });
+                to.put(&mut offer);
                 if let Some(rid) = reply_to {
                     offer["replyTo"] = json!(rid);
                 }
@@ -178,28 +387,27 @@ impl Conn {
                 }
                 return emit(&proxy, gen, VoipEvent::Upload { tid, name, sent: size, size, error: None });
             }
-            let begin = json!({ "t": "attach.begin", "tid": tid, "name": name, "size": size });
+            let begin = json!({ "t": "attach.begin", "tid": tid, "name": stand_in(&name), "size": sealed });
             if tx.send(Out::Frame(wire::json(&begin))).is_err() {
                 return fail("Not connected to the room.".into());
             }
-            let mut buf = vec![0u8; wire::FILE_CHUNK];
             let (mut sent, mut last) = (0u64, Instant::now());
-            loop {
-                let n = match f.read(&mut buf) {
-                    Ok(0) => break,
-                    Ok(n) => n,
-                    Err(e) => return fail(format!("Couldn't read {name}: {e}")),
-                };
-                if tx.send(Out::Frame(wire::binary(wire::FILE, &tid.to_be_bytes(), &buf[..n]))).is_err() {
-                    return fail("Lost the room while sending.".into());
+            let ok = seal_file(&mut f, size, &key, |block| {
+                if tx.send(Out::Frame(wire::binary(wire::FILE, &tid.to_be_bytes(), block))).is_err() {
+                    return false;
                 }
-                sent += n as u64;
+                sent = (sent + super::crypt::BLOCK as u64).min(size);
                 if last.elapsed() > Duration::from_millis(200) {
                     last = Instant::now();
                     emit(&proxy, gen, VoipEvent::Upload { tid, name: name.clone(), sent, size, error: None });
                 }
+                true
+            });
+            if let Err(e) = ok {
+                return fail(e.replace("{name}", &name));
             }
-            let mut end = json!({ "t": "attach.end", "tid": tid, "channel": channel, "text": text });
+            let mut end = json!({ "t": "attach.end", "tid": tid, "enc": enc });
+            to.put(&mut end);
             if let Some(rid) = reply_to {
                 end["replyTo"] = json!(rid);
             }
@@ -209,6 +417,32 @@ impl Conn {
     }
 }
 
+/// Reads `size` bytes of `f` in blocks, seals each with `key`, and hands them
+/// to `out` (false from `out` stops it).
+fn seal_file(f: &mut impl Read, size: u64, key: &[u8; 32], mut out: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
+    let mut buf = vec![0u8; super::crypt::BLOCK];
+    let (mut done, mut idx) = (0u64, 0u64);
+    while done < size {
+        let want = (size - done).min(super::crypt::BLOCK as u64) as usize;
+        let mut got = 0;
+        while got < want {
+            match f.read(&mut buf[got..want]) {
+                Ok(0) => return Err("{name} changed while it was being sent.".into()),
+                Ok(n) => got += n,
+                Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                Err(e) => return Err(format!("Couldn't read {{name}}: {e}")),
+            }
+        }
+        done += want as u64;
+        let sealed = super::crypt::seal_block(key, idx, done == size, &buf[..want]);
+        idx += 1;
+        if !out(&sealed) {
+            return Err("Lost the room while sending.".into());
+        }
+    }
+    Ok(())
+}
+
 /// An attachment arriving from the room.
 struct Incoming {
     sink: Sink,
@@ -216,6 +450,8 @@ struct Incoming {
     got: u64,
     preview: bool,
     last: Instant,
+    /// Opens it as it comes (it was sealed by its sender).
+    opener: super::crypt::FileOpener,
 }
 
 /// Where an arriving attachment goes.
@@ -249,33 +485,33 @@ impl Sink {
     }
 }
 
-/// Streams a file kept on this PC to the room, for download `rid`.
-fn push_offer(file: Option<(PathBuf, u64)>, rid: u32, out: SyncSender<Out>, offers: Arc<Offers>) {
+/// Streams a file kept on this PC to the room, sealed, for download `rid`.
+fn push_offer(file: Option<(PathBuf, u64, [u8; 32])>, rid: u32, out: SyncSender<Out>, offers: Arc<Offers>) {
     let fail = |out: &SyncSender<Out>| {
         let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.err", "rid": rid }))));
     };
-    let Some((path, size)) = file else { return fail(&out) };
+    let Some((path, size, key)) = file else { return fail(&out) };
     let f = match File::open(&path) {
         Ok(f) if f.metadata().map(|m| m.len()).unwrap_or(0) == size => f,
         // Gone, or changed since it was posted.
         _ => return fail(&out),
     };
     let mut f = f.take(size);
-    let mut buf = vec![0u8; wire::FILE_CHUNK];
-    loop {
+    let mut cancelled = false;
+    let r = seal_file(&mut f, size, &key, |block| {
         if offers.cancelled.lock().unwrap().remove(&rid) {
-            return;
+            cancelled = true;
+            return false;
         }
-        let n = match f.read(&mut buf) {
-            Ok(0) => break,
-            Ok(n) => n,
-            Err(_) => return fail(&out),
-        };
-        if out.send(Out::Frame(wire::binary(wire::RELAY, &rid.to_be_bytes(), &buf[..n]))).is_err() {
-            return;
+        out.send(Out::Frame(wire::binary(wire::RELAY, &rid.to_be_bytes(), block))).is_ok()
+    });
+    match r {
+        Ok(()) => {
+            let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.done", "rid": rid }))));
         }
+        Err(_) if cancelled => {}
+        Err(_) => fail(&out),
     }
-    let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.done", "rid": rid }))));
 }
 
 impl Drop for Conn {
@@ -324,6 +560,7 @@ fn attach_media_inner(
     udp_port: u16,
     id: u16,
     key: String,
+    crypt: Arc<super::crypt::Crypt>,
     slot: Arc<Mutex<Option<media::Sender>>>,
     mixer: Arc<Mixer>,
     shared_sound: Arc<super::share_audio::ShareAudio>,
@@ -336,7 +573,7 @@ fn attach_media_inner(
         .map_err(|e| format!("Couldn't open a socket for voice: {e}"))?;
     let sender = udp
         .try_clone()
-        .map(media::Sender::new)
+        .map(|s| media::Sender::new(s, Some(crypt.clone())))
         .map_err(|e| format!("Couldn't clone the voice socket: {e}"))?;
     *slot.lock().unwrap() = Some(sender);
     let (ep, eg) = (proxy.clone(), gen);
@@ -344,6 +581,7 @@ fn attach_media_inner(
         udp,
         id,
         key,
+        Some(crypt),
         mixer,
         shared_sound,
         link,
@@ -359,6 +597,7 @@ fn attach_media_inner(
 /// frame, so it doesn't matter which one the room sends something on; an
 /// attachment always arrives whole on one of them.
 struct Reader {
+    sealing: Arc<Sealing>,
     fetches: Arc<Mutex<HashMap<u32, Fetch>>>,
     incoming: HashMap<u32, Incoming>,
     offers: Arc<Offers>,
@@ -381,6 +620,11 @@ impl Reader {
         emit(&self.proxy, self.gen, ev);
     }
 
+    /// Sends a key message to the room (on the main connection).
+    fn send(&self, v: Value) {
+        let _ = self.main.try_send(Out::Frame(wire::json(&v)));
+    }
+
     /// Handles one frame. False once the room has said it's closed.
     fn frame(&mut self, kind: u8, body: Vec<u8>) -> bool {
         match kind {
@@ -388,7 +632,8 @@ impl Reader {
                 let aid = u32::from_be_bytes([body[0], body[1], body[2], body[3]]);
                 if let Some(inc) = self.incoming.get_mut(&aid) {
                     inc.got += (body.len() - 4) as u64;
-                    if !inc.sink.write(&body[4..], inc.size) {
+                    let plain = inc.opener.push(&body[4..]);
+                    if !plain.is_some_and(|p| inc.sink.write(&p, inc.size)) {
                         let inc = self.incoming.remove(&aid).unwrap();
                         inc.sink.discard();
                         self.emit(VoipEvent::Fetched { aid, result: Err("Couldn't write the file.".into()), preview: inc.preview });
@@ -405,18 +650,24 @@ impl Reader {
                     "attach.start" => {
                         let aid = v["aid"].as_u64().unwrap_or(0) as u32;
                         let Some(to) = self.fetches.lock().unwrap().remove(&aid) else { return true };
-                        let name = v["name"].as_str().unwrap_or("file");
+                        // The real name comes sealed in its message, not from the room.
+                        let name = to.key.name.clone();
                         let size = v["size"].as_u64().unwrap_or(0);
-                        let new = |sink| Incoming { sink, size, got: 0, preview: to.preview, last: Instant::now() };
+                        if super::crypt::plain_size(size) != to.key.size {
+                            self.emit(VoipEvent::Fetched { aid, result: Err("That file isn't the one that was sent.".into()), preview: to.preview });
+                            return true;
+                        }
+                        let opener = super::crypt::FileOpener::new(to.key.key, size);
+                        let new = |sink| Incoming { sink, size, got: 0, preview: to.preview, last: Instant::now(), opener };
                         if to.preview {
                             if size > super::server::MAX_ATTACHMENT {
                                 self.emit(VoipEvent::Fetched { aid, result: Err("Too big to show in chat.".into()), preview: true });
                                 return true;
                             }
-                            self.incoming.insert(aid, new(Sink::Memory(Vec::with_capacity(size as usize))));
+                            self.incoming.insert(aid, new(Sink::Memory(Vec::with_capacity(to.key.size as usize))));
                             return true;
                         }
-                        let rel = crate::share::safe_relative(name).and_then(|p| p.file_name().map(PathBuf::from));
+                        let rel = crate::share::safe_relative(&name).and_then(|p| p.file_name().map(PathBuf::from));
                         let target = crate::share::unique(&to.dir.join(rel.unwrap_or_else(|| PathBuf::from("attachment"))));
                         let _ = std::fs::create_dir_all(&to.dir);
                         let part = target.with_extension("kcpart");
@@ -430,7 +681,7 @@ impl Reader {
                     "attach.done" => {
                         let aid = v["aid"].as_u64().unwrap_or(0) as u32;
                         if let Some(inc) = self.incoming.remove(&aid) {
-                            let result = if inc.got != inc.size {
+                            let result = if inc.got != inc.size || !inc.opener.done() {
                                 inc.sink.discard();
                                 Err("The download was cut short.".into())
                             } else {
@@ -468,6 +719,52 @@ impl Reader {
                         self.offers.cancelled.lock().unwrap().insert(rid);
                     }
                     "channel.ok" | "pong" if is_ignored_frame(&v) => {}
+                    // End-to-end keys, between members; the page never sees them.
+                    "e2e.pub" => {
+                        for m in self.sealing.crypt.add_peer(&v) {
+                            self.send(m);
+                        }
+                    }
+                    "e2e.pair" => {
+                        let from = v["from"].as_u64().unwrap_or(0) as u16;
+                        for m in self.sealing.crypt.on_pair(from, v["ct"].as_str().unwrap_or("")) {
+                            self.send(m);
+                        }
+                    }
+                    "e2e.key" => {
+                        let from = v["from"].as_u64().unwrap_or(0) as u16;
+                        if self.sealing.crypt.on_key(from, v["b"].as_str().unwrap_or("")) {
+                            for m in self.sealing.unlock() {
+                                if m["t"] == "chat.edit" {
+                                    self.emit(VoipEvent::Message(m));
+                                } else {
+                                    self.emit(VoipEvent::Message(json!({ "t": "chat.unlock", "msg": m })));
+                                }
+                            }
+                        }
+                    }
+                    "members" => {
+                        let mut v = v;
+                        for m in self.sealing.crypt.members(&v["members"]) {
+                            self.send(m);
+                        }
+                        self.sealing.open_members(&mut v);
+                        self.emit(VoipEvent::Message(v));
+                    }
+                    "chat" | "chat.edit" => {
+                        let mut v = v;
+                        self.sealing.open_or_keep(&mut v);
+                        self.emit(VoipEvent::Message(v));
+                    }
+                    "thumb" => {
+                        let id = v["id"].as_u64().unwrap_or(0) as u16;
+                        let img = v["img"].as_str().and_then(|i| self.sealing.crypt.open_text(id, &tagged(b"thumb", id), i));
+                        if let Some(img) = img {
+                            use base64::Engine as _;
+                            let img = base64::engine::general_purpose::STANDARD.encode(img);
+                            self.emit(VoipEvent::Message(json!({ "t": "thumb", "id": id, "img": img })));
+                        }
+                    }
                     t => {
                         let closed = t == "closed";
                         self.emit(VoipEvent::Message(v));
@@ -505,6 +802,8 @@ pub fn connect(
 ) -> Conn {
     let (tx, rx) = sync_channel::<Out>(512);
     let mixer = Arc::new(Mixer::with_settings(settings));
+    let sealing = Arc::new(Sealing::new());
+    let se = sealing.clone();
     let alive = Arc::new(AtomicBool::new(true));
     let fetches: Arc<Mutex<HashMap<u32, Fetch>>> = Arc::default();
     let sides: Arc<Sides> = Arc::default();
@@ -534,7 +833,8 @@ pub fn connect(
     std::thread::spawn(move || {
         let deadline = Instant::now() + Duration::from_secs(75);
         // "layers": this version understands frame-rate layers (see media::Thinning).
-        let hello = json!({ "t": "hello", "v": super::server::PROTOCOL, "layers": true, "name": name, "host": host_token });
+        // "e2e": our public keys, for the others to make keys with that the room never has.
+        let hello = json!({ "t": "hello", "v": super::server::PROTOCOL, "layers": true, "name": name, "host": host_token, "e2e": se.crypt.hello() });
         let (mut stream, welcome) = loop {
             if !a.load(Ordering::Relaxed) {
                 return;
@@ -554,21 +854,33 @@ pub fn connect(
                 JoinAttempt::Retry => std::thread::sleep(Duration::from_secs(1)),
             }
         };
-        let Some((id, key)) = udp_room(&welcome) else {
+        let Some((id, key)) = udp_room(&welcome).filter(|_| welcome["e2e"] == true).map(|(i, k)| (i, k.to_string())) else {
             emit(&proxy, gen, VoipEvent::Failed(
-                "The host has an older Portside. Ask them to update (the Launcher can do it), then join again.".into(),
+                "The host has an older Portside, without end-to-end encrypted rooms. Ask them to update (the Launcher can do it), then join again.".into(),
             ));
             return;
         };
+        let mut welcome = welcome;
         ro.store(welcome["offers"] == true, Ordering::Relaxed);
         rm.store(welcome["mediaOnly"] == true, Ordering::Relaxed);
         let Ok(w) = stream.try_clone() else { return };
         wire::writer(w, rx);
+        // Pair keys with everyone already here, and the chat from before we
+        // came, opened as far as we have keys (the rest opens as keys come).
+        for m in se.crypt.welcome(id, &welcome["pubs"]) {
+            let _ = main_tx.try_send(Out::Frame(wire::json(&m)));
+        }
+        if let Some(h) = welcome["history"].as_array_mut() {
+            for m in h.iter_mut() {
+                se.open_or_keep(m);
+            }
+        }
 
         // The files connection, before the room shows, so even the first
         // image previews come on it.
-        if let Some(s) = open_side(addr, id as u64, key, "files") {
+        if let Some(s) = open_side(addr, id as u64, &key, "files") {
             let reader = Reader {
+                sealing: se.clone(),
                 fetches: fx.clone(),
                 incoming: HashMap::new(),
                 offers: of.clone(),
@@ -583,7 +895,7 @@ pub fn connect(
         // Host attaches its loopback UDP media socket straight away.
         if let Some(uport) = direct_udp_port {
             if !mstart.swap(true, Ordering::AcqRel) {
-                if let Err(e) = attach_media_inner(uport, id, key.to_string(), mslot, m.clone(), ss, lk, keys, gen, proxy.clone()) {
+                if let Err(e) = attach_media_inner(uport, id, key.to_string(), se.crypt.clone(), mslot, m.clone(), ss, lk, keys, gen, proxy.clone()) {
                     mstart.store(false, Ordering::Release);
                     emit(&proxy, gen, VoipEvent::Media("failed"));
                     emit(&proxy, gen, VoipEvent::Message(json!({ "t": "media.err", "error": e })));
@@ -611,7 +923,7 @@ pub fn connect(
         });
 
         stream.set_read_timeout(Some(Duration::from_secs(100))).ok();
-        let mut reader = Reader { fetches: fx, incoming: HashMap::new(), offers: of, sides: sd.clone(), main: main_tx, proxy: proxy.clone(), gen };
+        let mut reader = Reader { sealing: se.clone(), fetches: fx, incoming: HashMap::new(), offers: of, sides: sd.clone(), main: main_tx, proxy: proxy.clone(), gen };
         loop {
             match wire::read(&mut stream) {
                 Ok((kind, body)) => {
@@ -634,7 +946,7 @@ pub fn connect(
             let _ = tx.try_send(Out::Close);
         }
     });
-    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, offers, room_offers, room_media, alive, keepalive_stop }
+    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, offers, room_offers, room_media, alive, keepalive_stop, sealing }
 }
 
 /// Our member id and key, if the room speaks our split TCP/UDP protocol.
@@ -748,11 +1060,11 @@ impl WriteFrame for TcpStream {
 
 #[cfg(test)]
 mod tests {
-    use super::super::server::{RoomServer, PROTOCOL};
+    use super::super::server::{expire_now, RoomServer, PROTOCOL};
     use super::*;
 
     fn hello(name: &str, host: Option<&str>) -> Value {
-        json!({ "t": "hello", "v": PROTOCOL, "layers": true, "name": name, "host": host })
+        json!({ "t": "hello", "v": PROTOCOL, "layers": true, "name": name, "host": host, "e2e": super::super::crypt::Crypt::new().hello() })
     }
 
     fn next_json(s: &mut TcpStream, t: &str) -> Value {
@@ -793,7 +1105,8 @@ mod tests {
         let (mut fast, wf) = try_join(addr, &hello("Fast", None)).unwrap();
         let (mut slow, wl) = try_join(addr, &hello("Slow", None)).unwrap();
         // An older version doesn't say it understands layers.
-        let (mut old, wo) = try_join(addr, &json!({ "t": "hello", "v": PROTOCOL, "name": "Old" })).unwrap();
+        let (mut old, wo) =
+            try_join(addr, &json!({ "t": "hello", "v": PROTOCOL, "name": "Old", "e2e": super::super::crypt::Crypt::new().hello() })).unwrap();
         let sam_id = ws["you"].as_u64().unwrap() as u16;
         let (us, uf, ul, uo) = (
             udp_member(room.udp_port, &ws),
@@ -893,12 +1206,15 @@ mod tests {
         let members = next_json(&mut a, "members");
         assert!(members["members"][0]["host"].as_bool().unwrap());
 
+        // Plain text isn't taken (from 0.20.6 members only send it sealed).
         a.write_all_frame(&json!({ "t": "chat", "text": "hi there" })).unwrap();
+        a.write_all_frame(&json!({ "t": "chat", "enc": "c2VhbGVk" })).unwrap();
         let mut msg = next_json(&mut b, "chat");
         while msg["system"] == true {
             msg = next_json(&mut b, "chat");
         }
-        assert_eq!(msg["text"], "hi there");
+        assert_eq!(msg["enc"], "c2VhbGVk", "passed on as it came");
+        assert!(msg["text"].is_null(), "the plain one never went anywhere");
         assert_eq!(msg["name"], "Ann");
 
         // Both join voice; A's packet reaches B over UDP, tagged with A's id.
@@ -1096,14 +1412,14 @@ mod tests {
         for chunk in payload.chunks(wire::FILE_CHUNK) {
             send_raw(&mut ben_files, wire::binary(wire::FILE, &1u32.to_be_bytes(), chunk));
         }
-        ben_files.write_all_frame(&json!({ "t": "attach.end", "tid": 1, "text": "look" })).unwrap();
+        ben_files.write_all_frame(&json!({ "t": "attach.end", "tid": 1, "enc": "bG9vaw==" })).unwrap();
         assert_eq!(next_json(&mut ben_files, "attach.ok")["tid"], 1);
         let mut msg = next_json(&mut cy, "chat");
         while msg["file"].is_null() {
             msg = next_json(&mut cy, "chat");
         }
         assert_eq!(msg["file"]["image"], true);
-        assert_eq!(msg["text"], "look");
+        assert_eq!(msg["enc"], "bG9vaw==");
         let aid = msg["file"]["aid"].as_u64().unwrap();
         cy.write_all_frame(&json!({ "t": "attach.get", "aid": aid })).unwrap();
         assert_eq!(next_json(&mut cy_files, "attach.start")["size"], payload.len());
@@ -1176,16 +1492,17 @@ mod tests {
         uh.send(&media::share_audio(1, &[1; 50])).unwrap();
         assert!(no_udp(&uc, media::SHARE_AUDIO));
         // What the screen message says about it reaches everyone.
-        ben.write_all_frame(&json!({ "t": "screen", "on": true, "w": 1280, "h": 720, "fps": 30, "codec": "avc1.640028", "audio": true, "paused": true, "label": "Minecraft" })).unwrap();
+        ben.write_all_frame(&json!({ "t": "screen", "on": true, "w": 1280, "h": 720, "fps": 30, "codec": "avc1.640028", "audio": true, "paused": true, "label": "Minecraft", "labelEnc": "TWluZWNyYWZ0" })).unwrap();
         // (Earlier member lists may still be queued; take the one with it.)
         let me = loop {
             let members = next_json(&mut cy, "members");
             let me = members["members"].as_array().unwrap().iter().find(|m| m["id"] == ben_id).unwrap().clone();
-            if me["screen"]["label"] == "Minecraft" {
+            if me["screen"]["labelEnc"] == "TWluZWNyYWZ0" {
                 break me;
             }
         };
-        assert_eq!((me["screen"]["audio"].clone(), me["screen"]["paused"].clone(), me["screen"]["label"].clone()), (json!(true), json!(true), json!("Minecraft")));
+        assert_eq!((me["screen"]["audio"].clone(), me["screen"]["paused"].clone()), (json!(true), json!(true)));
+        assert!(me["screen"]["label"].is_null(), "only the sealed label goes on");
 
         // Cy's report reaches Ben, tagged with Cy's id.
         uc.send(&asm.report()).unwrap();
@@ -1252,7 +1569,7 @@ mod tests {
 
         // Claimed size over the limit: nothing is sent up front.
         let size = super::super::server::MAX_ATTACHMENT + 1;
-        ann_files.write_all_frame(&json!({ "t": "attach.offer", "tid": 7, "name": "big.mkv", "size": size, "text": "movie" })).unwrap();
+        ann_files.write_all_frame(&json!({ "t": "attach.offer", "tid": 7, "name": "file", "size": size, "enc": "bW92aWU=" })).unwrap();
         assert_eq!(next_json(&mut ann_files, "attach.ok")["tid"], 7);
         let mut msg = next_json(&mut bo, "chat");
         while msg["file"].is_null() {
@@ -1308,7 +1625,8 @@ mod tests {
         std::fs::write(&path, &data).unwrap();
         let offers: Arc<Offers> = Arc::default();
         let (tx, rx) = sync_channel::<Out>(1024);
-        push_offer(Some((path.clone(), data.len() as u64)), 9, tx.clone(), offers.clone());
+        let key = super::super::crypt::file_key();
+        push_offer(Some((path.clone(), data.len() as u64, key)), 9, tx.clone(), offers.clone());
         let mut got = Vec::new();
         let mut done = false;
         while let Ok(Out::Frame(f)) = rx.try_recv() {
@@ -1322,16 +1640,19 @@ mod tests {
             }
         }
         assert!(done);
-        assert_eq!(got, data);
+        // It went sealed; only the key opens it.
+        assert_ne!(&got[..1000], &data[..1000]);
+        let mut o = super::super::crypt::FileOpener::new(key, got.len() as u64);
+        assert_eq!(o.push(&got).unwrap(), data);
 
         // Changed since it was posted: refused rather than sent.
-        push_offer(Some((path.clone(), 5)), 10, tx.clone(), offers.clone());
+        push_offer(Some((path.clone(), 5, key)), 10, tx.clone(), offers.clone());
         let Ok(Out::Frame(f)) = rx.try_recv() else { panic!("a reply") };
         assert_eq!(serde_json::from_slice::<Value>(&f[5..]).unwrap()["t"], "attach.push.err");
 
         // Called off: nothing more is sent.
         offers.cancelled.lock().unwrap().insert(11);
-        push_offer(Some((path.clone(), data.len() as u64)), 11, tx, offers);
+        push_offer(Some((path.clone(), data.len() as u64, key)), 11, tx, offers);
         assert!(rx.try_recv().is_err());
         let _ = std::fs::remove_file(&path);
     }
@@ -1380,7 +1701,7 @@ mod tests {
         let typ = next_json(&mut peer, "typing");
         assert_eq!((typ["channel"].as_u64().unwrap(), typ["name"].as_str().unwrap()), (mc_id, "Host"));
 
-        host.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "text": "Meet at spawn" })).unwrap();
+        host.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "enc": "TWVldA==" })).unwrap();
         let m1 = loop {
             let m = next_json(&mut peer, "chat");
             if m["system"] != true && m["channel"] == mc_id {
@@ -1389,7 +1710,7 @@ mod tests {
         };
         let mid1 = m1["id"].as_u64().unwrap();
 
-        peer.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "text": "On my way!", "replyTo": mid1 })).unwrap();
+        peer.write_all_frame(&json!({ "t": "chat", "channel": mc_id, "enc": "T24gbXkgd2F5", "replyTo": mid1 })).unwrap();
         let m2 = loop {
             let m = next_json(&mut host, "chat");
             if m["system"] != true && m["channel"] == mc_id && m["replyTo"] == mid1 {
@@ -1397,13 +1718,15 @@ mod tests {
             }
         };
         let mid2 = m2["id"].as_u64().unwrap();
-        assert_eq!(m2["replyAuthor"], "Host");
-        assert_eq!(m2["replyText"], "Meet at spawn");
+        // The quote of what it answers travels sealed with it; the room
+        // can't read the original to quote it.
+        assert!(m2["replyText"].is_null());
 
         // Edit (author only).
-        peer.write_all_frame(&json!({ "t": "chat.edit", "channel": mc_id, "id": mid2, "text": "On my way with food!" })).unwrap();
+        host.write_all_frame(&json!({ "t": "chat.edit", "channel": mc_id, "id": mid2, "enc": "bm90IG1pbmU=" })).unwrap();
+        peer.write_all_frame(&json!({ "t": "chat.edit", "channel": mc_id, "id": mid2, "enc": "Zm9vZA==" })).unwrap();
         let ed = next_json(&mut host, "chat.edit");
-        assert_eq!((ed["id"].as_u64().unwrap(), ed["text"].as_str().unwrap()), (mid2, "On my way with food!"));
+        assert_eq!((ed["id"].as_u64().unwrap(), ed["enc"].as_str().unwrap()), (mid2, "Zm9vZA=="));
 
         // React (toggle on & off).
         host.write_all_frame(&json!({ "t": "chat.react", "channel": mc_id, "id": mid2, "emoji": "🔥" })).unwrap();
@@ -1444,6 +1767,226 @@ mod tests {
             }
         }
 
+        drop(room);
+    }
+
+    /// A member as the app is, end to end: its keys, and every frame the room
+    /// sends it handled the way [`Reader`] does.
+    struct Member {
+        s: TcpStream,
+        se: Sealing,
+        id: u16,
+        welcome: Value,
+        rx: std::sync::mpsc::Receiver<Value>,
+        /// Chat and the rest the page would see, opened.
+        seen: Vec<Value>,
+    }
+
+    impl Member {
+        fn join(addr: SocketAddr, name: &str, host: Option<&str>) -> Member {
+            let se = Sealing::new();
+            let mut h = hello(name, host);
+            h["e2e"] = se.crypt.hello();
+            let (mut s, mut welcome) = try_join(addr, &h).unwrap();
+            let id = welcome["you"].as_u64().unwrap() as u16;
+            for m in se.crypt.welcome(id, &welcome["pubs"]) {
+                s.write_all_frame(&m).unwrap();
+            }
+            let mut seen = Vec::new();
+            for m in welcome["history"].as_array_mut().unwrap() {
+                se.open_or_keep(m);
+                seen.push(m.clone());
+            }
+            let (tx, rx) = std::sync::mpsc::channel();
+            let mut r = s.try_clone().unwrap();
+            std::thread::spawn(move || {
+                while let Ok((kind, body)) = wire::read(&mut r) {
+                    if kind == wire::JSON && tx.send(serde_json::from_slice::<Value>(&body).unwrap()).is_err() {
+                        break;
+                    }
+                }
+            });
+            Member { s, se, id, welcome, rx, seen }
+        }
+
+        fn send(&mut self, v: Value) {
+            self.s.write_all_frame(&v).unwrap();
+        }
+
+        /// Handles what came, for `ms` milliseconds.
+        fn pump(&mut self, ms: u64) {
+            let until = Instant::now() + Duration::from_millis(ms);
+            while let Some(left) = until.checked_duration_since(Instant::now()) {
+                let Ok(mut v) = self.rx.recv_timeout(left) else { break };
+                let out = match v["t"].as_str().unwrap_or("") {
+                    "e2e.pub" => self.se.crypt.add_peer(&v),
+                    "e2e.pair" => self.se.crypt.on_pair(v["from"].as_u64().unwrap() as u16, v["ct"].as_str().unwrap()),
+                    "e2e.key" => {
+                        if self.se.crypt.on_key(v["from"].as_u64().unwrap() as u16, v["b"].as_str().unwrap()) {
+                            for m in self.se.unlock() {
+                                self.seen.retain(|o| o["id"] != m["id"] || o["t"] != m["t"]);
+                                self.seen.push(m);
+                            }
+                        }
+                        Vec::new()
+                    }
+                    "members" => {
+                        let out = self.se.crypt.members(&v["members"]);
+                        self.se.open_members(&mut v);
+                        self.seen.push(v);
+                        out
+                    }
+                    "chat" | "chat.edit" => {
+                        self.se.open_or_keep(&mut v);
+                        self.seen.push(v);
+                        Vec::new()
+                    }
+                    _ => {
+                        self.seen.push(v);
+                        Vec::new()
+                    }
+                };
+                for m in out {
+                    self.send(m);
+                }
+            }
+        }
+
+        fn chat(&mut self, to: Tgt, text: &str) {
+            let enc = self.se.seal_chat(to, &json!({ "text": text })).expect("sealed");
+            let mut m = json!({ "t": "chat", "enc": enc });
+            to.put(&mut m);
+            self.send(m);
+        }
+
+        fn said(&self, text: &str) -> Option<&Value> {
+            self.seen.iter().find(|m| m["t"] == "chat" && m["text"] == text)
+        }
+    }
+
+    fn pump_all(ms: &mut [&mut Member]) {
+        for _ in 0..4 {
+            for m in ms.iter_mut() {
+                m.pump(60);
+            }
+        }
+    }
+
+    /// Three members over a real room: keys are made and handed out through
+    /// the room only sealed; chat, DMs and voice are sealed so the room
+    /// relays what it can't read; a newcomer reads the chat from before;
+    /// whoever leaves can't read what comes after; DMs reach only the two.
+    #[test]
+    fn rooms_are_end_to_end_encrypted() {
+        let room = RoomServer::start("Test").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+
+        // Without public keys, nobody gets in.
+        let mut plain = hello("Eve", None);
+        plain.as_object_mut().unwrap().remove("e2e");
+        assert!(matches!(try_join_attempt(addr, &plain), JoinAttempt::Closed(_)));
+
+        let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
+        let mut bo = Member::join(addr, "Bo", None);
+        assert_eq!(bo.welcome["e2e"], true);
+        pump_all(&mut [&mut ann, &mut bo]);
+        assert!(ann.se.crypt.paired(bo.id) && bo.se.crypt.paired(ann.id));
+        assert_eq!(ann.se.crypt.safety(bo.id), bo.se.crypt.safety(ann.id));
+
+        ann.chat(Tgt::Channel(1), "secret plans");
+        pump_all(&mut [&mut ann, &mut bo]);
+        assert!(bo.said("secret plans").is_some(), "Bo reads it");
+        assert!(ann.said("secret plans").is_some(), "and so does Ann, from the echo");
+
+        // Cy comes later: reads what was said before (Ann hands over her keys).
+        let mut cy = Member::join(addr, "Cy", None);
+        pump_all(&mut [&mut ann, &mut bo, &mut cy]);
+        assert!(cy.said("secret plans").is_some(), "the chat from before opens for a newcomer");
+
+        // A DM from Bo to Cy reaches only them, and opens for both.
+        bo.chat(Tgt::Dm(cy.id), "just us");
+        pump_all(&mut [&mut ann, &mut bo, &mut cy]);
+        let dm = cy.said("just us").expect("Cy gets the DM");
+        assert_eq!(dm["dm"].as_u64(), Some(bo.id as u64), "from Cy's side it's the DMs with Bo");
+        assert_eq!(bo.said("just us").unwrap()["dm"].as_u64(), Some(cy.id as u64));
+        assert!(ann.seen.iter().all(|m| m["dm"].is_null() || m["t"] != "chat"), "the host isn't sent it at all");
+
+        // Voice, sealed by Bo for his voice channel, opens for Cy, in voice
+        // with him, and for nobody else.
+        for m in [&mut bo, &mut cy] {
+            m.send(json!({ "t": "voice", "on": true }));
+        }
+        pump_all(&mut [&mut ann, &mut bo, &mut cy]);
+        let (ub, uc) = (udp_member(room.udp_port, &bo.welcome), udp_member(room.udp_port, &cy.welcome));
+        let sender = media::Sender::new(ub.try_clone().unwrap(), Some(bo.se.crypt.clone()));
+        let opus = vec![0x48u8; 100];
+        sender.urgent(media::voice(3, &opus));
+        let got = next_udp(&uc, media::VOICE).expect("voice relayed");
+        assert_ne!(&got[7..], &opus[..], "the room relays it sealed");
+        assert_eq!(
+            cy.se.crypt.open(bo.id, super::super::crypt::VOICE, &[media::VOICE, 0, bo.id as u8, 0, 0, 0, 3], &got[7..]).as_deref(),
+            Some(&opus[..])
+        );
+        assert!(ann.se.crypt.open(bo.id, super::super::crypt::VOICE, &[media::VOICE, 0, bo.id as u8, 0, 0, 0, 3], &got[7..]).is_none(), "not in voice: can't hear it");
+
+        // Cy leaves: what Ann says next, Cy couldn't read even with the room's copy.
+        let cy_crypt = cy.se.crypt.clone();
+        let _ = cy.s.shutdown(std::net::Shutdown::Both);
+        std::thread::sleep(Duration::from_millis(200));
+        pump_all(&mut [&mut ann, &mut bo]);
+        let sealed = ann.se.seal_chat(Tgt::Channel(1), &json!({ "text": "after Cy left" })).unwrap();
+        ann.send(json!({ "t": "chat", "channel": 1, "enc": sealed.clone() }));
+        pump_all(&mut [&mut ann, &mut bo]);
+        assert!(bo.said("after Cy left").is_some(), "Bo reads it");
+        assert!(cy_crypt.open_text(ann.id, &chat_aad(Tgt::Channel(1), ann.id, 0), &sealed).is_none(), "Cy can't, even with the room's copy");
+        drop(room);
+    }
+
+    /// Disappearing messages: a channel's timer, set by the host, removes
+    /// messages for everyone when it's up; DMs have their own, either can set.
+    #[test]
+    fn disappearing_messages_go_for_everyone() {
+        let room = RoomServer::start("Test").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
+        let mut bo = Member::join(addr, "Bo", None);
+        pump_all(&mut [&mut ann, &mut bo]);
+        // Not the host: nothing happens.
+        bo.send(json!({ "t": "tchannels", "action": "edit", "channel": 1, "ttl": 30 }));
+        ann.send(json!({ "t": "tchannels", "action": "edit", "channel": 1, "ttl": 7 }));
+        pump_all(&mut [&mut ann, &mut bo]);
+        let last = bo.seen.iter().rev().find(|m| m["t"] == "members").unwrap();
+        assert_eq!(last["textChannels"][0]["ttl"], 0, "only the timers on offer, only by the host");
+        ann.send(json!({ "t": "tchannels", "action": "edit", "channel": 1, "ttl": 30 }));
+        pump_all(&mut [&mut ann, &mut bo]);
+        let last = bo.seen.iter().rev().find(|m| m["t"] == "members").unwrap();
+        assert_eq!(last["textChannels"][0]["ttl"], 30);
+        assert!(bo.seen.iter().any(|m| m["system"] == true && m["text"].as_str().unwrap().contains("30 seconds")));
+        ann.chat(Tgt::Channel(1), "gone soon");
+        pump_all(&mut [&mut ann, &mut bo]);
+        let m = bo.said("gone soon").unwrap().clone();
+        let exp = m["expires"].as_u64().unwrap();
+        assert!(exp >= m["ts"].as_u64().unwrap() + 29 && exp <= m["ts"].as_u64().unwrap() + 31);
+
+        // A DM timer, set by Bo; a DM posted then carries it.
+        bo.send(json!({ "t": "dm.timer", "dm": ann.id, "ttl": 300 }));
+        pump_all(&mut [&mut ann, &mut bo]);
+        assert!(ann.seen.iter().any(|m| m["t"] == "dm.timer" && m["ttl"] == 300 && m["dm"] == bo.id));
+        ann.chat(Tgt::Dm(bo.id), "quiet");
+        pump_all(&mut [&mut ann, &mut bo]);
+        let q = bo.said("quiet").unwrap();
+        assert_eq!(q["expires"].as_u64().unwrap() - q["ts"].as_u64().unwrap(), 300);
+
+        // When it's up, the room deletes it for everyone (checked here by
+        // running the room's sweep at a later time).
+        let mid = m["id"].clone();
+        {
+            let mut r = room.room.lock().unwrap();
+            expire_now(&mut r, exp);
+        }
+        pump_all(&mut [&mut ann, &mut bo]);
+        assert!(bo.seen.iter().any(|d| d["t"] == "chat.delete" && d["id"] == mid));
+        assert!(ann.seen.iter().any(|d| d["t"] == "chat.delete" && d["id"] == mid));
         drop(room);
     }
 
@@ -1519,6 +2062,7 @@ mod tests {
                 sock,
                 w["you"].as_u64().unwrap() as u16,
                 w["key"].as_str().unwrap().to_string(),
+                None,
                 Arc::new(Mixer::default()),
                 Arc::default(),
                 link.clone(),
@@ -1530,7 +2074,7 @@ mod tests {
             link
         };
         let ann_sock = udp_socket(udp_addr).unwrap();
-        let sender = media::Sender::new(ann_sock.try_clone().unwrap());
+        let sender = media::Sender::new(ann_sock.try_clone().unwrap(), None);
         let ann_link = start('a', ann_sock, &wa);
         let bo_link = start('b', udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, lossy_link(room.udp_port, 10)))).unwrap(), &wb);
 
