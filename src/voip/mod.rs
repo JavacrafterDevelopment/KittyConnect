@@ -15,6 +15,7 @@
 pub mod aec;
 pub mod audio;
 pub mod client;
+pub mod crypt;
 pub mod media;
 pub mod server;
 pub mod share_audio;
@@ -106,7 +107,12 @@ impl VideoOut {
         };
         // A frame's number is only used once it's queued, so watchers never
         // wait for one that was never sent.
-        if m.video(key, media::layered_pieces(self.frame_no, key, layer, back, ts, data)) {
+        // Sealed end to end as a whole frame, then cut into pieces.
+        let data = m.seal_frame(data);
+        if data.len() > media::MAX_PIECES * media::PIECE {
+            return key;
+        }
+        if m.video(key, media::layered_pieces(self.frame_no, key, layer, back, ts, &data)) {
             self.chain.sent(self.frame_no, key, layer);
             self.frame_no = self.frame_no.wrapping_add(1);
             self.gap = None;
@@ -147,17 +153,19 @@ struct NativeShare {
 }
 
 const CHAT_KEEP: usize = 1200;
+/// A file whose message hasn't opened yet (its sender's key hasn't come).
+const NO_KEY: &str = "This file's key hasn't arrived yet. Try again in a moment.";
 /// How often a sharer sends the room a new preview of their share.
 const SHARE_THUMB_EVERY: Duration = Duration::from_secs(4);
 
 /// While a native share runs: its picture, small, to the room now and then.
-fn share_thumbs(id: &str, control: &crate::capture::Control, tx: &std::sync::mpsc::SyncSender<wire::Out>) {
-    use base64::Engine as _;
+fn share_thumbs(id: &str, control: &crate::capture::Control, tx: &std::sync::mpsc::SyncSender<wire::Out>, sealing: &client::Sealing) {
     let ids = [id.to_string()];
     while !control.stopped() {
         crate::capture::thumbnails(&ids, false, &mut |_, t| {
             if let Some(img) = t.image {
-                let img = base64::engine::general_purpose::STANDARD.encode(img);
+                // Sealed end to end, like the share itself.
+                let img = sealing.seal_thumb(&img);
                 let _ = tx.try_send(wire::Out::Frame(wire::json(&json!({ "t": "thumb", "img": img }))));
             }
         });
@@ -285,8 +293,12 @@ pub struct Voip {
     channels: Vec<Value>,
     /// The room's text channels (`#general` and host-created channels).
     text_channels: Vec<Value>,
-    /// Which text channel the user is currently viewing (used for drag-and-drop).
-    active_text_channel: u16,
+    /// Which text channel or DM the user is viewing (where dropped files go).
+    active: client::Tgt,
+    /// Each DM's disappearing timer (seconds; 0 or missing: off), by the other member.
+    dm_timers: HashMap<u16, u64>,
+    /// The timers the room offers.
+    timers: Vec<u64>,
     next_tid: u32,
     uploads: Vec<UploadState>,
     downloads: HashMap<u32, DownloadState>,
@@ -357,7 +369,9 @@ impl Default for Voip {
             channel: server::GENERAL,
             channels: Vec::new(),
             text_channels: Vec::new(),
-            active_text_channel: server::TEXT_GENERAL,
+            active: client::Tgt::Channel(server::TEXT_GENERAL),
+            dm_timers: HashMap::new(),
+            timers: Vec::new(),
             next_tid: 1,
             uploads: Vec::new(),
             downloads: HashMap::new(),
@@ -401,15 +415,22 @@ impl Voip {
         }
     }
 
-    pub fn active_text_channel(&self) -> u16 {
-        self.active_text_channel
+    pub fn active_target(&self) -> client::Tgt {
+        self.active
     }
 
-    pub fn select_text_channel(&mut self, ch: u16) {
-        if self.text_channels.is_empty() || self.text_channels.iter().any(|c| c["id"].as_u64() == Some(ch as u64)) {
-            self.active_text_channel = ch;
-        } else {
-            self.active_text_channel = server::TEXT_GENERAL;
+    pub fn select_target(&mut self, t: client::Tgt) {
+        self.active = match t {
+            client::Tgt::Channel(ch) if self.text_channels.is_empty() || self.text_channels.iter().any(|c| c["id"].as_u64() == Some(ch as u64)) => t,
+            client::Tgt::Dm(id) if self.members.iter().any(|m| m["id"] == id) && id != self.me => t,
+            _ => client::Tgt::Channel(server::TEXT_GENERAL),
+        };
+    }
+
+    fn active_channel(&self) -> u16 {
+        match self.active {
+            client::Tgt::Channel(c) => c,
+            client::Tgt::Dm(_) => 0,
         }
     }
 
@@ -444,7 +465,9 @@ impl Voip {
         self.channel = server::GENERAL;
         self.channels.clear();
         self.text_channels.clear();
-        self.active_text_channel = server::TEXT_GENERAL;
+        self.active = client::Tgt::Channel(server::TEXT_GENERAL);
+        self.dm_timers.clear();
+        self.timers.clear();
         self.uploads.clear();
         self.downloads.clear();
         self.previews.clear();
@@ -647,49 +670,98 @@ impl Voip {
 
     // --------------------------------------------------- Discord chat & rooms
 
-    pub fn chat(&mut self, channel: u16, text: &str, reply_to: Option<u64>) {
+    /// What goes sealed with a reply: who and what it answers, from our copy
+    /// (the room can't read the original to quote it).
+    fn reply_payload(&self, payload: &mut Value, reply_to: Option<u64>) {
+        let Some(orig) = reply_to.and_then(|rid| self.chat.iter().find(|m| m["id"].as_u64() == Some(rid) && m["system"] != true)) else { return };
+        let text = orig["text"].as_str().unwrap_or("");
+        payload["replyAuthor"] = orig["name"].clone();
+        payload["replyText"] = json!(if !text.is_empty() {
+            server::clean(text, 120)
+        } else if let Some(f) = orig["file"]["name"].as_str() {
+            format!("Attachment: {f}")
+        } else {
+            "Message".into()
+        });
+    }
+
+    /// Sends a message, sealed end to end, to a text channel or a DM.
+    pub fn chat(&mut self, to: client::Tgt, text: &str, reply_to: Option<u64>) {
+        let text = server::clean(text, 2000);
+        if text.is_empty() {
+            return;
+        }
+        let mut payload = json!({ "text": text });
+        self.reply_payload(&mut payload, reply_to);
+        let Some(c) = &self.conn else { return };
+        let Some(enc) = c.sealing.seal_chat(to, &payload) else {
+            self.room_notice = "Still setting up encryption with them. Try again in a moment.".into();
+            return;
+        };
+        let mut msg = json!({ "t": "chat", "enc": enc });
+        to.put(&mut msg);
+        if let Some(rid) = reply_to {
+            msg["replyTo"] = json!(rid);
+        }
+        c.send(msg);
+    }
+
+    pub fn edit_chat(&self, to: client::Tgt, id: u64, text: &str) {
         if let Some(c) = &self.conn {
-            let text = text.trim();
-            if !text.is_empty() {
-                let mut msg = json!({ "t": "chat", "channel": channel, "text": text });
-                if let Some(rid) = reply_to {
-                    msg["replyTo"] = json!(rid);
-                }
+            let text = server::clean(text, 2000);
+            // Keep what it was replying to (it's sealed with the text).
+            let mut payload = json!({ "text": text });
+            if let Some(orig) = self.chat.iter().find(|m| m["id"].as_u64() == Some(id)) {
+                payload["replyAuthor"] = orig["replyAuthor"].clone();
+                payload["replyText"] = orig["replyText"].clone();
+            }
+            if let Some(enc) = c.sealing.seal_chat(to, &payload) {
+                let mut msg = json!({ "t": "chat.edit", "id": id, "enc": enc });
+                to.put(&mut msg);
                 c.send(msg);
             }
         }
     }
 
-    pub fn edit_chat(&self, channel: u16, id: u64, text: &str) {
+    pub fn delete_chat(&self, to: client::Tgt, id: u64) {
         if let Some(c) = &self.conn {
-            c.send(json!({ "t": "chat.edit", "channel": channel, "id": id, "text": text.trim() }));
+            let mut msg = json!({ "t": "chat.delete", "id": id });
+            to.put(&mut msg);
+            c.send(msg);
         }
     }
 
-    pub fn delete_chat(&self, channel: u16, id: u64) {
-        if let Some(c) = &self.conn {
-            c.send(json!({ "t": "chat.delete", "channel": channel, "id": id }));
-        }
-    }
-
-    pub fn react_chat(&self, channel: u16, id: u64, emoji: &str) {
+    pub fn react_chat(&self, to: client::Tgt, id: u64, emoji: &str) {
         if let Some(c) = &self.conn {
             let emoji = emoji.trim();
             if !emoji.is_empty() {
-                c.send(json!({ "t": "chat.react", "channel": channel, "id": id, "emoji": emoji }));
+                let mut msg = json!({ "t": "chat.react", "id": id, "emoji": emoji });
+                to.put(&mut msg);
+                c.send(msg);
             }
         }
     }
 
-    pub fn pin_chat(&self, channel: u16, id: u64, pin: bool) {
+    pub fn pin_chat(&self, to: client::Tgt, id: u64, pin: bool) {
         if let Some(c) = &self.conn {
-            c.send(json!({ "t": "chat.pin", "channel": channel, "id": id, "pin": pin }));
+            let mut msg = json!({ "t": "chat.pin", "id": id, "pin": pin });
+            to.put(&mut msg);
+            c.send(msg);
         }
     }
 
-    pub fn typing(&self, channel: u16) {
+    pub fn typing(&self, to: client::Tgt) {
         if let Some(c) = &self.conn {
-            c.send(json!({ "t": "typing", "channel": channel }));
+            let mut msg = json!({ "t": "typing" });
+            to.put(&mut msg);
+            c.send(msg);
+        }
+    }
+
+    /// A DM's disappearing timer (either of the two can set it).
+    pub fn dm_timer(&self, peer: u16, ttl: u64) {
+        if let Some(c) = &self.conn {
+            c.send(json!({ "t": "dm.timer", "dm": peer, "ttl": ttl }));
         }
     }
 
@@ -705,6 +777,7 @@ impl Voip {
                 "channel": msg["channel"],
                 "name": msg["name"],
                 "topic": msg["topic"],
+                "ttl": msg["ttl"],
             }));
         }
     }
@@ -859,9 +932,11 @@ impl Voip {
         let Some(c) = &self.conn else { return };
         match info {
             Some(i) => {
+                // What's shared (a window's app) is sealed like chat.
+                let label = c.sealing.seal_label(i["label"].as_str().unwrap_or(""));
                 c.send(json!({
                     "t": "screen", "on": true, "w": i["w"], "h": i["h"], "fps": i["fps"], "codec": i["codec"],
-                    "audio": i["audio"], "paused": i["paused"], "label": i["label"],
+                    "audio": i["audio"], "paused": i["paused"], "labelEnc": label,
                 }));
                 // The chosen quality's bitrate is the most it will ever use.
                 let max = i["bitrate"].as_u64().unwrap_or(4_500_000).clamp(300_000, 50_000_000) as u32;
@@ -994,8 +1069,8 @@ impl Voip {
                 // A small picture of it every few seconds, for the others' tiles
                 // (over the room's TCP connection, inside the official TailCat tunnel).
                 if let Some(c) = &self.conn {
-                    let (tx, ctl, id) = (c.tx.clone(), share.control.clone(), source_id.clone());
-                    std::thread::spawn(move || share_thumbs(&id, &ctl, &tx));
+                    let (tx, ctl, id, se) = (c.tx.clone(), share.control.clone(), source_id.clone(), c.sealing.clone());
+                    std::thread::spawn(move || share_thumbs(&id, &ctl, &tx, &se));
                 }
                 self.out.lock().unwrap().new_share();
                 self.native = Some(NativeShare { share, info: None, label, audio: false, paused: false, max: bitrate, preview });
@@ -1072,9 +1147,10 @@ impl Voip {
         info["paused"] = json!(n.paused);
         info["label"] = json!(n.label);
         if let Some(c) = &self.conn {
+            let label = c.sealing.seal_label(info["label"].as_str().unwrap_or(""));
             c.send(json!({
                 "t": "screen", "on": true, "w": info["w"], "h": info["h"], "fps": info["fps"], "codec": info["codec"],
-                "audio": info["audio"], "paused": info["paused"], "label": info["label"],
+                "audio": info["audio"], "paused": info["paused"], "labelEnc": label,
             }));
         }
         self.sharing = Some(info);
@@ -1189,11 +1265,13 @@ impl Voip {
     pub fn attach(
         &mut self,
         paths: Vec<std::path::PathBuf>,
-        channel: u16,
+        to: client::Tgt,
         text: String,
         reply_to: Option<u64>,
         proxy: &EventLoopProxy<UserEvent>,
     ) {
+        let mut first = json!({ "text": server::clean(&text, 2000) });
+        self.reply_payload(&mut first, reply_to);
         let Some(c) = &self.conn else { return };
         for (i, p) in paths.into_iter().enumerate() {
             let tid = self.next_tid;
@@ -1204,8 +1282,8 @@ impl Voip {
             c.upload(
                 tid,
                 p,
-                channel,
-                if i == 0 { text.clone() } else { String::new() },
+                to,
+                if i == 0 { first.clone() } else { json!({ "text": "" }) },
                 if i == 0 { reply_to } else { None },
                 self.gen,
                 proxy.clone(),
@@ -1219,8 +1297,11 @@ impl Voip {
         if self.downloads.get(&aid).is_some_and(|d| d.st == "downloading") || self.loads.get(&aid).is_some_and(|d| d.st == "downloading") {
             return;
         }
+        if !c.fetch(aid, dir, false) {
+            self.downloads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into() });
+            return;
+        }
         self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
-        c.fetch(aid, client::Fetch { dir, preview: false });
     }
 
     /// Fetches a photo or video into memory (never to disk) to show or play
@@ -1233,8 +1314,11 @@ impl Voip {
         {
             return;
         }
+        if !c.fetch(aid, std::path::PathBuf::new(), true) {
+            self.loads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into() });
+            return;
+        }
         self.loads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
-        c.fetch(aid, client::Fetch { dir: std::path::PathBuf::new(), preview: true });
     }
 
     pub fn download_path(&self, aid: u32) -> Option<std::path::PathBuf> {
@@ -1248,8 +1332,9 @@ impl Voip {
         }
         let aid = f["aid"].as_u64().unwrap_or(0) as u32;
         if let (Some(c), false) = (&self.conn, self.previews.contains_key(&aid)) {
-            self.previews.insert(aid, false);
-            c.fetch(aid, client::Fetch { dir: std::path::PathBuf::new(), preview: true });
+            if c.fetch(aid, std::path::PathBuf::new(), true) {
+                self.previews.insert(aid, false);
+            }
         }
     }
 
@@ -1269,7 +1354,7 @@ impl Voip {
 
     // ------------------------------------------------- volume and the host
 
-    /// Someone's volume for me only (0 = muted for me, 1 = normal, 2 = 200%).
+    /// Someone's volume for me only (0 = muted for me, 1 = normal, 4 = 400%).
     pub fn set_volume(&mut self, id: u16, gain: f32) {
         self.gains.insert(id, gain);
         if let Some(c) = &self.conn {
@@ -1352,7 +1437,8 @@ impl Voip {
                 self.is_host = w["host"] == true;
                 self.channels = w["channels"].as_array().cloned().unwrap_or_default();
                 self.text_channels = w["textChannels"].as_array().cloned().unwrap_or_default();
-                self.active_text_channel = server::TEXT_GENERAL;
+                self.active = client::Tgt::Channel(server::TEXT_GENERAL);
+                self.timers = w["timers"].as_array().map(|a| a.iter().filter_map(Value::as_u64).collect()).unwrap_or_default();
                 self.chat = w["history"].as_array().cloned().unwrap_or_default().into();
                 for m in self.chat.clone() {
                     self.maybe_preview(&m);
@@ -1384,10 +1470,11 @@ impl Voip {
                         self.channels = m["channels"].as_array().cloned().unwrap_or_default();
                         if let Some(tcs) = m["textChannels"].as_array() {
                             self.text_channels = tcs.clone();
-                            if !self.text_channels.iter().any(|c| c["id"].as_u64() == Some(self.active_text_channel as u64)) {
-                                self.active_text_channel = server::TEXT_GENERAL;
-                            }
                         }
+                        self.select_target(self.active);
+                        // DM timers of people who left.
+                        let here: Vec<u64> = self.members.iter().filter_map(|x| x["id"].as_u64()).collect();
+                        self.dm_timers.retain(|id, _| here.contains(&(*id as u64)));
                         // Stop watching shares that have ended.
                         let live: Vec<u16> = self.watching.iter().copied().filter(|w| self.members.iter().any(|x| x["id"] == *w && !x["screen"].is_null())).collect();
                         if live.len() != self.watching.len() {
@@ -1420,10 +1507,32 @@ impl Voip {
                         self.chat.push_back(m);
                     }
                     "chat.edit" => {
+                        // An edit that hasn't opened yet comes again once it does.
                         let mid = m["id"].as_u64();
-                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
+                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid).filter(|_| m["locked"] != true) {
                             msg["text"] = m["text"].clone();
                             msg["edited"] = json!(true);
+                        }
+                    }
+                    // A message that couldn't be opened when it came (its
+                    // sender's key came after it), opened now.
+                    "chat.unlock" => {
+                        let mut opened = m["msg"].clone();
+                        let mid = opened["id"].as_u64();
+                        if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
+                            // Keep what changed since (reactions, pins).
+                            for k in ["reactions", "pinned"] {
+                                if !msg[k].is_null() {
+                                    opened[k] = msg[k].clone();
+                                }
+                            }
+                            *msg = opened.clone();
+                            self.maybe_preview(&opened);
+                        }
+                    }
+                    "dm.timer" => {
+                        if let Some(peer) = m["dm"].as_u64() {
+                            self.dm_timers.insert(peer as u16, m["ttl"].as_u64().unwrap_or(0));
                         }
                     }
                     "chat.delete" => {
@@ -1446,6 +1555,7 @@ impl Voip {
                         return Some(json!({
                             "type": "voipTyping",
                             "channel": m["channel"],
+                            "dm": m["dm"],
                             "id": m["id"],
                             "name": m["name"],
                         }));
@@ -1672,8 +1782,14 @@ impl Voip {
     /// Pings the room every 30 seconds; two misses after it has answered means
     /// it's gone. Returns true if anything changed.
     pub fn tick(&mut self) -> bool {
+        // Disappearing messages: gone here too when their time is up, even
+        // before the room says so.
+        let now_s = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let before = self.chat.len();
+        self.chat.retain(|m| m["expires"].as_u64().is_none_or(|e| e > now_s));
+        let purged = self.chat.len() != before;
         if self.mode != Mode::Joined || !self.is_live() {
-            return false;
+            return purged;
         }
         let now = Instant::now();
         let mut changed = false;
@@ -1694,7 +1810,7 @@ impl Voip {
                 c.send(json!({ "t": "ping", "n": self.ping_n }));
             }
         }
-        changed
+        changed || purged
     }
 
     pub fn shutdown(&mut self) {
@@ -1781,7 +1897,19 @@ impl Voip {
             "channel": self.channel,
             "channels": self.channels,
             "textChannels": self.text_channels,
-            "activeTextChannel": self.active_text_channel,
+            "activeTextChannel": self.active_channel(),
+            "activeDm": match self.active { client::Tgt::Dm(d) => json!(d), _ => Value::Null },
+            "dmTimers": self.dm_timers.iter().map(|(id, t)| (id.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
+            "timers": self.timers,
+            // End to end: each member's safety code with us (compare it with
+            // theirs to rule out anyone in the middle), and who we can DM yet.
+            "e2e": self.conn.as_ref().map(|c| {
+                let ids: Vec<u16> = self.members.iter().filter_map(|m| m["id"].as_u64()).map(|i| i as u16).filter(|i| *i != self.me).collect();
+                json!({
+                    "safety": ids.iter().filter_map(|i| c.sealing.crypt.safety(*i).map(|s| (i.to_string(), json!(s)))).collect::<serde_json::Map<_, _>>(),
+                    "paired": ids.iter().filter(|i| c.sealing.crypt.paired(**i)).collect::<Vec<_>>(),
+                })
+            }),
             "uploads": self.uploads.iter().map(|u| json!({
                 "tid": u.tid, "name": u.name, "sent": u.sent, "size": u.size, "error": u.error,
             })).collect::<Vec<_>>(),

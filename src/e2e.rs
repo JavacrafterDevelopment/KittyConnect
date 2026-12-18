@@ -410,8 +410,8 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     // Chat, both ways (over official TailCat TCP).
     let (cf, ch) = (chat_f.clone(), chat_h.clone());
     d.on(move |a| {
-        a.friend.voip.chat(voip::server::TEXT_GENERAL, &cf, None);
-        a.host.voip.chat(voip::server::TEXT_GENERAL, &ch, None);
+        a.friend.voip.chat(voip::client::Tgt::Channel(voip::server::TEXT_GENERAL), &cf, None);
+        a.host.voip.chat(voip::client::Tgt::Channel(voip::server::TEXT_GENERAL), &ch, None);
     });
     let (cf, ch) = (chat_f.clone(), chat_h.clone());
     d.wait("chat both ways", 30, move |a| {
@@ -481,7 +481,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let af = attach_file.clone();
     d.on(move |a| {
         let p = a.friend.proxy.clone();
-        a.friend.voip.attach(vec![af], voip::server::TEXT_GENERAL, String::new(), None, &p);
+        a.friend.voip.attach(vec![af], voip::client::Tgt::Channel(voip::server::TEXT_GENERAL), String::new(), None, &p);
     });
     let an = format!("{attach}.txt");
     d.wait("the attachment to reach the room", 60, move |a| {

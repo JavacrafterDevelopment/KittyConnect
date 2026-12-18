@@ -74,8 +74,10 @@ pub struct Hub {
     pub(super) gone: Vec<Gone>,
     /// What others have open in the hub.
     pub(super) offers: Vec<Value>,
-    /// "Open to hub": everything we open is shown to everyone in it.
-    pub(super) open_to_hub: bool,
+    /// "Show in hub", by kind ("voip", "file", "port", "game", "mount"):
+    /// what we open of these kinds is shown to everyone in the hub, newcomers
+    /// too, while it's open. Remembered in settings.json.
+    pub(super) show: std::collections::BTreeSet<String>,
     /// What we've told the hub we have open: (id, code).
     pub(super) offered: Vec<(String, String)>,
     /// A key being made for a saved hub: "create" or "save".
@@ -150,7 +152,7 @@ impl Default for Hub {
             book: Vec::new(),
             gone: Vec::new(),
             offers: Vec::new(),
-            open_to_hub: false,
+            show: load_show(),
             offered: Vec::new(),
             making: None,
             scans: HashMap::new(),
@@ -587,19 +589,30 @@ impl Hub {
         Ok(())
     }
 
-    /// "Open to hub" on or off.
-    pub fn set_open(&mut self, on: bool) {
-        self.open_to_hub = on;
+    /// "Show in hub" on or off for one kind of thing ("voip", "file",
+    /// "port", "game", "mount"), or for all of them (`kind` "all").
+    pub fn set_show(&mut self, kind: &str, on: bool) {
+        let kinds: Vec<&str> = if kind == "all" { SHOW_KINDS.to_vec() } else { SHOW_KINDS.iter().copied().filter(|k| *k == kind).collect() };
+        for k in kinds {
+            if on {
+                self.show.insert(k.to_string());
+            } else {
+                self.show.remove(k);
+            }
+        }
+        save_show(&self.show);
     }
 
-    /// What we have open now, as (id, title, code): with "Open to hub" on,
-    /// everyone in the hub sees it, and stops seeing each thing once it closes.
-    pub fn sync_offers(&mut self, open: Vec<(String, String, String)>) {
+    /// What we have open now, as (id, kind, title, code): each kind with
+    /// "Show in hub" on is shown to everyone in the hub, and stops showing
+    /// once it closes (or the switch goes off).
+    pub fn sync_offers(&mut self, open: Vec<(String, &'static str, String, String)>) {
         let Some(c) = self.conn.as_ref().filter(|_| self.is_live()) else {
             self.offered.clear();
             return;
         };
-        let want = if self.open_to_hub { open } else { Vec::new() };
+        let want: Vec<(String, String, String)> =
+            open.into_iter().filter(|(_, kind, _, _)| self.show.contains(*kind)).map(|(o, _, t, c)| (o, t, c)).collect();
         for (oid, code) in &self.offered {
             if !want.iter().any(|(o, _, c2)| o == oid && c2 == code) {
                 c.send(json!({ "op": "withdraw", "oid": oid }));
@@ -801,7 +814,7 @@ impl Hub {
                 "ago": i.at.elapsed().as_secs(),
             })).collect::<Vec<_>>(),
             "offers": self.offers,
-            "openToHub": self.open_to_hub,
+            "showInHub": self.show.iter().collect::<Vec<_>>(),
             "sent": self.sent,
             "reconnecting": self.reconnecting,
             "link": self.link.json(),
@@ -839,5 +852,31 @@ pub fn kind_name(kind: &str) -> &'static str {
         "game" => "a game server",
         "mount" => "a shared folder",
         _ => "some ports",
+    }
+}
+
+/// The kinds of thing "Show in hub" can be on for.
+pub const SHOW_KINDS: [&str; 5] = ["voip", "file", "port", "game", "mount"];
+
+fn settings_path() -> std::path::PathBuf {
+    crate::portable::data_dir().join("settings.json")
+}
+
+/// "Show in hub", as saved last time (nothing by default).
+fn load_show() -> std::collections::BTreeSet<String> {
+    let v = std::fs::read(settings_path()).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).unwrap_or(Value::Null);
+    v["showInHub"]
+        .as_array()
+        .map(|a| a.iter().filter_map(Value::as_str).filter(|k| SHOW_KINDS.contains(k)).map(str::to_string).collect())
+        .unwrap_or_default()
+}
+
+fn save_show(show: &std::collections::BTreeSet<String>) {
+    let path = settings_path();
+    let mut v = std::fs::read(&path).ok().and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object).unwrap_or(json!({}));
+    v["showInHub"] = json!(show.iter().collect::<Vec<_>>());
+    let tmp = path.with_extension("json.part");
+    if std::fs::write(&tmp, v.to_string()).is_ok() {
+        let _ = std::fs::rename(&tmp, &path);
     }
 }

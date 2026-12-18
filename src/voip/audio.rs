@@ -301,7 +301,7 @@ impl Mixer {
     }
 
     pub fn set_gain(&self, member: u16, gain: f32) {
-        self.gains.lock().unwrap().insert(member, gain.clamp(0.0, 2.0));
+        self.gains.lock().unwrap().insert(member, gain.clamp(0.0, 4.0));
     }
 
     /// One Opus packet from `from`. Packets are held briefly and played in

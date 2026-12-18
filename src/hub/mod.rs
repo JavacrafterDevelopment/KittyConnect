@@ -39,7 +39,7 @@
 //!   → {"op":"merge","book":[…],"gone":[…],"goneAt":[…]}   (saved hubs: our copy of the book;
 //!                                                    newest wins, code by code)
 //!   → {"op":"forget","code":"kitty:hub:…"}        (we deleted our copy)
-//!   → {"op":"offer","oid":"voip","code":"kitty:voip:…","title":"Hangout"}   ("Open to hub")
+//!   → {"op":"offer","oid":"voip","code":"kitty:voip:…","title":"Hangout"}   ("Show in hub")
 //!   → {"op":"withdraw","oid":"voip"}
 //!   → {"op":"delete"}  ← {"op":"deleted","by":"Sam"}   (delete it for everyone)
 //!   ← {"op":"moving","code":"kitty:hub:…","name":"Sam"}  (a saved hub's host closed it:
@@ -103,7 +103,7 @@ pub const PROTOCOL: u64 = 3;
 pub const MAX_MEMBERS: usize = 32;
 /// The longest line either side takes (an address book fits).
 const MAX_LINE: u64 = 64 * 1024;
-/// Things one person can have open in the hub at once ("Open to hub").
+/// Things one person can have open in the hub at once ("Show in hub").
 const MAX_OFFERS_EACH: usize = 16;
 const MAX_TITLE: usize = 60;
 /// Game sessions one person's games can host at once (the game API).

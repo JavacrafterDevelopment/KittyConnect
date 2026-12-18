@@ -41,7 +41,6 @@ use super::wire::{self, Out};
 
 const HISTORY: usize = 200;
 const MAX_NAME: usize = 32;
-const MAX_TEXT: usize = 2000;
 const MAX_TOPIC: usize = 200;
 const MAX_PINS: usize = 50;
 const MAX_REACTIONS: usize = 16;
@@ -55,7 +54,21 @@ const KEY_RETRY: Duration = Duration::from_secs(1);
 /// The room protocol version members must speak:
 /// 5 = official TailCat TCP for chat/files + dedicated `kc-voip --udp` media
 ///     tunnel + Discord-style multi-channel chat features.
-pub const PROTOCOL: u64 = 5;
+/// 6 = end-to-end encrypted between members (see `crypt`): chat, files,
+///     voice, screen video and sound reach the room only sealed; DMs;
+///     disappearing messages.
+pub const PROTOCOL: u64 = 6;
+/// Sealed text (base64) from a member: a message with its reply and file
+/// details (up to 2000 characters of text, as before).
+const MAX_SEALED: usize = 12_000;
+/// A sealed key message (base64): a member's room keys for a newcomer.
+const MAX_KEY_MSG: usize = 4096;
+/// A sealed screen share label (base64).
+const MAX_LABEL_SEALED: usize = 400;
+/// Disappearing message timers on offer, in seconds (0: off).
+pub const TIMERS: [u64; 6] = [0, 300, 3600, 86_400, 604_800, 30];
+/// DMs kept per pair of members (like a channel's [`HISTORY`]).
+const DM_HISTORY: usize = 200;
 /// How much of each screen share the room keeps, to resend missed pieces.
 const VIDEO_KEEP: Duration = Duration::from_secs(1);
 const VIDEO_KEEP_BYTES: usize = 8 * 1024 * 1024;
@@ -128,6 +141,10 @@ struct Member {
     layers: bool,
     /// What they're sent of each share they're watching.
     thin: HashMap<u16, media::Thinning>,
+    /// Their end-to-end public keys (base64 X25519 and ML-KEM-768), passed on
+    /// to everyone so members can make keys the room never has.
+    e2e_x: String,
+    e2e_k: String,
 }
 
 impl Member {
@@ -218,9 +235,25 @@ struct TextChannel {
     name: String,
     topic: String,
     history: VecDeque<Value>,
+    /// Disappearing messages: each new message goes after this many seconds (0: off).
+    ttl: u64,
 }
 
-struct Room {
+/// DMs between two members (sealed with their pair key; the room can't read them).
+#[derive(Default)]
+struct Dm {
+    history: VecDeque<Value>,
+    ttl: u64,
+}
+
+/// Where a message goes: a text channel, or the DMs of two members (lower id first).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Target {
+    Channel(u16),
+    Dm(u16, u16),
+}
+
+pub(crate) struct Room {
     name: String,
     members: Vec<Member>,
     /// Voice channels: id and name. Never empty; [`GENERAL`] is always there.
@@ -240,6 +273,14 @@ struct Room {
     stored: u64,
     relays: HashMap<u32, Relay>,
     next_relay: u32,
+    /// DMs, by the two members (lower id first).
+    dms: HashMap<(u16, u16), Dm>,
+}
+
+/// For tests: runs the disappearing-messages sweep as if it were `at`.
+#[cfg(test)]
+pub(crate) fn expire_now(room: &mut Room, at: u64) {
+    expire(room, at);
 }
 
 pub struct RoomServer {
@@ -251,7 +292,7 @@ pub struct RoomServer {
     /// this PC: the host connects over loopback.
     pub host_token: String,
     stop: Arc<AtomicBool>,
-    room: Arc<Mutex<Room>>,
+    pub(crate) room: Arc<Mutex<Room>>,
 }
 
 fn now() -> u64 {
@@ -331,6 +372,7 @@ impl RoomServer {
                 name: "general".into(),
                 topic: String::new(),
                 history: VecDeque::new(),
+                ttl: 0,
             }],
             next_text_channel: TEXT_GENERAL + 1,
             media_port: udp_port,
@@ -342,11 +384,22 @@ impl RoomServer {
             stored: 0,
             relays: HashMap::new(),
             next_relay: 1,
+            dms: HashMap::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let host_token = token();
         let (ur, us) = (room.clone(), stop.clone());
         std::thread::spawn(move || serve_udp(udp, &ur, &us));
+        // Disappearing messages go when their time is up.
+        let (er, es) = (room.clone(), stop.clone());
+        std::thread::spawn(move || {
+            while !es.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(500));
+                if let Ok(mut r) = er.lock() {
+                    expire(&mut r, now());
+                }
+            }
+        });
         for listener in std::iter::once(v4).chain(v6) {
             let (r, s, t) = (room.clone(), stop.clone(), host_token.clone());
             std::thread::spawn(move || {
@@ -386,6 +439,7 @@ impl Drop for RoomServer {
             // Attachments only live as long as the room.
             room.attachments.clear();
             room.relays.clear();
+            room.dms.clear();
             room.stored = 0;
         }
         let _ = TcpStream::connect_timeout(&SocketAddr::from((Ipv4Addr::LOCALHOST, self.port)), Duration::from_millis(300));
@@ -402,8 +456,120 @@ fn text_channels_json(room: &Room) -> Value {
     json!(room
         .text_channels
         .iter()
-        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic }))
+        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic, "ttl": c.ttl }))
         .collect::<Vec<_>>())
+}
+
+/// A timer from a member: one of [`TIMERS`], or off.
+fn timer(v: &Value) -> u64 {
+    v.as_u64().filter(|t| TIMERS.contains(t)).unwrap_or(0)
+}
+
+/// "5 minutes", "1 hour"...: for the chat's notes.
+pub fn timer_text(ttl: u64) -> String {
+    match ttl {
+        30 => "30 seconds".into(),
+        300 => "5 minutes".into(),
+        3600 => "1 hour".into(),
+        86_400 => "24 hours".into(),
+        604_800 => "7 days".into(),
+        t => format!("{t} seconds"),
+    }
+}
+
+/// Where member `me` sends `msg`: the DMs with "dm" (someone still here),
+/// otherwise a text channel ("channel", or `#general`).
+fn target(room: &Room, me: u16, msg: &Value) -> Option<Target> {
+    if let Some(to) = msg["dm"].as_u64().map(|t| t as u16) {
+        if to == me || !room.members.iter().any(|m| m.id == to) {
+            return None;
+        }
+        return Some(Target::Dm(me.min(to), me.max(to)));
+    }
+    Some(Target::Channel(resolve_text_channel(room, msg["channel"].as_u64())))
+}
+
+fn history_mut(room: &mut Room, t: Target) -> Option<&mut VecDeque<Value>> {
+    match t {
+        Target::Channel(ch) => room.text_channels.iter_mut().find(|c| c.id == ch).map(|c| &mut c.history),
+        Target::Dm(a, b) => Some(&mut room.dms.entry((a, b)).or_default().history),
+    }
+}
+
+fn history(room: &Room, t: Target) -> Option<&VecDeque<Value>> {
+    match t {
+        Target::Channel(ch) => room.text_channels.iter().find(|c| c.id == ch).map(|c| &c.history),
+        Target::Dm(a, b) => room.dms.get(&(a, b)).map(|d| &d.history),
+    }
+}
+
+fn ttl_of(room: &Room, t: Target) -> u64 {
+    match t {
+        Target::Channel(ch) => room.text_channels.iter().find(|c| c.id == ch).map_or(0, |c| c.ttl),
+        Target::Dm(a, b) => room.dms.get(&(a, b)).map_or(0, |d| d.ttl),
+    }
+}
+
+/// Says where a message is: its channel, or (for DMs) the other member,
+/// which depends on who's reading.
+fn place(msg: &mut Value, t: Target, reader: u16) {
+    match t {
+        Target::Channel(ch) => msg["channel"] = json!(ch),
+        Target::Dm(a, b) => msg["dm"] = json!(if reader == a { b } else { a }),
+    }
+}
+
+/// Sends `msg` to everyone it's for: the whole room, or the two in a DM.
+fn deliver(room: &Room, t: Target, msg: &Value) {
+    match t {
+        Target::Channel(_) => {
+            let mut m = msg.clone();
+            place(&mut m, t, 0);
+            broadcast(room, &m);
+        }
+        Target::Dm(a, b) => {
+            for o in room.members.iter().filter(|o| o.id == a || o.id == b) {
+                let mut m = msg.clone();
+                place(&mut m, t, o.id);
+                send(&o.tx, wire::json(&m));
+            }
+        }
+    }
+}
+
+/// Frees what a message kept in the host's memory (its photo or video).
+fn drop_files(room: &mut Room, msg: &Value) {
+    if let Some(aid) = msg["file"]["aid"].as_u64() {
+        if let Some(a) = room.attachments.remove(&(aid as u32)) {
+            if matches!(a.data, Held::Memory(_)) {
+                room.stored = room.stored.saturating_sub(a.size);
+            }
+        }
+    }
+}
+
+/// Removes every message whose time is up, everywhere, and tells whoever had it.
+fn expire(room: &mut Room, now: u64) {
+    let due = |m: &Value| m["expires"].as_u64().is_some_and(|e| e <= now);
+    let mut gone: Vec<(Target, Value)> = Vec::new();
+    for c in room.text_channels.iter_mut() {
+        if c.history.iter().any(due) {
+            let t = Target::Channel(c.id);
+            gone.extend(c.history.iter().filter(|m| due(m)).map(|m| (t, m.clone())));
+            c.history.retain(|m| !due(m));
+        }
+    }
+    for (&(a, b), d) in room.dms.iter_mut() {
+        if d.history.iter().any(due) {
+            let t = Target::Dm(a, b);
+            gone.extend(d.history.iter().filter(|m| due(m)).map(|m| (t, m.clone())));
+            d.history.retain(|m| !due(m));
+        }
+    }
+    for (t, m) in gone {
+        drop_files(room, &m);
+        deliver(room, t, &json!({ "t": "chat.delete", "id": m["id"], "expired": true }));
+    }
 }
 
 fn media_json(room: &Room) -> Value {
@@ -416,7 +582,10 @@ fn media_json(room: &Room) -> Value {
 fn all_history(room: &Room) -> Vec<Value> {
     let mut out = Vec::new();
     for tc in &room.text_channels {
-        out.extend(tc.history.iter().cloned());
+        out.extend(tc.history.iter().cloned().map(|mut m| {
+            place(&mut m, Target::Channel(tc.id), 0);
+            m
+        }));
     }
     out.sort_by_key(|m| m["id"].as_u64().unwrap_or(0));
     out
@@ -454,39 +623,47 @@ fn broadcast(room: &Room, v: &Value) {
     }
 }
 
-fn system_in(room: &mut Room, channel: u16, text: String) {
-    let msg = json!({ "t": "chat", "id": room.next_msg, "channel": channel, "system": true, "text": text, "ts": now() });
+/// A note from the room in a channel or DM ("Bo joined the room"). The room
+/// writes these itself, so they're the only messages it can read.
+fn system_at(room: &mut Room, t: Target, text: String) {
+    let msg = json!({ "t": "chat", "id": room.next_msg, "system": true, "text": text, "ts": now() });
     room.next_msg += 1;
-    push_history(room, channel, msg.clone());
-    broadcast(room, &msg);
+    push_history(room, t, msg.clone());
+    deliver(room, t, &msg);
+}
+
+fn system_in(room: &mut Room, channel: u16, text: String) {
+    system_at(room, Target::Channel(channel), text);
 }
 
 fn system(room: &mut Room, text: String) {
     system_in(room, TEXT_GENERAL, text);
 }
 
-fn push_history(room: &mut Room, channel: u16, msg: Value) {
-    let Some(tc) = room.text_channels.iter_mut().find(|c| c.id == channel) else { return };
-    if tc.history.len() >= HISTORY {
-        tc.history.pop_front();
+fn push_history(room: &mut Room, t: Target, msg: Value) {
+    let max = if matches!(t, Target::Dm(..)) { DM_HISTORY } else { HISTORY };
+    let mut dropped = None;
+    if let Some(h) = history_mut(room, t) {
+        if h.len() >= max {
+            dropped = h.pop_front();
+        }
+        h.push_back(msg);
     }
-    tc.history.push_back(msg);
+    if let Some(old) = dropped {
+        drop_files(room, &old);
+    }
 }
 
-fn reply_snippet(room: &Room, channel: u16, reply_id: Option<u64>) -> Option<(u64, String, String)> {
+/// The message being replied to, if it's still there. (Its text and author
+/// travel sealed with the reply: the room can't read them.)
+fn reply_to(room: &Room, t: Target, reply_id: Option<u64>) -> Option<u64> {
     let rid = reply_id?;
-    let tc = room.text_channels.iter().find(|c| c.id == channel)?;
-    let orig = tc.history.iter().find(|m| m["id"].as_u64() == Some(rid) && m["system"] != true)?;
-    let author = orig["name"].as_str().unwrap_or("Someone").to_string();
-    let text = orig["text"].as_str().unwrap_or("");
-    let preview = if !text.is_empty() {
-        clean(text, 120)
-    } else if let Some(fname) = orig["file"]["name"].as_str() {
-        format!("Attachment: {fname}")
-    } else {
-        "Message".into()
-    };
-    Some((rid, author, preview))
+    history(room, t)?.iter().any(|m| m["id"].as_u64() == Some(rid) && m["system"] != true).then_some(rid)
+}
+
+/// Sealed text from a member, if it's what sealed text looks like.
+fn sealed(msg: &Value) -> Option<String> {
+    msg["enc"].as_str().filter(|e| crate::voip::crypt::is_b64(e, MAX_SEALED)).map(str::to_string)
 }
 
 /// Asks a sharer for a key frame: always when `now` (a new viewer), otherwise
@@ -712,6 +889,18 @@ fn forget_member_files(r: &mut Room, id: u16) {
     }
 }
 
+/// Member `id` has left: their DMs go (nobody could read them any more).
+fn forget_dms(r: &mut Room, id: u16) {
+    let gone: Vec<(u16, u16)> = r.dms.keys().filter(|(a, b)| *a == id || *b == id).copied().collect();
+    for k in gone {
+        if let Some(d) = r.dms.remove(&k) {
+            for m in &d.history {
+                drop_files(r, m);
+            }
+        }
+    }
+}
+
 /// attach.begin / attach.end / attach.get from member `me`. Replies about an
 /// upload go back on the connection it came on (`reply`); a download is
 /// streamed on the member's files connection.
@@ -829,32 +1018,34 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
     }
 }
 
-/// Posts a new attachment in chat from member `me`, with the text and reply
-/// that came with it.
+/// Posts a new attachment in chat from member `me`, with the (sealed) text,
+/// reply and file details that came with it.
 fn post_attachment(r: &mut Room, me: usize, msg: &Value, data: Held, fname: String, size: u64) {
     let id = r.members[me].id;
+    let Some(t) = target(r, id, msg) else { return };
     let aid = r.next_attachment;
     r.next_attachment += 1;
     let on_sender = matches!(data, Held::Sender { .. });
     r.attachments.insert(aid, Attachment { data, name: fname.clone(), size });
-    let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
-    let ch = resolve_text_channel(r, msg["channel"].as_u64());
     let name = r.members[me].name.clone();
     let mut file = json!({ "aid": aid, "name": fname, "size": size, "image": is_image(&fname), "video": is_video(&fname) });
     if on_sender {
         file["onSender"] = json!(true);
     }
-    let mut out = json!({
-        "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now(), "file": file,
-    });
-    if let Some((rid, rauthor, rtext)) = reply_snippet(r, ch, msg["replyTo"].as_u64()) {
+    let mut out = json!({ "t": "chat", "id": r.next_msg, "from": id, "name": name, "ts": now(), "file": file });
+    if let Some(enc) = sealed(msg) {
+        out["enc"] = json!(enc);
+    }
+    if let Some(rid) = reply_to(r, t, msg["replyTo"].as_u64()) {
         out["replyTo"] = json!(rid);
-        out["replyAuthor"] = json!(rauthor);
-        out["replyText"] = json!(rtext);
+    }
+    let ttl = ttl_of(r, t);
+    if ttl > 0 {
+        out["expires"] = json!(now() + ttl);
     }
     r.next_msg += 1;
-    push_history(r, ch, out.clone());
-    broadcast(r, &out);
+    push_history(r, t, out.clone());
+    deliver(r, t, &out);
 }
 
 fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
@@ -871,11 +1062,16 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     if hello["t"] != "hello" {
         return;
     }
-    if hello["v"].as_u64().unwrap_or(1) < PROTOCOL {
-        let bye = json!({ "t": "closed", "reason": "This room needs a newer Portside (VOIP channels and split TCP/UDP). Update it (the Launcher can do it) and join again." });
+    // From protocol 6 everything a member sends is sealed end to end, so
+    // each member brings the public keys the others seal it with.
+    let (ex, ek) = (hello["e2e"]["x"].as_str().unwrap_or(""), hello["e2e"]["k"].as_str().unwrap_or(""));
+    let keys_ok = crate::voip::crypt::is_b64_of(ex, crate::voip::crypt::X_LEN) && crate::voip::crypt::is_b64_of(ek, crate::voip::crypt::EK_LEN);
+    if hello["v"].as_u64().unwrap_or(1) < PROTOCOL || !keys_ok {
+        let bye = json!({ "t": "closed", "reason": "This room needs a newer Portside (end-to-end encrypted rooms, 0.20.6 or later). Update it (the Launcher can do it) and join again." });
         let _ = reader.write_all(&wire::json(&bye));
         return;
     }
+    let (ex, ek) = (ex.to_string(), ek.to_string());
     let Ok(writer_stream) = reader.try_clone() else { return };
     let (tx, rx) = sync_channel::<Out>(QUEUE);
     wire::writer(writer_stream, rx);
@@ -920,7 +1116,12 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             video: VideoBuffer::default(),
             layers: hello["layers"] == true,
             thin: HashMap::new(),
+            e2e_x: ex.clone(),
+            e2e_k: ek.clone(),
         });
+        // Everyone else's public keys, for the newcomer to make pair keys with.
+        let pubs: Vec<Value> =
+            r.members.iter().filter(|m| m.id != id).map(|m| json!({ "id": m.id, "x": m.e2e_x, "k": m.e2e_k })).collect();
         // "media": the room's dedicated kc-voip --udp tunnel for voice & screen share.
         let welcome = json!({
             "t": "welcome",
@@ -939,9 +1140,18 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             // host; everything else is offered from the sender's PC.
             "mediaOnly": true,
             "media": media_json(&r),
+            // End to end: everything members send is sealed between them.
+            "e2e": true,
+            "pubs": pubs,
+            "timers": TIMERS,
             "v": PROTOCOL,
         });
         send(&tx, wire::json(&welcome));
+        // The newcomer's public keys, to everyone else, before they're listed.
+        let pubkeys = wire::json(&json!({ "t": "e2e.pub", "id": id, "x": ex, "k": ek }));
+        for m in r.members.iter().filter(|m| m.id != id) {
+            send(&m.tx, pubkeys.clone());
+        }
         for m in r.members.iter().filter(|m| m.screen.is_some()) {
             if let Some(img) = &m.thumb {
                 send(&tx, wire::json(&json!({ "t": "thumb", "id": m.id, "img": img })));
@@ -973,59 +1183,58 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
         let Ok(msg) = serde_json::from_slice::<Value>(&body) else { continue };
         match msg["t"].as_str().unwrap_or("") {
             "chat" => {
-                let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
-                if text.is_empty() {
-                    continue;
-                }
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                // Sealed by the sender; the room only sees that it's there.
+                let Some(enc) = sealed(&msg) else { continue };
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let name = r.members[me].name.clone();
-                let mut out = json!({ "t": "chat", "id": r.next_msg, "channel": ch, "from": id, "name": name, "text": text, "ts": now() });
-                if let Some((rid, rauthor, rtext)) = reply_snippet(&r, ch, msg["replyTo"].as_u64()) {
+                let mut out = json!({ "t": "chat", "id": r.next_msg, "from": id, "name": name, "enc": enc, "ts": now() });
+                if let Some(rid) = reply_to(&r, t, msg["replyTo"].as_u64()) {
                     out["replyTo"] = json!(rid);
-                    out["replyAuthor"] = json!(rauthor);
-                    out["replyText"] = json!(rtext);
+                }
+                let ttl = ttl_of(&r, t);
+                if ttl > 0 {
+                    out["expires"] = json!(now() + ttl);
                 }
                 r.next_msg += 1;
-                push_history(&mut r, ch, out.clone());
-                broadcast(&r, &out);
+                push_history(&mut r, t, out.clone());
+                deliver(&r, t, &out);
             }
             "chat.edit" => {
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let mid = msg["id"].as_u64().unwrap_or(0);
-                let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
-                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
-                let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                let Some(enc) = sealed(&msg) else { continue };
+                let Some(h) = history_mut(&mut r, t) else { continue };
+                let Some(m) = h.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
                 if m["from"].as_u64() != Some(id as u64) {
                     continue;
                 }
-                if text.is_empty() && m["file"].is_null() {
-                    continue;
-                }
-                m["text"] = json!(text);
+                m["enc"] = json!(enc);
                 m["edited"] = json!(true);
-                broadcast(&r, &json!({ "t": "chat.edit", "channel": ch, "id": mid, "text": text }));
+                deliver(&r, t, &json!({ "t": "chat.edit", "id": mid, "from": id, "enc": enc }));
             }
             "chat.delete" => {
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let mid = msg["id"].as_u64().unwrap_or(0);
-                let is_host = r.members[me].host;
-                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
-                let Some(pos) = tc.history.iter().position(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
-                if !is_host && tc.history[pos]["from"].as_u64() != Some(id as u64) {
+                // The host can delete in channels, not in other people's DMs.
+                let is_host = r.members[me].host && matches!(t, Target::Channel(_));
+                let Some(h) = history_mut(&mut r, t) else { continue };
+                let Some(pos) = h.iter().position(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                if !is_host && h[pos]["from"].as_u64() != Some(id as u64) {
                     continue;
                 }
-                tc.history.remove(pos);
-                broadcast(&r, &json!({ "t": "chat.delete", "channel": ch, "id": mid }));
+                let Some(old) = h.remove(pos) else { continue };
+                drop_files(&mut r, &old);
+                deliver(&r, t, &json!({ "t": "chat.delete", "id": mid }));
             }
             "chat.react" => {
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let mid = msg["id"].as_u64().unwrap_or(0);
                 let emoji: String = msg["emoji"].as_str().unwrap_or("").trim().chars().filter(|c| !c.is_control()).take(16).collect();
                 if emoji.is_empty() {
                     continue;
                 }
-                let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) else { continue };
-                let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
+                let Some(h) = history_mut(&mut r, t) else { continue };
+                let Some(m) = h.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) else { continue };
                 if !m["reactions"].is_object() {
                     m["reactions"] = json!({});
                 }
@@ -1044,17 +1253,17 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                     map.remove(&emoji);
                 }
                 let reactions = m["reactions"].clone();
-                broadcast(&r, &json!({ "t": "chat.react", "channel": ch, "id": mid, "reactions": reactions }));
+                deliver(&r, t, &json!({ "t": "chat.react", "id": mid, "reactions": reactions }));
             }
             "chat.pin" => {
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let mid = msg["id"].as_u64().unwrap_or(0);
                 let pin = msg["pin"].as_bool().unwrap_or(true);
                 let actor = r.members[me].name.clone();
                 let mut changed = false;
-                if let Some(tc) = r.text_channels.iter_mut().find(|c| c.id == ch) {
-                    let current_pins = tc.history.iter().filter(|m| m["pinned"] == true).count();
-                    if let Some(m) = tc.history.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) {
+                if let Some(h) = history_mut(&mut r, t) {
+                    let current_pins = h.iter().filter(|m| m["pinned"] == true).count();
+                    if let Some(m) = h.iter_mut().find(|m| m["id"].as_u64() == Some(mid) && m["system"] != true) {
                         let was = m["pinned"] == true;
                         if was != pin && (!pin || current_pins < MAX_PINS) {
                             m["pinned"] = json!(pin);
@@ -1063,9 +1272,9 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                     }
                 }
                 if changed {
-                    broadcast(&r, &json!({ "t": "chat.pin", "channel": ch, "id": mid, "pinned": pin }));
+                    deliver(&r, t, &json!({ "t": "chat.pin", "id": mid, "pinned": pin }));
                     if pin {
-                        system_in(&mut r, ch, format!("{actor} pinned a message to this channel."));
+                        system_at(&mut r, t, format!("{actor} pinned a message."));
                     }
                 }
             }
@@ -1074,11 +1283,59 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                     continue;
                 }
                 r.members[me].typed = Some(Instant::now());
-                let ch = resolve_text_channel(&r, msg["channel"].as_u64());
+                let Some(t) = target(&r, id, &msg) else { continue };
                 let name = r.members[me].name.clone();
-                let bytes = wire::json(&json!({ "t": "typing", "channel": ch, "id": id, "name": name }));
-                for o in r.members.iter().filter(|o| o.id != id) {
-                    send(&o.tx, bytes.clone());
+                let mut out = json!({ "t": "typing", "id": id, "name": name });
+                match t {
+                    Target::Channel(ch) => {
+                        out["channel"] = json!(ch);
+                        let bytes = wire::json(&out);
+                        for o in r.members.iter().filter(|o| o.id != id) {
+                            send(&o.tx, bytes.clone());
+                        }
+                    }
+                    Target::Dm(a, b) => {
+                        let other = if a == id { b } else { a };
+                        out["dm"] = json!(id);
+                        if let Some(o) = r.members.iter().find(|o| o.id == other) {
+                            send(&o.tx, wire::json(&out));
+                        }
+                    }
+                }
+            }
+            // A DM's disappearing timer: either of the two can set it.
+            "dm.timer" => {
+                let Some(t @ Target::Dm(a, b)) = target(&r, id, &msg) else { continue };
+                let ttl = timer(&msg["ttl"]);
+                let d = r.dms.entry((a, b)).or_default();
+                if d.ttl == ttl {
+                    continue;
+                }
+                d.ttl = ttl;
+                let name = r.members[me].name.clone();
+                deliver(&r, t, &json!({ "t": "dm.timer", "ttl": ttl }));
+                let note = if ttl == 0 {
+                    format!("{name} turned off disappearing messages.")
+                } else {
+                    format!("{name} turned on disappearing messages: new messages go after {}.", timer_text(ttl))
+                };
+                system_at(&mut r, t, note);
+            }
+            // Pair keys and sender keys, sealed between two members: the room
+            // only passes them on, saying who they're from.
+            "e2e.pair" | "e2e.key" => {
+                let kind = msg["t"].as_str().unwrap_or("");
+                let to = msg["to"].as_u64().unwrap_or(0) as u16;
+                let (field, ok) = if kind == "e2e.pair" {
+                    ("ct", msg["ct"].as_str().is_some_and(|c| crate::voip::crypt::is_b64_of(c, crate::voip::crypt::CT_LEN)))
+                } else {
+                    ("b", msg["b"].as_str().is_some_and(|b| crate::voip::crypt::is_b64(b, MAX_KEY_MSG)))
+                };
+                if !ok || to == id {
+                    continue;
+                }
+                if let Some(o) = r.members.iter().find(|o| o.id == to) {
+                    send(&o.tx, wire::json(&json!({ "t": kind, "from": id, field: msg[field] })));
                 }
             }
             "voice" => {
@@ -1152,8 +1409,9 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                     // window is minimized, and what's being shared.
                     let audio = msg["audio"] == true;
                     let paused = msg["paused"] == true;
-                    let label = clean(msg["label"].as_str().unwrap_or(""), 60);
-                    r.members[me].screen = Some(json!({ "w": w, "h": h, "fps": fps, "codec": codec, "audio": audio, "paused": paused, "label": label }));
+                    // What's shared (a window's app) is sealed like chat (from 0.20.6).
+                    let label = msg["labelEnc"].as_str().filter(|l| crate::voip::crypt::is_b64(l, MAX_LABEL_SEALED)).unwrap_or("");
+                    r.members[me].screen = Some(json!({ "w": w, "h": h, "fps": fps, "codec": codec, "audio": audio, "paused": paused, "labelEnc": label }));
                     if !was {
                         let name = r.members[me].name.clone();
                         system(&mut r, format!("{name} started sharing their screen"));
@@ -1228,7 +1486,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         let topic = clean(msg["topic"].as_str().unwrap_or(""), MAX_TOPIC);
                         let cid = r.next_text_channel;
                         r.next_text_channel = r.next_text_channel.wrapping_add(1).max(TEXT_GENERAL + 1);
-                        r.text_channels.push(TextChannel { id: cid, name: name.clone(), topic, history: VecDeque::new() });
+                        let ttl = timer(&msg["ttl"]);
+                        r.text_channels.push(TextChannel { id: cid, name: name.clone(), topic, history: VecDeque::new(), ttl });
                         let members = members_json(&r);
                         broadcast(&r, &members);
                         system(&mut r, format!("{host_name} created #{name}"));
@@ -1245,8 +1504,24 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         if let Some(raw_topic) = msg["topic"].as_str() {
                             tc.topic = clean(raw_topic, MAX_TOPIC);
                         }
+                        // Disappearing messages: for what's posted from now on.
+                        let mut note = None;
+                        if !msg["ttl"].is_null() {
+                            let ttl = timer(&msg["ttl"]);
+                            if ttl != tc.ttl {
+                                tc.ttl = ttl;
+                                note = Some(if ttl == 0 {
+                                    format!("{host_name} turned off disappearing messages in #{}.", tc.name)
+                                } else {
+                                    format!("{host_name} turned on disappearing messages in #{}: new messages go after {}.", tc.name, timer_text(ttl))
+                                });
+                            }
+                        }
                         let members = members_json(&r);
                         broadcast(&r, &members);
+                        if let Some(n) = note {
+                            system_in(&mut r, cid, n);
+                        }
                     }
                     "remove" => {
                         let cid = msg["channel"].as_u64().unwrap_or(0) as u16;
@@ -1356,6 +1631,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         // Anything more they send finds no member and ends their thread.
                         let m = r.members.remove(t);
                         forget_member_files(&mut r, m.id);
+                        forget_dms(&mut r, m.id);
                         let bye = json!({ "t": "closed", "reason": format!("{host_name} disconnected you from the room.") });
                         let _ = m.tx.try_send(Out::Frame(wire::json(&bye)));
                         m.close();
@@ -1381,6 +1657,7 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     if let Some(pos) = r.members.iter().position(|m| m.id == id) {
         let m = r.members.remove(pos);
         forget_member_files(&mut r, id);
+        forget_dms(&mut r, id);
         m.close();
         for o in r.members.iter_mut() {
             o.unwatch(id);

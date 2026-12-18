@@ -8,7 +8,7 @@ pub enum HubEvent {
     Welcome { you: u64, hub: String, id: String, expires_in: Option<u64>, host: bool, games: bool },
     /// A saved hub's address book, and the codes deleted from it.
     Book { book: Vec<Entry>, gone: Vec<Gone> },
-    /// What everyone has open in the hub ("Open to hub").
+    /// What everyone has open in the hub ("Show in hub").
     Offers(Vec<Value>),
     /// Game sessions everyone's games host (the game API).
     Sessions(Vec<Value>),

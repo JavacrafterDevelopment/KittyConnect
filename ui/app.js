@@ -331,7 +331,7 @@ document.querySelectorAll('[data-paste]').forEach((b) => {
    the app itself; the page only says which thing and to whom. */
 const HUB_OFF = {
   st: 'off', mode: 'off', error: '', notice: '', name: '', id: '', kind: 'temporary', expiresIn: null, savedHere: false,
-  canSave: false, making: null, code: null, me: 0, members: [], invites: [], offers: [], openToHub: false, sent: '',
+  canSave: false, making: null, code: null, me: 0, members: [], invites: [], offers: [], showInHub: [], sent: '',
   reconnecting: false, link: { path: 'unknown' }, log: [], saved: [], prompt: null,
 };
 const HUB_PILL = { starting: ['busy', 'Connecting'], live: ['ok', 'Connected'] };
@@ -462,7 +462,7 @@ $('hub-leave').addEventListener('click', () => {
     && !confirm('Delete your hub? Everyone in it is disconnected, and its code stops working.')) return;
   post({ cmd: 'hub.leave' });
 });
-$('hub-open-to-hub').addEventListener('change', (e) => post({ cmd: 'hub.openToHub', on: e.target.checked }));
+$('voip-show-hub').addEventListener('change', (e) => post({ cmd: 'hub.show', kind: 'voip', on: e.target.checked }));
 
 /* ------------------------------------------------------------- delete */
 
@@ -539,11 +539,13 @@ function hubInvitablesHtml(h, items) {
   }
   const picked = others.filter((m) => hubPicked.has(m.id)).length;
   const label = picked ? `Invite ${picked}` : 'Invite everyone';
+  const shown = new Set(h.showInHub || []);
   return items.map((i) => `
     <div class="invitable">
       <span class="kind kind-${i.kind}">${esc(KIND_LABEL[i.kind] || i.kind)}</span>
       <span class="invitable-title">${esc(i.title)}</span>
       <span class="grow"></span>
+      <label class="hub-show" title="Everyone in the hub sees it while it's open, people who join later too"><input type="checkbox" class="switch" data-hub-show="${esc(i.kind)}"${shown.has(i.kind) ? ' checked' : ''}> Show in hub</label>
       <button class="btn small primary" data-hub-invite="${esc(i.what)}"${others.length ? '' : ' disabled title="Nobody else is in the hub yet"'}>${label}</button>
     </div>`).join('');
 }
@@ -720,7 +722,6 @@ function renderHub(h, items) {
     setHtml($('hub-picks'), hubPicksHtml(h), true);
     setHtml($('hub-invitables'), hubInvitablesHtml(h, items), true);
     $('hub-sent').textContent = h.sent;
-    $('hub-open-to-hub').checked = h.openToHub;
   }
   if (!on) hubPicked.clear();
   const offers = on ? h.offers : [];
@@ -789,6 +790,8 @@ $('hub-share').addEventListener('click', (e) => {
   post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
 });
 $('hub-share').addEventListener('change', (e) => {
+  const sw = e.target.closest('[data-hub-show]');
+  if (sw) { post({ cmd: 'hub.show', kind: sw.dataset.hubShow, on: sw.checked }); return; }
   const pick = e.target.closest('[data-hub-pick]');
   if (!pick) return;
   const id = Number(pick.dataset.hubPick);
@@ -1422,9 +1425,47 @@ function textChannels(v) {
   return v.textChannels && v.textChannels.length ? v.textChannels : [{ id: 1, name: 'general', topic: '' }];
 }
 
+/* A conversation is a text channel (its id) or the DMs with someone (minus
+   their id): activeTextChannel holds either. */
+function convOf(m) { return m.dm != null ? -m.dm : (m.channel || 1); }
+function convTarget(conv = activeTextChannel) { return conv < 0 ? { dm: -conv } : { channel: conv }; }
+
 function activeChannelObj(v) {
+  if (activeTextChannel < 0) {
+    const peer = -activeTextChannel;
+    const m = v.members.find((x) => x.id === peer);
+    return { id: activeTextChannel, dm: peer, name: m ? m.name : 'Left the room', topic: '', ttl: (v.dmTimers || {})[peer] || 0, gone: !m };
+  }
   const list = textChannels(v);
   return list.find((c) => c.id === activeTextChannel) || list[0];
+}
+
+/* "5 minutes", "1 hour"...: a disappearing messages timer. */
+function timerText(ttl) {
+  return { 30: '30 seconds', 300: '5 minutes', 3600: '1 hour', 86400: '24 hours', 604800: '7 days' }[ttl] || `${ttl} seconds`;
+}
+
+/* How long a disappearing message has left. */
+function leftText(expires) {
+  const s = Math.max(0, expires - Math.floor(Date.now() / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.ceil(s / 60)}m`;
+  if (s < 86400) return `${Math.ceil(s / 3600)}h`;
+  return `${Math.ceil(s / 86400)}d`;
+}
+
+/* The people we have DMs with (or are writing to now), newest first. */
+function dmPeers(v) {
+  const last = new Map();
+  for (const m of v.chat) if (m.dm != null) last.set(m.dm, Math.max(last.get(m.dm) || 0, m.id || 0));
+  if (activeTextChannel < 0 && !last.has(-activeTextChannel)) last.set(-activeTextChannel, Infinity);
+  return [...last.entries()].sort((a, b) => b[1] - a[1]).map(([id]) => id);
+}
+
+/* Opens the DMs with someone. */
+function openDm(id) {
+  if (!voipState || id === voipState.me) return;
+  selectTextChannel(-id);
 }
 
 function time(ts) {
@@ -1518,19 +1559,19 @@ function selectTextChannel(chId) {
   voipEditingId = null;
   if (voipReplyTo && voipReplyTo.channel !== chId) clearReply();
   if (voipState) {
-    const msgs = voipState.chat.filter((m) => (m.channel || 1) === chId);
+    const msgs = voipState.chat.filter((m) => convOf(m) === chId);
     const maxId = msgs.reduce((a, m) => Math.max(a, m.id || 0), 0);
     voipSeenMsg.set(chId, maxId);
   }
   chatPinned = true;
-  post({ cmd: 'voip.selectTextChannel', channel: chId });
+  post({ cmd: 'voip.selectTextChannel', ...convTarget(chId) });
   if (voipState) renderVoip(voipState);
   renderTyping();
   $('voip-text').focus();
 }
 
 function setReply(msg) {
-  voipReplyTo = { id: msg.id, channel: msg.channel || 1, name: msg.name, text: msg.text || (msg.file ? `Attachment: ${msg.file.name}` : '') };
+  voipReplyTo = { id: msg.id, channel: convOf(msg), name: msg.name, text: msg.text || (msg.file ? `Attachment: ${msg.file.name}` : '') };
   $('voip-reply-who').textContent = msg.name;
   $('voip-reply-preview').textContent = voipReplyTo.text;
   hide($('voip-reply-bar'), false);
@@ -1544,9 +1585,9 @@ function clearReply() {
 
 function renderChannelTree(v, speaking) {
   const tcs = textChannels(v);
-  if (!tcs.some((c) => c.id === activeTextChannel)) activeTextChannel = tcs[0].id;
+  if (activeTextChannel > 0 && !tcs.some((c) => c.id === activeTextChannel)) activeTextChannel = tcs[0].id;
   // Mark active channel as read
-  const activeMsgs = v.chat.filter((m) => (m.channel || 1) === activeTextChannel);
+  const activeMsgs = v.chat.filter((m) => convOf(m) === activeTextChannel);
   const activeMax = activeMsgs.reduce((a, m) => Math.max(a, m.id || 0), 0);
   if (voipCenterView === 'chat') voipSeenMsg.set(activeTextChannel, activeMax);
 
@@ -1555,7 +1596,7 @@ function renderChannelTree(v, speaking) {
     const active = voipCenterView === 'chat' && c.id === activeTextChannel;
     const seen = voipSeenMsg.get(c.id);
     const unread = !active && seen != null
-      ? v.chat.filter((m) => (m.channel || 1) === c.id && !m.system && (m.id || 0) > seen).length
+      ? v.chat.filter((m) => convOf(m) === c.id && !m.system && (m.id || 0) > seen).length
       : 0;
     const editBtn = v.isHost
       ? `<button type="button" class="dc-ch-act" data-tc-edit="${c.id}" title="Edit Channel">${ICON_GEAR_SM}</button>`
@@ -1564,11 +1605,31 @@ function renderChannelTree(v, speaking) {
       <div class="dc-ch-item${active ? ' active' : ''}${unread ? ' unread' : ''}" data-tc="${c.id}" title="${esc(c.topic || `#${c.name}`)}">
         <span class="dc-ch-ico">#</span>
         <span class="dc-ch-name">${esc(c.name)}</span>
+        ${c.ttl ? `<span class="dc-ch-timer" title="Disappearing messages: ${timerText(c.ttl)}">⏱</span>` : ''}
         ${unread ? `<span class="dc-unread-pill">${unread > 99 ? '99+' : unread}</span>` : ''}
         <span class="dc-ch-acts">
           <button type="button" class="dc-ch-act" data-ch-invite="1" title="Invite People">${ICON_INVITE_SM}</button>
           ${editBtn}
         </span>
+      </div>`;
+  }).join(''));
+
+  // Direct messages: sealed between the two of you.
+  const peers = dmPeers(v);
+  hide($('voip-dm-cat'), !peers.length);
+  setHtml($('voip-dms'), peers.map((id) => {
+    const m = v.members.find((x) => x.id === id);
+    const name = m ? m.name : ((v.chat.find((x) => x.dm === id && x.from === id) || {}).name || 'Someone');
+    const conv = -id;
+    const active = voipCenterView === 'chat' && conv === activeTextChannel;
+    const seen = voipSeenMsg.get(conv) ?? 0;
+    const unread = !active ? v.chat.filter((x) => x.dm === id && !x.system && x.from !== v.me && (x.id || 0) > seen).length : 0;
+    return `
+      <div class="dc-ch-item dc-dm-item${active ? ' active' : ''}${unread ? ' unread' : ''}${m ? '' : ' gone'}" data-tc="${conv}" title="${m ? `Direct messages with ${esc(name)} (end-to-end encrypted)` : `${esc(name)} left the room`}">
+        <span class="avatar small" style="--h:${hue(name)}">${esc(initials(name))}</span>
+        <span class="dc-ch-name">${esc(name)}</span>
+        ${(v.dmTimers || {})[id] ? '<span class="dc-ch-timer" title="Disappearing messages">⏱</span>' : ''}
+        ${unread ? `<span class="dc-unread-pill">${unread > 99 ? '99+' : unread}</span>` : ''}
       </div>`;
   }).join(''));
 
@@ -1669,16 +1730,35 @@ function renderMessages(v, chObj) {
   if (voipEditingId != null && list.querySelector('.dc-edit-input') === document.activeElement) return;
 
   const chId = chObj.id;
-  const msgs = v.chat.filter((m) => (m.channel || 1) === chId);
-  const editChBtn = v.isHost
+  const msgs = v.chat.filter((m) => convOf(m) === chId);
+  const editChBtn = v.isHost && !chObj.dm
     ? `<button type="button" class="dc-edit-ch-btn" data-tc-edit="${chId}">${ICON_PENCIL_SM}<span>Edit Channel</span></button>`
     : '';
   const topicText = chObj.topic ? ` ${esc(chObj.topic)}` : '';
-  const welcome = `
+  const timerNote = chObj.ttl ? `<p class="dc-e2e-note">⏱ Disappearing messages are on: new messages go after ${timerText(chObj.ttl)}, for everyone.</p>` : '';
+  const timers = (v.timers && v.timers.length ? v.timers : [0, 300, 3600, 86400, 604800]).slice().sort((a, b) => a - b);
+  const welcome = chObj.dm ? `
+    <div class="dc-welcome">
+      <div class="dc-welcome-badge">🔒</div>
+      <h2>${esc(chObj.name)}</h2>
+      <p>This is the start of your direct messages with <b>${esc(chObj.name)}</b>. They're end-to-end encrypted:
+        only the two of you can read them, not the host or anyone else. They last while you're both in the room.</p>
+      ${chObj.gone ? '<p class="dc-e2e-note">They left the room, so you can\'t write to them here any more.</p>' : `
+      <p class="dc-e2e-note"><button type="button" class="dc-link-btn" data-verify="${chObj.dm}">Check your safety code</button> with them to be sure nobody's in the middle.</p>
+      <label class="dc-dm-timer">Disappearing messages
+        <select class="input" id="voip-dm-timer" data-dm-timer="${chObj.dm}">
+          ${timers.map((t) => `<option value="${t}"${t === chObj.ttl ? ' selected' : ''}>${t ? timerText(t) : 'Off'}</option>`).join('')}
+        </select>
+      </label>`}
+      ${timerNote}
+    </div>
+    ${msgs.length ? '<div class="dc-welcome-rule"></div>' : ''}` : `
     <div class="dc-welcome">
       <div class="dc-welcome-badge">#</div>
       <h2>Welcome to #${esc(chObj.name)}!</h2>
       <p>This is the start of the #${esc(chObj.name)} channel.${topicText}</p>
+      <p class="dc-e2e-note">🔒 End-to-end encrypted: only the people in this room can read it, not the host's PC.</p>
+      ${timerNote}
       ${editChBtn}
     </div>
     ${msgs.length ? '<div class="dc-welcome-rule"></div>' : ''}`;
@@ -1700,7 +1780,7 @@ function renderMessages(v, chObj) {
     const author = memberById.get(m.from);
     const isHostAuthor = author && author.host;
     const mine = m.from === v.me;
-    const canDelete = mine || v.isHost;
+    const canDelete = mine || (v.isHost && m.dm == null);
     const pinned = m.pinned === true;
 
     const replyHtml = m.replyTo ? `
@@ -1726,7 +1806,10 @@ function renderMessages(v, chObj) {
            <input type="text" class="dc-edit-input" value="${esc(m.text || '')}" maxlength="2000" autocomplete="off">
            <span class="dc-edit-hint">escape to <a data-edit-cancel="1">cancel</a> • enter to <a data-edit-save="${m.id}">save</a></span>
          </form>`
-      : (m.text ? `<div class="dc-msg-body">${formatMarkdown(m.text, v.members)}${m.edited ? '<span class="dc-edited">(edited)</span>' : ''}</div>` : '');
+      : m.locked
+        ? `<div class="dc-msg-body dc-locked">🔒 ${author ? 'Waiting for the key to open this message…' : 'Sent before you came by someone who has left, so it can\'t be opened.'}</div>`
+        : (m.text ? `<div class="dc-msg-body">${formatMarkdown(m.text, v.members)}${m.edited ? '<span class="dc-edited">(edited)</span>' : ''}</div>` : '');
+    const leftHtml = m.expires ? `<span class="dc-msg-left" title="Disappears ${fullTime(m.expires)}">⏱ ${leftText(m.expires)}</span>` : '';
 
     const actions = m.id ? `
       <div class="dc-msg-actions">
@@ -1750,9 +1833,11 @@ function renderMessages(v, chObj) {
                ${isHostAuthor ? '<span class="dc-msg-host">Host</span>' : ''}
                <span class="dc-msg-time">${fullTime(m.ts)}</span>
                ${pinned ? '<span class="dc-msg-pin" title="Pinned message">📌</span>' : ''}
+               ${leftHtml}
              </div>`}
+        ${grouped && leftHtml ? `<div class="dc-msg-leftrow">${leftHtml}</div>` : ''}
         ${bodyHtml}
-        ${m.file ? attachmentHtml(m.file, v, mine ? null : m.name) : ''}
+        ${m.file && !m.locked ? attachmentHtml(m.file, v, mine ? null : m.name) : ''}
         ${reactionsHtml}
       </div>`;
   }).join('');
@@ -1789,6 +1874,7 @@ function renderMembersSidebar(v, speaking) {
     } else if (!you && !m.voice && v.inVoice) {
       action = `<button type="button" class="dc-mem-btn ghost" data-ring="${m.id}" title="Ring ${esc(m.name)} into voice">Ring</button>`;
     }
+    if (!you) action += `<button type="button" class="dc-mem-btn ghost" data-dm-open="${m.id}" title="Message ${esc(m.name)} (end-to-end encrypted)">💬</button>`;
     return `
       <div class="dc-mem-row" data-member="${m.id}" title="Right-click for options">
         <span class="dc-av-wrap">
@@ -1855,13 +1941,14 @@ function renderVoip(v) {
   // Fresh room session: initialize read markers for existing history so old history isn't marked unread.
   if (voipLastGen !== v.gen) {
     voipLastGen = v.gen;
-    activeTextChannel = v.activeTextChannel || 1;
+    activeTextChannel = v.activeDm ? -v.activeDm : (v.activeTextChannel || 1);
     voipCenterView = 'chat';
     voipSeenMsg.clear();
     voipTyping.clear();
     clearReply();
+    if (activeTextChannel < 0) activeTextChannel = 1;
     for (const c of textChannels(v)) {
-      const maxId = v.chat.filter((m) => (m.channel || 1) === c.id).reduce((a, m) => Math.max(a, m.id || 0), 0);
+      const maxId = v.chat.filter((m) => convOf(m) === c.id).reduce((a, m) => Math.max(a, m.id || 0), 0);
       voipSeenMsg.set(c.id, maxId);
     }
   }
@@ -1911,21 +1998,30 @@ function renderVoip(v) {
     const inChCount = v.members.filter((m) => m.voice && (m.channel || 1) === myChannel).length;
     $('voip-ch-topic').textContent = `${inChCount} in voice · UDP media`;
     hide($('voip-ch-sep'), false);
+  } else if (chObj.dm) {
+    $('voip-hdr-icon').textContent = '@';
+    $('voip-ch-title').textContent = chObj.name;
+    $('voip-ch-topic').textContent = `End-to-end encrypted${chObj.ttl ? ` · ⏱ ${timerText(chObj.ttl)}` : ''}`;
+    hide($('voip-ch-sep'), false);
   } else {
     $('voip-hdr-icon').textContent = '#';
     $('voip-ch-title').textContent = chObj.name;
-    $('voip-ch-topic').textContent = chObj.topic || '';
-    hide($('voip-ch-sep'), !chObj.topic);
+    const topic = [chObj.topic, chObj.ttl ? `⏱ ${timerText(chObj.ttl)}` : ''].filter(Boolean).join(' · ');
+    $('voip-ch-topic').textContent = topic;
+    hide($('voip-ch-sep'), !topic);
   }
-  $('voip-text').placeholder = `Message #${chObj.name}`;
-  $('voip-text').disabled = v.st !== 'live';
-  $('voip-attach').disabled = v.st !== 'live';
+  const dmReady = !chObj.dm || (!chObj.gone && ((v.e2e && v.e2e.paired) || []).includes(chObj.dm));
+  $('voip-text').placeholder = chObj.dm
+    ? (chObj.gone ? `${chObj.name} left the room` : dmReady ? `Message @${chObj.name}` : `Setting up encryption with ${chObj.name}…`)
+    : `Message #${chObj.name}`;
+  $('voip-text').disabled = v.st !== 'live' || !dmReady;
+  $('voip-attach').disabled = v.st !== 'live' || !dmReady;
 
   hide($('voip-hdr-stage'), !(v.inVoice || anyLive || watchingList.length));
   $('voip-hdr-stage').classList.toggle('on', voipCenterView === 'stage');
   hide($('voip-hdr-live'), !anyLive);
 
-  const pinCount = v.chat.filter((m) => (m.channel || 1) === chObj.id && m.pinned).length;
+  const pinCount = v.chat.filter((m) => convOf(m) === chObj.id && m.pinned).length;
   hide($('voip-pin-dot'), !pinCount);
   $('voip-hdr-pins').title = pinCount ? `Pinned Messages (${pinCount})` : 'Pinned Messages';
 
@@ -2011,6 +2107,7 @@ function openTcModal(mode) {
   $('voip-tc-submit').textContent = edit ? 'Save Changes' : 'Create Channel';
   $('voip-tc-name').value = edit ? (mode.name || '') : '';
   $('voip-tc-topic').value = edit ? (mode.topic || '') : '';
+  $('voip-tc-ttl').value = String(edit ? (mode.ttl || 0) : 0);
   hide($('voip-tc-delete'), !(edit && mode.id !== 1));
   hide($('voip-tc-modal'), false);
   setTimeout(() => $('voip-tc-name').focus(), 20);
@@ -2049,7 +2146,7 @@ $('voip-guild-menu').addEventListener('click', (e) => {
   const act = b.dataset.guildAct;
   closeAllVoipPopovers();
   if (act === 'invite' || act === 'info') openInviteModal();
-  else if (act === 'hub') post({ cmd: 'hub.invite', what: 'voip', to: [] });
+  else if (act === 'hub') post({ cmd: 'hub.show', kind: 'voip', on: !(hubState.showInHub || []).includes('voip') });
   else if (act === 'add-tc') openTcModal({ action: 'add' });
   else if (act === 'add-vc') openVcModal({ action: 'add' });
   else if (act === 'rename') openRenameModal();
@@ -2076,12 +2173,31 @@ $('voip-tchannels').addEventListener('click', (e) => {
   if (ed && voipState) {
     e.stopPropagation();
     const c = textChannels(voipState).find((x) => x.id === Number(ed.dataset.tcEdit));
-    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic });
+    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic, ttl: c.ttl });
     return;
   }
   const item = e.target.closest('[data-tc]');
   if (item) selectTextChannel(Number(item.dataset.tc));
 });
+// A DM's disappearing timer (the select sits in the chat's welcome).
+$('voip-chat').addEventListener('change', (e) => {
+  const t = e.target.closest('[data-dm-timer]');
+  if (t) post({ cmd: 'voip.dmTimer', dm: Number(t.dataset.dmTimer), ttl: Number(t.value) || 0 });
+});
+$('voip-dms').addEventListener('click', (e) => {
+  const item = e.target.closest('[data-tc]');
+  if (item) selectTextChannel(Number(item.dataset.tc));
+});
+
+/* The safety code you and someone else compare (see the modal). */
+function openVerify(id) {
+  if (!voipState) return;
+  const m = voipState.members.find((x) => x.id === id);
+  const code = ((voipState.e2e || {}).safety || {})[id];
+  $('voip-verify-who').textContent = m ? `Your safety code with ${m.name}:` : 'Your safety code:';
+  $('voip-verify-code').textContent = code || 'Still making your keys with them. Try again in a moment.';
+  hide($('voip-verify-modal'), false);
+}
 
 // Voice channel sidebar clicks
 $('voip-vchannels').addEventListener('click', (e) => {
@@ -2112,10 +2228,11 @@ $('voip-tc-form').addEventListener('submit', (e) => {
   const name = $('voip-tc-name').value.trim();
   const topic = $('voip-tc-topic').value.trim();
   if (!name) return;
+  const ttl = Number($('voip-tc-ttl').value) || 0;
   if (voipTcMode.action === 'edit') {
-    post({ cmd: 'voip.tchannels', action: 'edit', channel: voipTcMode.id, name, topic });
+    post({ cmd: 'voip.tchannels', action: 'edit', channel: voipTcMode.id, name, topic, ttl });
   } else {
-    post({ cmd: 'voip.tchannels', action: 'add', name, topic });
+    post({ cmd: 'voip.tchannels', action: 'add', name, topic, ttl });
   }
   hide($('voip-tc-modal'), true);
 });
@@ -2218,7 +2335,7 @@ $('voip-chatform').addEventListener('submit', (e) => {
   e.preventDefault();
   const text = $('voip-text').value.trim();
   if (!text) return;
-  post({ cmd: 'voip.chat', channel: activeTextChannel, text, replyTo: voipReplyTo ? voipReplyTo.id : null });
+  post({ cmd: 'voip.chat', ...convTarget(), text, replyTo: voipReplyTo ? voipReplyTo.id : null });
   $('voip-text').value = '';
   clearReply();
 });
@@ -2227,14 +2344,14 @@ $('voip-text').addEventListener('input', () => {
   const now = Date.now();
   if ($('voip-text').value.trim() && now - voipLastTypingSent > 2000) {
     voipLastTypingSent = now;
-    post({ cmd: 'voip.typing', channel: activeTextChannel });
+    post({ cmd: 'voip.typing', ...convTarget() });
   }
 });
 
 $('voip-reply-cancel').addEventListener('click', clearReply);
 
 function onVoipTyping(msg) {
-  const ch = msg.channel || 1;
+  const ch = msg.dm != null ? -msg.dm : (msg.channel || 1);
   voipTyping.set(`${ch}:${msg.id}`, { channel: ch, name: msg.name || 'Someone', until: Date.now() + 4500 });
   renderTyping();
 }
@@ -2288,20 +2405,23 @@ $('voip-chat').addEventListener('click', (e) => {
   const edCh = e.target.closest('[data-tc-edit]');
   if (edCh && voipState) {
     const c = textChannels(voipState).find((x) => x.id === Number(edCh.dataset.tcEdit));
-    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic });
+    if (c) openTcModal({ action: 'edit', id: c.id, name: c.name, topic: c.topic, ttl: c.ttl });
     return;
   }
+
+  const ver = e.target.closest('[data-verify]');
+  if (ver) return openVerify(Number(ver.dataset.verify));
 
   const jmp = e.target.closest('[data-jump-msg]');
   if (jmp) return jumpToMessage(Number(jmp.dataset.jumpMsg));
 
   const rx = e.target.closest('[data-react-id]');
-  if (rx) return post({ cmd: 'voip.react', channel: activeTextChannel, id: Number(rx.dataset.reactId), emoji: rx.dataset.reactEmoji });
+  if (rx) return post({ cmd: 'voip.react', ...convTarget(), id: Number(rx.dataset.reactId), emoji: rx.dataset.reactEmoji });
 
   const rxPick = e.target.closest('[data-react-pick]');
   if (rxPick) {
     e.stopPropagation();
-    return openEmojiPop(rxPick, { kind: 'react', channel: activeTextChannel, id: Number(rxPick.dataset.reactPick) });
+    return openEmojiPop(rxPick, { kind: 'react', conv: activeTextChannel, id: Number(rxPick.dataset.reactPick) });
   }
 
   const rep = e.target.closest('[data-msg-reply]');
@@ -2312,7 +2432,7 @@ $('voip-chat').addEventListener('click', (e) => {
   }
 
   const pin = e.target.closest('[data-msg-pin]');
-  if (pin) return post({ cmd: 'voip.pin', channel: activeTextChannel, id: Number(pin.dataset.msgPin), pin: pin.dataset.pinned !== '1' });
+  if (pin) return post({ cmd: 'voip.pin', ...convTarget(), id: Number(pin.dataset.msgPin), pin: pin.dataset.pinned !== '1' });
 
   const edit = e.target.closest('[data-msg-edit]');
   if (edit) {
@@ -2322,7 +2442,7 @@ $('voip-chat').addEventListener('click', (e) => {
   }
 
   const del = e.target.closest('[data-msg-del]');
-  if (del) return post({ cmd: 'voip.delete', channel: activeTextChannel, id: Number(del.dataset.msgDel) });
+  if (del) return post({ cmd: 'voip.delete', ...convTarget(), id: Number(del.dataset.msgDel) });
 
   if (e.target.closest('[data-edit-cancel]')) {
     voipEditingId = null;
@@ -2333,7 +2453,7 @@ $('voip-chat').addEventListener('click', (e) => {
   if (save) {
     const form = save.closest('[data-edit-form]');
     const val = form ? form.querySelector('.dc-edit-input').value.trim() : '';
-    post({ cmd: 'voip.edit', channel: activeTextChannel, id: Number(save.dataset.editSave), text: val });
+    post({ cmd: 'voip.edit', ...convTarget(), id: Number(save.dataset.editSave), text: val });
     voipEditingId = null;
     if (voipState) renderMessages(voipState, activeChannelObj(voipState));
   }
@@ -2345,7 +2465,7 @@ $('voip-chat').addEventListener('submit', (e) => {
   e.preventDefault();
   const id = Number(form.dataset.editForm);
   const val = form.querySelector('.dc-edit-input').value.trim();
-  post({ cmd: 'voip.edit', channel: activeTextChannel, id, text: val });
+  post({ cmd: 'voip.edit', ...convTarget(), id, text: val });
   voipEditingId = null;
   if (voipState) renderMessages(voipState, activeChannelObj(voipState));
 });
@@ -2362,7 +2482,7 @@ $('voip-chat').addEventListener('keydown', (e) => {
 function renderPinsPopover() {
   if (!voipState) return;
   const ch = activeChannelObj(voipState);
-  const pins = voipState.chat.filter((m) => (m.channel || 1) === ch.id && m.pinned).reverse();
+  const pins = voipState.chat.filter((m) => convOf(m) === ch.id && m.pinned).reverse();
   setHtml($('voip-pins-list'), pins.length ? pins.map((m) => `
     <div class="dc-pin-card">
       <div class="dc-pin-head">
@@ -2394,7 +2514,7 @@ $('voip-pins-list').addEventListener('click', (e) => {
   const j = e.target.closest('[data-pin-jump]');
   if (j) { hide($('voip-pins-pop'), true); return jumpToMessage(Number(j.dataset.pinJump)); }
   const u = e.target.closest('[data-pin-unpin]');
-  if (u) post({ cmd: 'voip.pin', channel: activeTextChannel, id: Number(u.dataset.pinUnpin), pin: false });
+  if (u) post({ cmd: 'voip.pin', ...convTarget(), id: Number(u.dataset.pinUnpin), pin: false });
 });
 
 /* ---- Emoji Picker Popover ---- */
@@ -2432,7 +2552,7 @@ $('voip-emoji-grid').addEventListener('click', (e) => {
     inp.focus();
     inp.setSelectionRange(pos + em.length, pos + em.length);
   } else if (voipEmojiTarget.kind === 'react') {
-    post({ cmd: 'voip.react', channel: voipEmojiTarget.channel, id: voipEmojiTarget.id, emoji: em });
+    post({ cmd: 'voip.react', ...convTarget(voipEmojiTarget.conv), id: voipEmojiTarget.id, emoji: em });
   }
   hide($('voip-emoji-pop'), true);
 });
@@ -2511,12 +2631,13 @@ function renderSearchResults() {
   $('voip-search-count').textContent = `${hits.length} Result${hits.length === 1 ? '' : 's'}`;
   const hiRe = new RegExp(`(${esc(voipSearchQuery.trim()).replace(/[.*+?^${}()|[\]\\]/g, '\\$&')})`, 'gi');
   setHtml($('voip-search-results'), hits.length ? hits.map((m) => {
-    const chName = chMap.get(m.channel || 1) || 'general';
+    const dmWith = m.dm != null ? ((voipState.members.find((x) => x.id === m.dm) || {}).name || 'DM') : null;
+    const chName = dmWith ? `@${dmWith}` : `#${chMap.get(m.channel || 1) || 'general'}`;
     const raw = m.text || (m.file ? `Attachment: ${m.file.name}` : '');
     const snippet = esc(raw).replace(hiRe, '<mark>$1</mark>');
     return `
-      <button type="button" class="dc-search-item" data-srch-msg="${m.id}" data-srch-ch="${m.channel || 1}">
-        <span class="dc-search-meta"><b>${esc(m.name)}</b><span>#${esc(chName)}</span><span>${time(m.ts)}</span></span>
+      <button type="button" class="dc-search-item" data-srch-msg="${m.id}" data-srch-ch="${convOf(m)}">
+        <span class="dc-search-meta"><b>${esc(m.name)}</b><span>${esc(chName)}</span><span>${time(m.ts)}</span></span>
         <span class="dc-search-text">${snippet}</span>
       </button>`;
   }).join('') : '<div class="empty small">No matching messages found.</div>');
@@ -2623,6 +2744,8 @@ $('ring-join').addEventListener('click', () => {
 });
 $('ring-dismiss').addEventListener('click', () => hide($('ring-toast'), true));
 document.getElementById('page-voip').addEventListener('click', (e) => {
+  const d = e.target.closest('[data-dm-open]');
+  if (d) { openDm(Number(d.dataset.dmOpen)); return; }
   const r = e.target.closest('[data-ring]');
   if (!r) return;
   post({ cmd: 'voip.ring', id: Number(r.dataset.ring) });
@@ -2809,7 +2932,7 @@ function attachmentHtml(f, v, from) {
 }
 
 $('voip-attach').addEventListener('click', () => {
-  post({ cmd: 'voip.attach', channel: activeTextChannel, text: $('voip-text').value.trim(), replyTo: voipReplyTo ? voipReplyTo.id : null });
+  post({ cmd: 'voip.attach', ...convTarget(), text: $('voip-text').value.trim(), replyTo: voipReplyTo ? voipReplyTo.id : null });
 });
 
 /* -------------------------------------------------------- screen share */
@@ -3635,9 +3758,12 @@ function openMenu(m, x, y) {
   const parts = [`<div class="ctx-title"><span class="avatar" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>${esc(m.name)}</div>`];
   if (!you) {
     parts.push(`
+      <button class="ctx-item" data-dm="${m.id}">Message</button>
+      <button class="ctx-item" data-verify-ctx="${m.id}">Safety code</button>
+      <div class="ctx-sep"></div>
       <div class="ctx-sec">
         <div class="ctx-label"><span>User volume</span><span id="ctx-vol-val">${Math.round(s.vol * 100)}%</span></div>
-        <input type="range" class="ctx-range" id="ctx-vol" min="0" max="200" step="5" value="${Math.round(s.vol * 100)}">
+        <input type="range" class="ctx-range" id="ctx-vol" min="0" max="400" step="5" value="${Math.round(s.vol * 100)}">
       </div>
       <label class="ctx-item"><input type="checkbox" id="ctx-mute" ${s.muted ? 'checked' : ''}> Mute for me</label>`);
   } else {
@@ -3677,6 +3803,10 @@ function openMenu(m, x, y) {
 }
 
 menu.addEventListener('click', (e) => {
+  const dm = e.target.closest('[data-dm]');
+  if (dm) { closeMenu(); openDm(Number(dm.dataset.dm)); return; }
+  const vf = e.target.closest('[data-verify-ctx]');
+  if (vf) { closeMenu(); openVerify(Number(vf.dataset.verifyCtx)); return; }
   const mv = e.target.closest('[data-move]');
   if (mv) {
     post({ cmd: 'voip.channels', action: 'move', id: Number(menu.dataset.member), channel: Number(mv.dataset.move) });
@@ -4011,10 +4141,13 @@ window.onHost = (msg) => {
       show($('mounts-badge'), mountsLive);
       const hub = msg.hub || HUB_OFF;
       show($('hub-badge'), hub.st === 'live' || hub.invites.length > 0);
-      // In a room and a hub: one press sends the room to everyone in it.
+      // In a room and a hub: "Show in hub" keeps the room listed for everyone in it.
       const canHubInvite = hub.st === 'live' && msg.voip.st === 'live' && msg.voip.code;
+      const voipShown = (hub.showInHub || []).includes('voip');
       hide($('voip-invite-hub'), !canHubInvite);
       hide($('voip-dd-hub'), !canHubInvite);
+      $('voip-show-hub').checked = voipShown;
+      $('voip-dd-hub').textContent = `Show in Hub: ${voipShown ? 'On' : 'Off'}`;
       document.documentElement.classList.toggle('live', filesLive || portsLive || voipLiveNow || mountsLive || hub.st === 'live');
       break;
     }
@@ -4260,13 +4393,19 @@ function demo(msg) {
   switch (msg.cmd) {
     case 'voip.selectTextChannel':
       v.activeTextChannel = msg.channel || 1;
+      v.activeDm = msg.dm || null;
       return;
+    case 'voip.dmTimer':
+      v.dmTimers = { ...(v.dmTimers || {}), [msg.dm]: msg.ttl };
+      break;
     case 'voip.chat': {
       const ch = msg.channel || 1;
       const ref = msg.replyTo ? v.chat.find((m) => m.id === msg.replyTo) : null;
+      const ttl = msg.dm ? (v.dmTimers || {})[msg.dm] : (v.textChannels.find((c) => c.id === ch) || {}).ttl;
       v.chat.push({
         id: demoNextMsgId++,
-        channel: ch,
+        ...(msg.dm ? { dm: msg.dm } : { channel: ch }),
+        expires: ttl ? ts + ttl : undefined,
         from: v.me,
         name: v.name,
         text: msg.text,
@@ -4312,7 +4451,7 @@ function demo(msg) {
         activeTextChannel = id;
       } else if (msg.action === 'edit') {
         const c = v.textChannels.find((x) => x.id === msg.channel);
-        if (c) { c.name = clean(msg.name); c.topic = (msg.topic || '').trim(); }
+        if (c) { c.name = clean(msg.name); c.topic = (msg.topic || '').trim(); if (msg.ttl != null) c.ttl = msg.ttl; }
       } else if (msg.action === 'remove' && msg.channel !== 1) {
         v.textChannels = v.textChannels.filter((x) => x.id !== msg.channel);
         v.chat = v.chat.filter((m) => (m.channel || 1) !== msg.channel);
@@ -4426,7 +4565,8 @@ if (window.ipc) {
       link: { path: 'direct', rtt: 19, checkedAgo: 4 },
       mediaLink: { path: 'direct', rtt: 18, checkedAgo: 4 },
       gen: 1, isHost: true, roomNotice: '', sharing: null, watching: [],
-      activeTextChannel: 1,
+      activeTextChannel: 1, activeDm: null, timers: [0, 30, 300, 3600, 86400, 604800], dmTimers: { 2: 3600 },
+      e2e: { paired: [2, 3, 4, 5], safety: { 2: '12345 67890 13579 24680 11223 34455 66778 89900 10293 84756 56473 82910', 3: '55555 11111 22222 33333 44444 66666 77777 88888 99999 00000 12121 34343' } },
       uploads: [{ tid: 4, name: 'clip.mp4', sent: 31457280, size: 52428800, error: null }],
       downloads: { 7: { st: 'downloading', got: 5242880, size: 12582912, error: '' } },
       previews: [], gains: { 3: 0.6 },
@@ -4440,7 +4580,7 @@ if (window.ipc) {
       textChannels: [
         { id: 1, name: 'general', topic: 'Hangout chat & file drops over TailCat TCP' },
         { id: 2, name: 'minecraft', topic: 'SMP coords, seeds & modpacks' },
-        { id: 3, name: 'temp', topic: '' },
+        { id: 3, name: 'temp', topic: '', ttl: 300 },
         { id: 4, name: 'a', topic: '' },
       ],
       channels: [{ id: 1, name: 'General' }, { id: 5, name: 'Raid team' }], channel: 1, shareVolume: {}, shareMuted: [],
@@ -4451,13 +4591,15 @@ if (window.ipc) {
         { id: 4, channel: 1, from: 1, name: 'Sam', text: 'Ping me once you load in, I pinned the pack above 📌', ts: nowSec - 280, reactions: {}, pinned: false, edited: true },
         { id: 5, channel: 1, system: true, text: 'Alex Rivera started sharing their screen', ts: nowSec - 210 },
         { id: 6, channel: 2, from: 4, name: 'Priya', text: 'Nether portal hub is at `X: -240, Z: 180` — bring *fire resistance*!', ts: nowSec - 190, reactions: { '🫡': [1, 2] }, pinned: true, edited: false },
+        { id: 7, dm: 2, from: 2, name: 'Alex Rivera', text: 'psst, want the seed? only telling you 🤫', ts: nowSec - 150, expires: nowSec + 3450, reactions: {}, pinned: false, edited: false },
+        { id: 8, channel: 1, from: 3, name: 'Jo', text: '', locked: true, ts: nowSec - 100, reactions: {}, pinned: false, edited: false },
       ],
       log: ['# [TCP] TailCat TCP tunnel listening on 127.0.0.1:50211', '# [UDP] TailCat UDP media tunnel ready on 127.0.0.1:50212'],
     },
     hostError: '', joinError: '',
     hub: {
       st: 'live', mode: 'host', error: '', notice: '', name: 'Minecraft Hub', code: `kitty:hub:24818:${addr}`, me: 1,
-      id: 'a1', kind: 'saved', expiresIn: 6 * 86400 + 5 * 3600, savedHere: true, canSave: false, making: null, openToHub: true,
+      id: 'a1', kind: 'saved', expiresIn: 6 * 86400 + 5 * 3600, savedHere: true, canSave: false, making: null, showInHub: ['voip'],
       offers: [{ from: 2, oid: 'host:3', kind: 'game', code: '', name: 'Priya', title: 'Minecraft: Java Edition · port 25565' }],
       saved: [
         { id: 'a1', name: 'Minecraft Hub', expiresIn: 6 * 86400 + 5 * 3600, people: 3, here: true, scan: null, updatedAgo: 7200 },

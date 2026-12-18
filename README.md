@@ -98,11 +98,15 @@ each thing.
   themselves, keys and all.
 - *Invite*: whatever you have open (a voice room, a file share, ports, a game
   server, a shared folder) is listed with **Invite everyone**; tick people
-  under **Send to** to invite only them. In a voice room, **Invite hub** next
-  to its code does the same. Port invites carry the port numbers, so friends
+  under **Send to** to invite only them. Port invites carry the port numbers, so friends
   join with one press.
-- **Open to hub**: everything you open shows up for everyone in the hub,
-  under **Open in the hub**, while it's open, to join with one press.
+- **Show in hub**: a switch next to each thing in the Invite list (and in a
+  voice room's invite box and menu), one for each kind: rooms, file shares,
+  ports, game servers and folders. While it's on, whatever of that kind you
+  have open shows up for everyone in the hub, under **Open in the hub**, to
+  join with one press, including people who join the hub later: nobody needs
+  inviting again. It goes away when you close the thing. Portside remembers
+  the switches.
 - Rooms, file shares, ports, game servers and folders shared through a hub
   still get new keys every time; only the hub itself can be saved.
 - *Invites* you get show up in the Hub tab (under Saved hubs), and in the
@@ -187,8 +191,29 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   64 kbit/s (what Discord uses), with an 80 Hz high-pass and packet-loss
   concealment.
 - When the host ends the room, everyone sees it closed.
-- Everyone in a room needs Portside with the split TCP/UDP VOIP protocol
-  (protocol v5); older versions are told to update.
+- **End-to-end encrypted**: everything said in a room (chat, files, photos,
+  voice, screen video and sound, stream thumbnails and labels) is sealed by
+  the person who sends it and opened only by the people in the room. The
+  host's PC passes it along without being able to read, hear or watch it.
+  Keys are agreed between each pair of people with a post-quantum hybrid
+  handshake (X25519 plus ML-KEM-768, like TailCat's `--hybrid`), and the
+  room and voice keys are only ever sent sealed with those. The room key
+  changes when someone leaves; the voice key changes whenever anyone joins or
+  leaves your voice channel. Rooms look and work the same: channels, voice
+  channels and hopping between them are unchanged. What the host still sees
+  is what it needs to run the room: names, channel names, who is in which
+  voice channel and when they talk, reactions and pins, and that a file was
+  sent (its type and roughly its size, not its name or contents).
+- **Direct messages**: right-click someone (or press 💬 beside them) and
+  **Message**. Only the two of you can read a DM. **Safety code** shows 60
+  digits you can compare with theirs (out loud in voice, say): if they match,
+  nobody is in the middle. The code is new each time either of you joins.
+- **Disappearing messages**: the host can set a timer on a text channel
+  (30 seconds, 5 minutes, 1 hour, 1 day or 1 week), and either person can set
+  one on a DM. New messages, and their files, are then deleted for everyone
+  when the time is up; each shows ⏱ and how long it has left.
+- Everyone in a room needs Portside 0.20.6 or later (room protocol v6, for
+  end-to-end encryption); older versions are told to update.
 - **Share screen**: pick a whole **screen** or one **window** (a game, a
   browser...). A window keeps streaming when other windows cover it; when it's
   minimized, Windows and macOS stop drawing it, so viewers keep the last
@@ -223,7 +248,8 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
 - **Attach files** in chat with the **+** button, or drop them on the room,
   sent over the official TailCat TCP tunnel. Only **photos** (PNG, JPEG, GIF,
   WebP, BMP, AVIF, ICO) and **videos** (MP4, MOV, WebM, OGV) up to 250 MB go to
-  the host, which keeps them in memory (up to 1 GB per room), never on disk.
+  the host, which keeps them in memory (up to 1 GB per room), never on disk,
+  and only ever sealed: the host can't open them.
   Photos up to 25 MB show in chat straight away; bigger photos have **Show**,
   and videos have **Play** to watch them right in chat. Either way they're
   fetched into memory only. Every other file, and any photo or video over
@@ -232,7 +258,7 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   sender has to stay in the room). Downloading to your Downloads folder is the
   only time a file is written to disk. Attachments live only as long as the
   room.
-- **Right-click someone** for their volume (0–200%) and **Mute for me**. These
+- **Right-click someone** for their volume (0–400%) and **Mute for me**. These
   only change what you hear, and are remembered by name.
 - The **host** can also add/edit/remove text and voice channels, rename the
   room, **Mute for everyone** (their voice stops reaching anyone, they're told,
@@ -503,7 +529,8 @@ runtime into a `WebView2\` folder beside the exe.
   beside X25519, the official TailCat's `--hybrid`), so traffic recorded
   today stays private even from a future quantum computer; joining a code
   without it is refused with a note to ask for a new one. TailCat relays only
-  ever see ciphertext. Portside's own servers listen only on `127.0.0.1`
+  ever see ciphertext. On top of that, rooms are end-to-end encrypted between
+  their members (see VOIP above), so not even the host's PC can read them. Portside's own servers listen only on `127.0.0.1`
   (and `::1`, at the same port, since TailCat tries that first: no other
   program can sit there and get your friends' connections). The exceptions
   are *Share with my network* on a joined port, which lets devices on your

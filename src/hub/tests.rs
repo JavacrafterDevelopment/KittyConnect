@@ -378,7 +378,7 @@ fn a_temporary_hub_keeps_no_book() {
     assert!(hub.state.lock().unwrap().book.is_empty());
 }
 
-/// "Open to hub": what each person has open, shown to everyone, gone
+/// "Show in hub": what each person has open, shown to everyone, gone
 /// when it closes or they leave.
 #[test]
 fn whats_open_is_shown_until_it_closes() {
