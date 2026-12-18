@@ -737,11 +737,24 @@ function histNoteHtml(v, chObj) {
   if (!r) return '';
   const where = r.hubName ? `Saved room in ${esc(r.hubName)}.` : 'A saved room.';
   let text;
-  if (!r.inHub) text = `${where} You haven't saved its hub on this PC, so it isn't kept here.`;
+  if (!r.inHub) text = `${where} You haven't saved its hub, so nothing is kept on this PC. People here who have the hub keep what you write, as a guest. Save the hub in the Hub tab to keep it yourself.`;
   else if (!r.open) text = `${where} Not kept on this PC. <button type="button" class="dc-link-btn" data-hist-keep="1">Keep it</button>`;
   else if (chObj.ttl) text = `${where} Disappearing messages are on in this channel, so nothing here is saved.`;
   else text = `${where} Kept on this PC, encrypted with your password, for as long as the hub lasts${r.expiresIn != null ? ` (${timeLeft(r.expiresIn)})` : ''}. Files, photos and videos aren't saved.`;
-  return `<p class="dc-e2e-note hist-note">💾 ${text}</p>`;
+  // Whose messages aren't being kept (yet), so it's never silent.
+  const sv = v.saving || {};
+  const names = (l) => l.map(esc).join(', ');
+  const notes = [];
+  if ((sv.quiet || []).length) {
+    notes.push(`${names(sv.quiet)} ${sv.quiet.length === 1 ? 'isn\'t' : 'aren\'t'} in this hub: their messages are kept here as a guest's, but not on ${sv.quiet.length === 1 ? 'their own PC' : 'their own PCs'}.`);
+  }
+  if ((sv.untrusted || []).length) {
+    notes.push(`Waiting for ${names(sv.untrusted)}'s key from the hub's address book: their messages are held and kept once it arrives.`);
+  } else if (sv.waiting) {
+    notes.push(`${sv.waiting} message${sv.waiting === 1 ? '' : 's'} waiting to be kept.`);
+  }
+  const extra = notes.map((n) => `<p class="dc-e2e-note hist-note">⚠️ ${n}</p>`).join('');
+  return `<p class="dc-e2e-note hist-note">💾 ${text}</p>${extra}`;
 }
 
 /* The saved rooms on this PC, on the VOIP page: Open, or Remove. */
@@ -909,11 +922,10 @@ document.addEventListener('click', async (e) => {
   }
 });
 
-function histRowsHtml(v, hist) {
-  let prev = null;
-  return hist.map((m) => {
-    const grouped = !!(prev && prev.author === m.author && !m.replyUid && (m.ts - prev.ts) < 300);
-    prev = m;
+/* One saved message (from this PC's copy of a saved room), shown like any
+   other: name and avatar, or grouped under the one before. */
+function histRow(v, m, grouped) {
+  {
     const reply = m.replyUid ? `
       <div class="dc-reply-ref">
         <span class="dc-reply-author">@${esc(m.replyAuthor || 'Someone')}</span>
@@ -929,12 +941,13 @@ function histRowsHtml(v, hist) {
           : `<span class="avatar dc-msg-av" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
              <div class="dc-msg-head">
                <span class="dc-msg-name" style="--h:${hue(m.name)}">${esc(m.name)}</span>
+               ${m.guest ? '<span class="dc-msg-host" title="Not in the hub: kept by the hub members who saw it">Guest</span>' : ''}
                <span class="dc-msg-time">${fullTime(m.ts)}</span>
                ${m.pinned ? '<span class="dc-msg-pin" title="Pinned message">📌</span>' : ''}
              </div>`}
         ${body}${gone}
       </div>`;
-  }).join('');
+  }
 }
 
 document.addEventListener('click', (e) => {
@@ -2074,12 +2087,20 @@ function renderMessages(v, chObj) {
       ${timerNote}
       ${editChBtn}
     </div>
-    ${msgs.length || hist.length ? '<div class="dc-welcome-rule"></div>' : ''}
-    ${hist.length ? `${histRowsHtml(v, hist)}<div class="hist-divider"><span>${msgs.length ? 'Saved history above · this session below' : 'Saved history'}</span></div>` : ''}`;
+    ${msgs.length || hist.length ? '<div class="dc-welcome-rule"></div>' : ''}`;
 
   const memberById = new Map(v.members.map((m) => [m.id, m]));
   let prev = null;
-  const rows = msgs.map((m) => {
+  // Saved messages and this session's in one timeline, by time (each shows
+  // in the reader's own time zone; they're kept in UTC).
+  const timeline = hist.concat(msgs).map((m, i) => [m, i]).sort((a, b) => (a[0].ts - b[0].ts) || (a[1] - b[1])).map((x) => x[0]);
+  const sameAuthor = (a, b) => (a.hist || b.hist ? a.name === b.name : a.from === b.from);
+  const rows = timeline.map((m) => {
+    if (m.hist) {
+      const g = !!(prev && !prev.system && sameAuthor(prev, m) && !m.replyUid && (m.ts - prev.ts) < 300);
+      prev = m;
+      return histRow(v, m, g);
+    }
     if (m.system) {
       prev = null;
       return `
@@ -2089,7 +2110,7 @@ function renderMessages(v, chObj) {
           <span class="dc-msg-time">${time(m.ts)}</span>
         </div>`;
     }
-    const grouped = !!(prev && !prev.system && prev.from === m.from && !m.replyTo && (m.ts - prev.ts) < 300);
+    const grouped = !!(prev && !prev.system && sameAuthor(prev, m) && !m.replyTo && (m.ts - prev.ts) < 300);
     prev = m;
     const author = memberById.get(m.from);
     const isHostAuthor = author && author.host;

@@ -34,6 +34,9 @@ pub const QUIET_MAX: Duration = Duration::from_secs(600);
 /// How long someone new to the room shows as "Connecting" before it says
 /// they're having trouble.
 pub const CONNECTING_SLOW: Duration = Duration::from_secs(45);
+/// Someone in a saved room who hasn't said a saved-room hello by now hasn't
+/// saved its hub.
+pub const QUIET_HELLO: Duration = Duration::from_secs(20);
 /// People who left a temporary room, remembered while it's open.
 const MAX_OFFLINE: usize = 64;
 
@@ -708,6 +711,31 @@ impl Voip {
         };
         json!({ "finding": finding, "moving": moving, "connecting": connecting, "offline": offline })
     }
+
+    /// In a saved room we keep: people whose messages aren't kept here
+    /// (yet). `untrusted`: their key isn't in our copy of the hub's address
+    /// book yet (their messages are held until it comes). `quiet`: no
+    /// saved-room hello from them after [`QUIET_HELLO`], so they haven't
+    /// saved the hub (or are on an older Portside), and nobody keeps what
+    /// they write. `waiting`: messages held for a key.
+    pub(super) fn saving_json(&self) -> Value {
+        if !self.hist.keeping() || !self.is_live() {
+            return Value::Null;
+        }
+        let name = |id: u16| self.members.iter().find(|m| m["id"] == id).and_then(|m| m["name"].as_str()).map(str::to_string);
+        let untrusted: Vec<String> = self.hist.untrusted().into_iter().filter_map(name).collect();
+        let paired = |id: u16| self.conn.as_ref().is_some_and(|c| c.sealing.crypt.paired(id));
+        let quiet: Vec<String> = self
+            .members
+            .iter()
+            .filter_map(|m| m["id"].as_u64().map(|i| i as u16))
+            .filter(|id| *id != self.me && paired(*id) && !self.hist.has_said_hello(*id))
+            .filter(|id| self.mv.first_seen.get(id).is_some_and(|t| t.elapsed() >= QUIET_HELLO))
+            .filter_map(name)
+            .collect();
+        json!({ "waiting": self.hist.waiting(), "untrusted": untrusted, "quiet": quiet })
+    }
+
 }
 
 #[cfg(test)]
@@ -800,4 +828,5 @@ mod tests {
         assert!(plan.1.is_none());
         assert!(plan.2, "member 3 is next eligible host");
     }
+
 }

@@ -2172,6 +2172,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    /// The 0.21.0 bug: Ann's copy of the hub's address book has Dee, but
+    /// not Dee's signing key (they were never in the hub together since),
+    /// so what Dee wrote was never kept. Now Dee's message is held, comes
+    /// along when Ann moves to another copy of the room, and is kept once
+    /// Dee's key reaches Ann in the room itself (from Dee's own hello, and
+    /// from Bo, who Ann trusts). Cy, who isn't in the hub, never gets in.
+    #[test]
+    fn a_saved_room_keeps_everyones_messages_through_a_move_without_the_hub_open() {
+        use super::super::hist::{Hist, HubCtx, RoomRef};
+        use crate::hubstore::{self, Entry};
+        use crate::roomhist::{self, Identity, SavedRoom, Store};
+
+        let base = std::env::temp_dir().join(format!("kc-hist-move-{}", roomhist::new_uid()));
+        let hub = hubstore::new_id();
+        let general = roomhist::new_uid();
+        let dir = |who: &str| {
+            let d = base.join(who).join("hub");
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (ann_dir, bo_dir, cy_dir, dee_dir) = (dir("ann"), dir("bo"), dir("cy"), dir("dee"));
+        let key = |d: &std::path::Path| Identity::load_or_make(d).unwrap().public();
+        let (ann_key, bo_key, cy_key, dee_key) = (key(&ann_dir), key(&bo_dir), key(&cy_dir), key(&dee_dir));
+        let code = |n: u8| crate::code::hub(21000 + n as u16, &hubstore::test_addr(n, true));
+        let entry = |name: &str, n: u8, sign: &str| Entry { name: name.into(), code: code(n), at: 100, v: 1, sign: sign.into(), ..Entry::default() };
+        let full = vec![entry("Ann", 1, &ann_key), entry("Bo", 2, &bo_key), entry("Dee", 4, &dee_key)];
+        // Ann's copy: Dee is in it, but without a key.
+        let ann_book = vec![entry("Ann", 1, &ann_key), entry("Bo", 2, &bo_key), entry("Dee", 4, "")];
+        let ctx = |d: &std::path::Path, book: Vec<Entry>, me: u8| HubCtx {
+            hub: hub.clone(),
+            name: "Friends".into(),
+            expires: u64::MAX,
+            keys: book.iter().filter(|e| !e.sign.is_empty()).map(|e| (e.sign.clone(), e.name.clone())).collect(),
+            dir: Some(d.to_path_buf()),
+            book,
+            my_code: code(me),
+            ..Default::default()
+        };
+        let mut cy_book = full.clone();
+        cy_book.push(entry("Cy", 3, &cy_key));
+        let mut ctxs = vec![ctx(&ann_dir, ann_book, 1), ctx(&bo_dir, full.clone(), 2), ctx(&dee_dir, full.clone(), 4), ctx(&cy_dir, cy_book, 3)];
+        let saved = SavedRoom {
+            id: roomhist::new_uid(),
+            hub: hub.clone(),
+            name: "Game night".into(),
+            owner: ann_key.clone(),
+            chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            ..Default::default()
+        };
+        let mut hists: Vec<Hist> = ["ann", "bo", "dee", "cy"]
+            .iter()
+            .zip(ctxs.iter())
+            .map(|(who, c)| {
+                let mut h = Hist::with_store(Store::at(base.join(who).join("voip")));
+                h.set_hubs(vec![c.clone()]);
+                let o = h.store.create(saved.clone(), &format!("{who}'s password")).unwrap();
+                h.on_opened(o);
+                h
+            })
+            .collect();
+        let enter = |h: &mut Hist, m: &Member| {
+            let tcs = m.welcome["textChannels"].as_array().unwrap().clone();
+            let vcs = m.welcome["channels"].as_array().unwrap().clone();
+            h.on_room(RoomRef::from_json(&m.welcome["saved"]), "Game night", &tcs, &vcs);
+        };
+        // What the app does every second: address book entries passed on in
+        // the room go into the hub's saved copy, and back to history.
+        fn learn(h: &mut Hist, c: &mut HubCtx) {
+            for (_, b, g) in h.take_books() {
+                hubstore::merge(&mut c.book, &mut c.gone, &b, &g);
+            }
+            c.keys = c.book.iter().filter(|e| !e.sign.is_empty()).map(|e| (e.sign.clone(), e.name.clone())).collect();
+            h.set_hubs(vec![c.clone()]);
+        }
+        fn round(ms: &mut [Member], hs: &mut [Hist], cs: &mut [HubCtx]) {
+            let ids: Vec<u16> = ms.iter().map(|m| m.id).collect();
+            for _ in 0..8 {
+                for i in 0..ms.len() {
+                    ms[i].pump(50);
+                    let crypt = ms[i].se.crypt.clone();
+                    for o in hs[i].tick(&crypt, &ids) {
+                        ms[i].send(o);
+                    }
+                    let incoming: Vec<Value> = ms[i].seen.iter().filter(|v| v["t"] == "hist").cloned().collect();
+                    ms[i].seen.retain(|v| v["t"] != "hist");
+                    for v in incoming {
+                        let (out, _) = hs[i].on_hist(v["from"].as_u64().unwrap() as u16, v["b"].as_str().unwrap(), &crypt);
+                        for o in out {
+                            ms[i].send(o);
+                        }
+                    }
+                    learn(&mut hs[i], &mut cs[i]);
+                }
+            }
+        }
+
+        // The first copy: Ann (host), Bo and Dee. Dee says something before
+        // any hellos: Ann can't keep it yet, so it's held.
+        let room = RoomServer::start_saved(&saved, None).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let mut ms = vec![Member::join(addr, "Ann", Some(&room.host_token)), Member::join(addr, "Bo", None), Member::join(addr, "Dee", None)];
+        for i in 0..3 {
+            enter(&mut hists[i], &ms[i]);
+        }
+        pump_all(&mut ms.iter_mut().collect::<Vec<_>>());
+        let h = hists[2].sign_msg(&general, "Dee", "see you at 8", "", None).unwrap();
+        let enc = ms[2].se.seal_chat(Tgt::Channel(1), &json!({ "text": "see you at 8", "h": h })).unwrap();
+        ms[2].send(json!({ "t": "chat", "channel": 1, "enc": enc }));
+        pump_all(&mut ms.iter_mut().collect::<Vec<_>>());
+        let mut got = ms[0].said("see you at 8").expect("Ann reads it live").clone();
+        hists[0].on_chat(&mut got, Some(general.clone()));
+        let view = |h: &Hist| h.view(Some(&general), &std::collections::HashSet::new());
+        assert!(view(&hists[0]).is_empty());
+        assert_eq!(hists[0].waiting(), 1, "held, not thrown away");
+
+        // Ann's copy moves to another one (the host left, say): the held
+        // message comes along.
+        let opened = hists[0].take_opened().unwrap();
+        hists[0].leave_room();
+        drop(ms);
+        drop(room);
+        let room2 = RoomServer::start_saved(&saved, None).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room2.port));
+        let mut ms = vec![
+            Member::join(addr, "Bo", Some(&room2.host_token)),
+            Member::join(addr, "Ann", None),
+            Member::join(addr, "Dee", None),
+            Member::join(addr, "Cy", None),
+        ];
+        hists.swap(0, 1);
+        ctxs.swap(0, 1);
+        hists[1].on_opened(opened);
+        for i in 0..4 {
+            enter(&mut hists[i], &ms[i]);
+        }
+        assert_eq!(hists[1].waiting(), 1, "still held after the move");
+        round(&mut ms, &mut hists, &mut ctxs);
+
+        // Dee's key reached Ann in the room; Dee's message is kept now.
+        assert!(ctxs[1].book.iter().any(|e| e.code == code(4) && e.sign == dee_key));
+        assert!(view(&hists[1]).iter().any(|m| m["text"] == "see you at 8" && m["name"] == "Dee"));
+        assert_eq!(hists[1].waiting(), 0);
+        assert!(hists[1].untrusted().iter().all(|id| *id == ms[3].id), "only Cy is left unchecked");
+        // Cy isn't in the hub: not added to Ann's book by anyone.
+        assert!(!ctxs[1].book.iter().any(|e| e.code == code(3)));
+        // Aiden isn't in the hub (and has no hub at all): what Aiden writes
+        // is kept by Ann and Bo, as a guest's, under the same id, and never
+        // on Aiden's own PC.
+        let mut aiden = Member::join(addr, "Aiden", None);
+        let mut aiden_h = Hist::with_store(Store::at(base.join("aiden").join("voip")));
+        aiden_h.set_hubs(Vec::new());
+        enter(&mut aiden_h, &aiden);
+        let mut everyone: Vec<&mut Member> = ms.iter_mut().collect();
+        everyone.push(&mut aiden);
+        pump_all(&mut everyone);
+        let enc = aiden.se.seal_chat(Tgt::Channel(1), &json!({ "text": "hi, I'm new" })).unwrap();
+        aiden.send(json!({ "t": "chat", "channel": 1, "enc": enc }));
+        let mut everyone: Vec<&mut Member> = ms.iter_mut().collect();
+        everyone.push(&mut aiden);
+        pump_all(&mut everyone);
+        let mut uids = Vec::new();
+        for i in [0, 1] {
+            let mut m = ms[i].said("hi, I'm new").expect("read live").clone();
+            hists[i].on_chat(&mut m, Some(general.clone()));
+            uids.push(m["uid"].as_str().unwrap().to_string());
+            assert!(view(&hists[i]).iter().any(|v| v["text"] == "hi, I'm new" && v["name"] == "Aiden" && v["guest"] == true));
+        }
+        assert_eq!(uids[0], uids[1], "the same id on every copy");
+        let mut m = aiden.said("hi, I'm new").expect("Aiden sees their own").clone();
+        aiden_h.on_chat(&mut m, Some(general.clone()));
+        assert!(aiden_h.store.list().is_empty() && view(&aiden_h).is_empty(), "nothing kept on Aiden's PC");
+        // Bo's and Ann's copies merge without doubling it.
+        round(&mut ms, &mut hists, &mut ctxs);
+        assert_eq!(view(&hists[1]).iter().filter(|v| v["text"] == "hi, I'm new").count(), 1);
+
+        // It's on disk, sealed.
+        hists[1].leave_room();
+        let o = hists[1].store.unlock(&saved.id, "ann's password").unwrap();
+        assert_eq!(o.load().len(), 2);
+        drop(room2);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
     /// Disappearing messages: a channel's timer, set by the host, removes
     /// messages for everyone when it's up; DMs have their own, either can set.
     #[test]

@@ -678,8 +678,22 @@ pub struct Rec {
     /// Pinned or not ("p").
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub p: bool,
+    /// A guest's message ("m", 0.21.1 on): someone in the room who isn't in
+    /// the hub (so has no key of their own) wrote it, and `a` is the hub
+    /// member who kept it, as they saw it. Its id comes from the message
+    /// itself, so everyone who kept it keeps the same one.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub g: bool,
     /// The signature over all of the above and the room's id.
     pub s: String,
+}
+
+/// A guest's message's permanent id: the same for everyone who saw it in
+/// the room (from the room's own number and time for it, and what it said).
+pub fn guest_uid(room: &str, chan: &str, id: u64, ts: u64, name: &str, text: &str) -> String {
+    let (id, ts) = (id.to_string(), ts.to_string());
+    let h = Sha256::digest(canon(b"portside-guest-msg-v1", &[room, chan, &id, &ts, name, text]));
+    h[..16].iter().map(|b| format!("{b:02x}")).collect()
 }
 
 /// The kind of file a message had, from its (real) name.
@@ -706,7 +720,12 @@ impl Rec {
     fn bytes(&self, room: &str) -> Vec<u8> {
         let t = self.t.to_string();
         let p = if self.p { "1" } else { "0" };
-        canon(b"portside-history-rec-v1", &[room, &self.k, &self.u, &self.c, &t, &self.a, &self.n, &self.x, &self.f, &self.r, &self.ra, &self.rt, p])
+        let mut parts = vec![room, &self.k, &self.u, &self.c, &t, &self.a, &self.n, &self.x, &self.f, &self.r, &self.ra, &self.rt, p];
+        // Only guests' messages say so (every other record signs as before).
+        if self.g {
+            parts.push("g");
+        }
+        canon(b"portside-history-rec-v1", &parts)
     }
 
     /// Signs it as `me`, for `room`.
@@ -724,7 +743,7 @@ impl Rec {
     fn well_formed(&self) -> bool {
         let short = |s: &str, max: usize| s.chars().count() <= max && !s.chars().any(|c| c.is_control() && c != '\n');
         let kind_ok = match self.k.as_str() {
-            "m" => is_uid(&self.c) && ["", "photo", "video", "file"].contains(&self.f.as_str()) && (self.r.is_empty() || is_uid(&self.r)),
+            "m" => is_uid(&self.c) && (!self.g || self.r.is_empty()) && ["", "photo", "video", "file"].contains(&self.f.as_str()) && (self.r.is_empty() || is_uid(&self.r)),
             "e" => self.c.is_empty() && self.f.is_empty() && self.r.is_empty(),
             "p" | "d" => self.c.is_empty() && self.x.is_empty() && self.f.is_empty() && self.r.is_empty(),
             _ => false,
@@ -739,6 +758,7 @@ impl Rec {
             && short(&self.ra, MAX_NAME)
             && short(&self.rt, MAX_QUOTE)
             && (self.k == "p" || !self.p)
+            && (self.k == "m" || !self.g)
     }
 
     /// Which day it falls on, for comparing copies.
@@ -818,12 +838,20 @@ impl History {
     pub fn apply(&mut self, r: Rec) -> bool {
         match r.k.as_str() {
             "m" => {
-                if self.msgs.contains_key(&r.u) {
+                if let Some(old) = self.msgs.get_mut(&r.u) {
+                    // A guest's message kept by two people: every copy keeps
+                    // the same one of the two (the smaller signature).
+                    if r.g && old.m.g && r.c == old.m.c && r.x == old.m.x && r.s < old.m.s {
+                        old.m = r;
+                        self.dirty += 1;
+                        return true;
+                    }
                     return false;
                 }
                 if let Some(d) = self.dels.get(&r.u) {
                     // Deleted already, by someone allowed to: it stays gone.
-                    if d.a == r.a || (!self.owner.is_empty() && d.a == self.owner) {
+                    // (A guest's message, by anyone who kept it.)
+                    if d.a == r.a || r.g || (!self.owner.is_empty() && d.a == self.owner) {
                         self.orphans.retain(|o| o.u != r.u);
                         return false;
                     }
@@ -869,7 +897,7 @@ impl History {
             }
             "d" => {
                 if let Some(msg) = self.msgs.get(&r.u) {
-                    if r.a != msg.m.a && (self.owner.is_empty() || r.a != self.owner) {
+                    if r.a != msg.m.a && !msg.m.g && (self.owner.is_empty() || r.a != self.owner) {
                         return false;
                     }
                     self.msgs.remove(&r.u);
@@ -980,7 +1008,8 @@ impl History {
             .map(|m| {
                 let text = m.e.as_ref().map_or(&m.m.x, |e| &e.x);
                 let mut v = json!({
-                    "hist": true, "uid": m.m.u, "ts": m.m.t / 1000, "name": m.m.n, "author": m.m.a,
+                    "hist": true, "uid": m.m.u, "ts": m.m.t / 1000, "name": m.m.n, "author": if m.m.g { format!("guest:{}", m.m.n) } else { m.m.a.clone() },
+                    "guest": m.m.g,
                     "text": text, "edited": m.e.is_some(),
                     "pinned": m.p.as_ref().is_some_and(|p| p.p),
                 });
@@ -996,6 +1025,11 @@ impl History {
                 v
             })
             .collect()
+    }
+
+    /// True if it holds message `uid` and a guest wrote it.
+    pub fn is_guests(&self, uid: &str) -> bool {
+        self.msgs.get(uid).is_some_and(|m| m.m.g)
     }
 
     /// A message it holds: its author and channel.
@@ -1300,6 +1334,31 @@ mod tests {
         assert_eq!(stand_in(file_kind("cat.PNG")), "Old photo no longer available");
         assert_eq!(stand_in(file_kind("clip.mp4")), "Old video no longer available");
         assert_eq!(stand_in(file_kind("notes.txt")), "Old file no longer available");
+    }
+
+    #[test]
+    fn a_guests_message_kept_by_two_people_is_one_message_on_every_copy() {
+        let room = room_id();
+        let chan = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let u = guest_uid(&room, chan, 7, 1_700_000_000, "Aiden", "hi");
+        assert_eq!(u, guest_uid(&room, chan, 7, 1_700_000_000, "Aiden", "hi"));
+        assert!(is_uid(&u) && u != guest_uid(&room, chan, 8, 1_700_000_000, "Aiden", "hi"));
+        let (ann, bo) = (Identity::new_random(), Identity::new_random());
+        let rec = |me: &Identity| Rec { k: "m".into(), u: u.clone(), c: chan.into(), t: 1_700_000_000_000, n: "Aiden".into(), x: "hi".into(), g: true, ..Default::default() }.signed(&room, me);
+        let (a, b) = (rec(&ann), rec(&bo));
+        assert!(a.verify(&room) && b.verify(&room));
+        // Not a guest's any more if someone flips the mark: the signature breaks.
+        assert!(!Rec { g: false, ..a.clone() }.verify(&room));
+        let mut h1 = History::default();
+        h1.apply_all(vec![a.clone(), b.clone()]);
+        let mut h2 = History::default();
+        h2.apply_all(vec![b.clone(), a.clone()]);
+        assert_eq!(h1.len(), 1);
+        assert_eq!(h1.days(), h2.days(), "both copies keep the same one");
+        // Either of them can delete it (the guest deleted it in the room).
+        let del = Rec { k: "d".into(), u: u.clone(), t: 1_700_000_100_000, ..Default::default() }.signed(&room, &bo);
+        h1.apply(del);
+        assert!(h1.is_empty());
     }
 
     #[test]

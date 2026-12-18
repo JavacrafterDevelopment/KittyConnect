@@ -1760,6 +1760,16 @@ impl Voip {
                     "chat.delete" => {
                         let mid = m["id"].as_u64();
                         if let Some(uid) = self.chat.iter().find(|c| c["id"].as_u64() == mid).and_then(|c| c["uid"].as_str()).map(str::to_string) {
+                            // A guest deleted theirs (or the host did): we kept it, so our
+                            // signed delete keeps it gone from everyone's copy too.
+                            if self.hist.is_guests(&uid) {
+                                if let Some(c) = &self.conn {
+                                    let crypt = c.sealing.crypt.clone();
+                                    for o in self.hist.local("d", &uid, false, &crypt) {
+                                        c.send(o);
+                                    }
+                                }
+                            }
                             self.hist.forget(&uid);
                         }
                         self.chat.retain(|c| c["id"].as_u64() != mid);
@@ -2175,6 +2185,8 @@ impl Voip {
             "hist": self.hist.json(),
             // Saved rooms: a search or move under way, who's connecting, who's offline.
             "mv": self.moves_json(),
+            // Saved rooms: whose messages aren't being kept here yet, and why.
+            "saving": self.saving_json(),
             "activeTextChannel": self.active_channel(),
             "activeDm": match self.active { client::Tgt::Dm(d) => json!(d), _ => Value::Null },
             "dmTimers": self.dm_timers.iter().map(|(id, t)| (id.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
