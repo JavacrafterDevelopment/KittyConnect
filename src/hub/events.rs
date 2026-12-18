@@ -48,7 +48,7 @@ impl Hub {
         let old = std::mem::replace(&mut s.code, served.to_string());
         let name = s.book.iter().find(|e| e.code == old).map_or(fallback, |e| e.name.clone());
         let now = hubstore::now();
-        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT }], &[Gone { code: old.clone(), at: now }]);
+        hubstore::merge(&mut s.book, &mut s.gone, &[Entry { name, code: served.to_string(), at: now, v: hubstore::HUB_FORMAT, sign: String::new() }], &[Gone { code: old.clone(), at: now }]);
         let _ = self.store.store(s);
         self.log.push("This hub's code changed to what TailCat serves it at; the old one is gone from its address book.");
         if let Some(c) = &self.conn {
@@ -125,9 +125,16 @@ impl Hub {
                 }
                 self.members = list;
             }
-            HubEvent::Book { book, gone } => {
+            HubEvent::Book { book, gone, keep } => {
                 self.book = book;
                 self.gone = gone;
+                // The hub's history setting: our saved copy keeps the newest.
+                hubstore::merge_keep(&mut self.keep, keep);
+                if let Some(s) = self.saved_id.as_ref().and_then(|id| self.saved.iter_mut().find(|s| s.id == *id)) {
+                    if hubstore::merge_keep(&mut s.keep, keep) {
+                        let _ = self.store.store(s);
+                    }
+                }
                 // Our saved copy catches up: whoever came back after a while
                 // gets everyone added since, and nothing older wins.
                 let new = self.saved_id.clone().and_then(|id| self.learn(&id, &self.book.clone(), &self.gone.clone()));
@@ -150,7 +157,9 @@ impl Hub {
                     .filter(|o| o["from"].as_u64() != Some(self.me))
                     .filter_map(|o| {
                         let (kind, code) = invitation(o["code"].as_str()?)?;
+                        let room = o["room"].as_str().filter(|r| kind == "voip" && crate::roomhist::is_uid(r));
                         Some(json!({
+                            "room": room,
                             "from": o["from"], "oid": clean(o["oid"].as_str()?, 64), "kind": kind, "code": code,
                             "name": clean(o["name"].as_str().unwrap_or("Someone"), crate::peers::MAX_NAME),
                             "title": clean(o["title"].as_str().unwrap_or(""), MAX_TITLE),

@@ -1118,6 +1118,25 @@
     </form>
   </div>
 
+  <!-- Saved room history: set the history password, or unlock with it. -->
+  <div class="modal hide" id="hist-modal" role="dialog" aria-labelledby="hist-title">
+    <form class="modal-card namecard" id="hist-form">
+      <div class="card-head"><h3 id="hist-title">Unlock saved history</h3></div>
+      <p class="set-desc" id="hist-desc"></p>
+      <div class="hist-fields">
+        <input id="hist-pass" class="input" type="password" autocomplete="off" maxlength="200" placeholder="History password">
+        <input id="hist-pass2" class="input hide" type="password" autocomplete="off" maxlength="200" placeholder="Type it again">
+      </div>
+      <p class="err" id="hist-err"></p>
+      <div class="actions">
+        <button type="submit" class="btn primary" id="hist-ok">Unlock</button>
+        <button type="button" class="btn ghost" id="hist-cancel">Cancel</button>
+        <span class="grow"></span>
+        <button type="button" class="btn small ghost" id="hist-forgot">Forgot password?</button>
+      </div>
+    </form>
+  </div>
+
   <!-- Deleting a saved hub: just ours, or for everyone in it now. -->
   <div class="modal hide" id="hub-del-modal" role="dialog" aria-labelledby="hub-del-title">
     <div class="modal-card namecard">

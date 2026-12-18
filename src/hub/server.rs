@@ -40,6 +40,9 @@ pub(super) struct Offer {
     pub(super) kind: &'static str,
     pub(super) code: String,
     pub(super) title: String,
+    /// A saved room's permanent id (empty for anything else), so everyone
+    /// in its hub can click it in their saved rooms and join.
+    pub(super) room: String,
 }
 
 /// A game session someone's game is hosting through Portside (the game
@@ -61,6 +64,8 @@ pub(super) struct State {
     pub(super) next_inv: u64,
     pub(super) book: Vec<Entry>,
     pub(super) gone: Vec<Gone>,
+    /// How long its saved rooms keep their history (newest setting wins).
+    pub(super) keep: Option<hubstore::Keep>,
     pub(super) offers: Vec<Offer>,
     pub(super) sessions: Vec<GameSession>,
 }
@@ -87,7 +92,7 @@ impl State {
     /// The book, with deleted codes both ways: plain (what 0.12.0 reads) and
     /// with their times.
     pub(super) fn book_msg(&self) -> Value {
-        json!({ "op": "book", "book": self.book, "gone": hubstore::gone_codes(&self.gone), "goneAt": self.gone })
+        json!({ "op": "book", "book": self.book, "gone": hubstore::gone_codes(&self.gone), "goneAt": self.gone, "keep": self.keep })
     }
 
     pub(super) fn offers_msg(&self) -> Value {
@@ -96,7 +101,11 @@ impl State {
             .iter()
             .map(|o| {
                 let name = self.members.iter().find(|m| m.id == o.from).map(|m| m.name.as_str()).unwrap_or("Someone");
-                json!({ "from": o.from, "name": name, "oid": o.oid, "kind": o.kind, "code": o.code, "title": o.title })
+                let mut v = json!({ "from": o.from, "name": name, "oid": o.oid, "kind": o.kind, "code": o.code, "title": o.title });
+                if !o.room.is_empty() {
+                    v["room"] = json!(o.room);
+                }
+                v
             })
             .collect();
         json!({ "op": "offers", "list": list })
@@ -173,6 +182,7 @@ impl HubServer {
             next_inv: 1,
             book: Vec::new(),
             gone: Vec::new(),
+            keep: None,
             offers: Vec::new(),
             sessions: Vec::new(),
         }));
@@ -422,7 +432,9 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                         let code = hubstore::clean_code(msg["code"].as_str().unwrap_or_default()).unwrap_or_default();
                         let at = st.stamp(&code);
                         match hubstore::entry(&name, &code, at, hubstore::format_from(&msg)) {
-                            Some(e) => {
+                            Some(mut e) => {
+                                // Their key for signing saved room history (0.20.7 on).
+                                e.sign = hubstore::clean_sign(msg["sign"].as_str().unwrap_or_default());
                                 // Everyone's member list says who could take over.
                                 let new_code = st.members.iter_mut().find(|m| m.id == id).filter(|m| m.code.as_ref() != Some(&e.code)).map(|m| {
                                     m.code = Some(e.code.clone());
@@ -439,7 +451,8 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     Some("merge") => {
                         let book: Vec<Entry> = serde_json::from_value(msg["book"].clone()).unwrap_or_default();
                         let gone = hubstore::gone_from(&msg);
-                        hubstore::merge(&mut st.book, &mut st.gone, &book, &gone)
+                        let keep = hubstore::merge_keep(&mut st.keep, hubstore::Keep::from_msg(&msg["keep"]));
+                        hubstore::merge(&mut st.book, &mut st.gone, &book, &gone) | keep
                     }
                     // They deleted their copy.
                     _ => {
@@ -464,7 +477,8 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     let mine = st.offers.iter().filter(|o| o.from == id).count();
                     if let (Some((kind, code)), true) = (invitation(msg["code"].as_str().unwrap_or_default()), mine < MAX_OFFERS_EACH) {
                         let title = clean(msg["title"].as_str().unwrap_or(""), MAX_TITLE);
-                        st.offers.push(Offer { from: id, oid, kind, code, title });
+                        let room = msg["room"].as_str().filter(|r| kind == "voip" && crate::roomhist::is_uid(r)).unwrap_or_default().to_string();
+                        st.offers.push(Offer { from: id, oid, kind, code, title, room });
                     }
                 }
                 st.broadcast(&st.offers_msg());

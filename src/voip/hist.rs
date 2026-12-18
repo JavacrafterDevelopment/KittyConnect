@@ -1,0 +1,584 @@
+//! Saved room history, inside a room: keeping what's said in a saved room
+//! (see [`crate::roomhist`] for how it's stored), and merging it with the
+//! other members who kept it.
+//!
+//! - **Saving**: in a saved room, each message we send carries, sealed with
+//!   it, a record of it signed with our key for the room's hub. Members who
+//!   keep the room's history check the record (it says the same as the
+//!   message, the signature is good, and the key is in the hub's address
+//!   book) and add it to their copy. Messages in channels with disappearing
+//!   messages on, and DMs, carry no record, so nobody can save them.
+//! - **Who we merge with**: only members of the hub. Once a member's pair key
+//!   is made (hybrid X25519 + ML-KEM-768, see `crypt`), each side sends the
+//!   other a hello, sealed with that pair key: its hub key, and a signature
+//!   with it over the room's id and the two members' safety code. That
+//!   proves the key in the address book is theirs, in this room, with no one
+//!   in the middle. Someone who joined with a one-off room code isn't in the
+//!   address book, so they get nothing.
+//! - **Merging**: each side sends a fingerprint of each day of its copy;
+//!   for days that differ, each sends its records, sealed with the pair key
+//!   (the host passes them on without being able to read them). Every record
+//!   is checked again on arrival, and nothing older than the hub's history
+//!   setting is kept.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use super::crypt::Crypt;
+use crate::roomhist::{self, History, Identity, Rec, SavedRoom, Unlocked, Vault};
+
+/// A saved hub, as saved room history needs it.
+#[derive(Clone, Debug, Default)]
+pub struct HubCtx {
+    pub hub: String,
+    pub name: String,
+    /// How long its saved rooms keep their history (seconds; 0: off).
+    pub keep: u64,
+    pub expires: u64,
+    /// Everyone's signing keys in its address book, with their names.
+    pub keys: HashMap<String, String>,
+    /// Its folder (our signing key for it lives there).
+    pub dir: Option<PathBuf>,
+}
+
+/// The room we're in, when it's a saved one.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RoomRef {
+    pub id: String,
+    pub hub: String,
+    pub owner: String,
+}
+
+impl RoomRef {
+    /// From a welcome's or member list's "saved".
+    pub fn from_json(v: &Value) -> Option<RoomRef> {
+        let id = v["id"].as_str().filter(|s| roomhist::is_uid(s))?;
+        let hub = v["hub"].as_str().filter(|s| crate::hubstore::is_id(s))?;
+        let owner = v["owner"].as_str().filter(|s| roomhist::is_key(s)).unwrap_or("");
+        Some(RoomRef { id: id.into(), hub: hub.into(), owner: owner.into() })
+    }
+}
+
+/// Records sent in one sealed batch (well under the room's limit once sealed).
+const BATCH_BYTES: usize = 300_000;
+/// How often old history is dropped while a room is open.
+const PURGE_EVERY: Duration = Duration::from_secs(600);
+/// The log is written again whole after this many changes.
+const COMPACT_AFTER: usize = 200;
+/// The page is shown this many of a channel's saved messages.
+const VIEW: usize = 500;
+
+#[derive(Default)]
+pub struct Hist {
+    pub vault: Vault,
+    pub unlocked: Option<Unlocked>,
+    /// "unlock" or "create" while Argon2id runs (on its own thread).
+    pub busy: &'static str,
+    pub error: String,
+    pub notice: String,
+    hubs: HashMap<String, HubCtx>,
+    ids: HashMap<String, Identity>,
+    room: Option<RoomRef>,
+    /// The room's history, when it's saved here and unlocked.
+    history: Option<History>,
+    /// Members whose hello checked out: their hub key.
+    claims: HashMap<u16, String>,
+    helloed: HashSet<u16>,
+    days_sent: HashSet<u16>,
+    last_purge: Option<Instant>,
+    /// The Hub has said which hubs are saved (until then nothing is swept).
+    hubs_known: bool,
+}
+
+fn aad(from: u16, to: u16) -> Vec<u8> {
+    let mut a = b"portside-hist".to_vec();
+    a.extend_from_slice(&from.to_be_bytes());
+    a.extend_from_slice(&to.to_be_bytes());
+    a
+}
+
+impl Hist {
+    #[cfg(test)]
+    pub fn with_vault(vault: Vault) -> Hist {
+        Hist { vault, ..Default::default() }
+    }
+
+    fn ctx(&self) -> Option<&HubCtx> {
+        self.hubs.get(&self.room.as_ref()?.hub)
+    }
+
+    /// Our signing key for the room's hub.
+    fn me(&mut self) -> Option<&Identity> {
+        let hub = self.room.as_ref()?.hub.clone();
+        if !self.ids.contains_key(&hub) {
+            let id = Identity::load_or_make(self.hubs.get(&hub)?.dir.as_ref()?).ok()?;
+            self.ids.insert(hub.clone(), id);
+        }
+        self.ids.get(&hub)
+    }
+
+    fn my_key(&mut self) -> Option<String> {
+        self.me().map(Identity::public)
+    }
+
+    /// A key we accept records from: in the hub's address book, or ours.
+    fn known(&self, key: &str) -> bool {
+        let Some(c) = self.ctx() else { return false };
+        c.keys.contains_key(key) || self.room.as_ref().and_then(|r| self.ids.get(&r.hub)).is_some_and(|i| i.public() == key)
+    }
+
+    /// The oldest a record may be (ms), while the hub keeps history.
+    fn cutoff(&self) -> Option<u64> {
+        let keep = self.ctx()?.keep;
+        (keep > 0).then(|| roomhist::now_ms().saturating_sub(keep * 1000))
+    }
+
+    /// In a saved room whose hub is saved here and keeps history.
+    pub fn keeping(&self) -> bool {
+        self.room.is_some() && self.cutoff().is_some()
+    }
+
+    pub fn room(&self) -> Option<&RoomRef> {
+        self.room.as_ref()
+    }
+
+    /// Our saved hubs (from the Hub). Saved rooms of hubs that are gone go,
+    /// history and all.
+    pub fn set_hubs(&mut self, list: Vec<HubCtx>) {
+        let before: HashSet<String> = self.hubs.keys().cloned().collect();
+        self.hubs = list.into_iter().map(|h| (h.hub.clone(), h)).collect();
+        self.ids.retain(|hub, _| self.hubs.contains_key(hub));
+        let now: HashSet<String> = self.hubs.keys().cloned().collect();
+        if before != now || !self.hubs_known {
+            self.hubs_known = true;
+            self.sweep();
+        }
+    }
+
+    fn sweep(&mut self) {
+        if !self.hubs_known {
+            return;
+        }
+        let hubs: Vec<String> = self.hubs.keys().cloned().collect();
+        let Some(u) = self.unlocked.as_mut() else { return };
+        if u.sweep(&hubs) > 0 && self.room.as_ref().is_some_and(|r| u.room(&r.id).is_none()) {
+            self.history = None;
+        }
+    }
+
+    /// Unlocked (or a password was just set): old history goes, and the
+    /// room we're in, if saved, loads and merges.
+    pub fn on_unlocked(&mut self, u: Unlocked) {
+        self.unlocked = Some(u);
+        self.busy = "";
+        self.error.clear();
+        self.sweep();
+        // Each saved room keeps only what its hub allows now.
+        let rooms: Vec<SavedRoom> = self.unlocked.as_ref().map(|u| u.rooms().to_vec()).unwrap_or_default();
+        for r in rooms {
+            // (A room whose hub isn't known yet is left for the sweep.)
+            let Some(keep) = self.hubs.get(&r.hub).map(|h| h.keep) else { continue };
+            let Some(u) = self.unlocked.as_ref() else { break };
+            let mut h = u.load(&r.id);
+            let cut = roomhist::now_ms().saturating_sub(keep * 1000);
+            if h.purge(if keep == 0 { u64::MAX } else { cut }) || h.damaged {
+                let _ = u.compact(&r.id, &mut h);
+            }
+        }
+        self.history = None;
+        self.days_sent.clear();
+        // Hello again: now we have something to merge.
+        self.helloed.clear();
+    }
+
+    /// Locks: the key is cleared from memory.
+    pub fn lock(&mut self) {
+        self.unlocked = None;
+        self.history = None;
+        self.days_sent.clear();
+    }
+
+    /// Forgot password: everything saved on this PC goes.
+    pub fn wipe(&mut self) -> Result<(), String> {
+        self.lock();
+        self.vault.wipe()
+    }
+
+    /// We left the room (or it closed).
+    pub fn leave_room(&mut self) {
+        self.flush();
+        self.room = None;
+        self.history = None;
+        self.claims.clear();
+        self.helloed.clear();
+        self.days_sent.clear();
+    }
+
+    /// Writes the room's log whole if it changed a lot.
+    fn flush(&mut self) {
+        let (Some(u), Some(r), Some(h)) = (self.unlocked.as_ref(), self.room.as_ref(), self.history.as_mut()) else { return };
+        if h.dirty > 0 || h.damaged {
+            let _ = u.compact(&r.id, h);
+        }
+    }
+
+    /// The room said whether it's saved, its name and channels (welcome or
+    /// member list). A saved room in one of our saved hubs is saved here
+    /// too (once unlocked), and its history loads.
+    pub fn on_room(&mut self, saved: Option<RoomRef>, name: &str, text_channels: &[Value], voice: &[Value]) {
+        if saved != self.room {
+            self.leave_room();
+            self.room = saved;
+        }
+        let Some(r) = self.room.clone() else { return };
+        if !self.hubs.contains_key(&r.hub) {
+            return;
+        }
+        let Some(u) = self.unlocked.as_mut() else { return };
+        let chans: Vec<roomhist::Chan> = text_channels
+            .iter()
+            .filter_map(|c| {
+                let uid = c["uid"].as_str().filter(|s| roomhist::is_uid(s))?;
+                Some(roomhist::Chan {
+                    uid: uid.into(),
+                    name: c["name"].as_str().unwrap_or("").into(),
+                    topic: c["topic"].as_str().unwrap_or("").into(),
+                    ttl: c["ttl"].as_u64().unwrap_or(0),
+                })
+            })
+            .collect();
+        let voice: Vec<String> = voice.iter().filter_map(|v| v["name"].as_str().map(str::to_string)).collect();
+        let dir = u.room(&r.id).map_or_else(roomhist::new_uid, |s| s.dir.clone());
+        let room = SavedRoom { id: r.id.clone(), hub: r.hub.clone(), name: name.to_string(), owner: r.owner.clone(), dir, chans, voice };
+        if let Err(e) = u.put_room(room) {
+            self.error = e;
+            return;
+        }
+        if self.history.is_none() {
+            let mut h = u.load(&r.id);
+            if let Some(cut) = self.cutoff() {
+                h.purge(cut);
+            }
+            self.history = Some(h);
+        }
+    }
+
+    /// A text channel's permanent id, from the room's list.
+    pub fn chan_uid(text_channels: &[Value], channel: u16) -> Option<String> {
+        text_channels
+            .iter()
+            .find(|c| c["id"].as_u64() == Some(channel as u64))
+            .and_then(|c| c["uid"].as_str())
+            .filter(|s| roomhist::is_uid(s))
+            .map(str::to_string)
+    }
+
+    fn sign(&mut self, rec: Rec) -> Option<Rec> {
+        if !self.keeping() {
+            return None;
+        }
+        let room = self.room.as_ref()?.id.clone();
+        Some(rec.signed(&room, self.me()?))
+    }
+
+    /// The signed record to send sealed with a new message, in a saved room
+    /// (None anywhere else, so nobody can save it).
+    pub fn sign_msg(&mut self, chan: &str, name: &str, text: &str, file: &str, reply: Option<(String, String, String)>) -> Option<Value> {
+        let (r, ra, rt) = reply.unwrap_or_default();
+        let rec = Rec {
+            k: "m".into(),
+            u: roomhist::new_uid(),
+            c: chan.into(),
+            t: roomhist::now_ms(),
+            n: crate::voip::server::clean(name, 32),
+            x: text.into(),
+            f: file.into(),
+            r,
+            ra: crate::voip::server::clean(&ra, 32),
+            rt: crate::voip::server::clean(&rt, 120),
+            ..Default::default()
+        };
+        serde_json::to_value(self.sign(rec)?).ok()
+    }
+
+    /// The signed record to send sealed with an edit of a saved message.
+    pub fn sign_edit(&mut self, uid: &str, text: &str) -> Option<Value> {
+        let rec = Rec { k: "e".into(), u: uid.into(), t: roomhist::now_ms(), x: text.into(), ..Default::default() };
+        serde_json::to_value(self.sign(rec)?).ok()
+    }
+
+    /// A delete ("d") or a pin ("p") of a saved message, by us: kept, and
+    /// sent to every member we merge with. Returns the messages to send.
+    pub fn local(&mut self, kind: &str, uid: &str, pin: bool, crypt: &Crypt) -> Vec<Value> {
+        if !roomhist::is_uid(uid) {
+            return Vec::new();
+        }
+        let rec = Rec { k: kind.into(), u: uid.into(), t: roomhist::now_ms(), p: pin && kind == "p", ..Default::default() };
+        let Some(rec) = self.sign(rec) else { return Vec::new() };
+        self.keep_recs(vec![rec.clone()]);
+        let peers: Vec<u16> = self.claims.keys().copied().filter(|p| self.trusted(*p)).collect();
+        peers.into_iter().filter_map(|p| self.sealed(crypt, p, &json!({ "t": "recs", "r": [rec] }))).collect()
+    }
+
+    /// Checks a record that came with a chat message (`m`, opened) and keeps
+    /// it. Sets the message's permanent id ("uid") either way it checks out.
+    pub fn on_chat(&mut self, m: &mut Value, chan: Option<String>) {
+        let h = m.as_object_mut().and_then(|o| o.remove("h"));
+        let Some(rec) = h.and_then(|h| serde_json::from_value::<Rec>(h).ok()) else { return };
+        let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return };
+        // Disappearing messages and DMs are never saved.
+        if !m["expires"].is_null() || !m["dm"].is_null() || m["system"] == true {
+            return;
+        }
+        let file_ok = match m["file"]["name"].as_str() {
+            Some(name) => rec.f == roomhist::file_kind(name),
+            None => rec.f.is_empty() && m["file"].is_null(),
+        };
+        let fair = rec.k == "m"
+            && Some(&rec.c) == chan.as_ref()
+            && m["text"].as_str() == Some(rec.x.as_str())
+            && file_ok
+            && rec.t <= roomhist::now_ms() + 86_400_000
+            && rec.verify(&room)
+            && self.known(&rec.a);
+        if !fair {
+            return;
+        }
+        m["uid"] = json!(rec.u);
+        self.keep_recs(vec![rec]);
+    }
+
+    /// Checks a record that came with an edit of saved message `uid`, and keeps it.
+    pub fn on_edit(&mut self, m: &Value, uid: Option<&str>) {
+        let Some(rec) = m.get("h").and_then(|h| serde_json::from_value::<Rec>(h.clone()).ok()) else { return };
+        let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return };
+        let fair = rec.k == "e" && Some(rec.u.as_str()) == uid && m["text"].as_str() == Some(rec.x.as_str()) && rec.verify(&room) && self.known(&rec.a);
+        if fair {
+            self.keep_recs(vec![rec]);
+        }
+    }
+
+    /// The room said a message was deleted (its author or the host): gone
+    /// from our copy too. (A signed delete, if one comes, keeps it gone.)
+    pub fn forget(&mut self, uid: &str) {
+        if let Some(h) = self.history.as_mut() {
+            h.forget(uid);
+        }
+    }
+
+    /// Adds checked records to our copy (within the hub's setting).
+    fn keep_recs(&mut self, recs: Vec<Rec>) -> usize {
+        let Some(cut) = self.cutoff() else { return 0 };
+        let (Some(u), Some(r), Some(h)) = (self.unlocked.as_ref(), self.room.as_ref(), self.history.as_mut()) else { return 0 };
+        let recs: Vec<Rec> = recs.into_iter().filter(|x| x.t >= cut).collect();
+        let changed = h.apply_all(recs);
+        if let Err(e) = u.append(&r.id, &changed) {
+            self.error = e;
+        }
+        changed.len()
+    }
+
+    fn trusted(&self, peer: u16) -> bool {
+        self.claims.get(&peer).is_some_and(|k| self.known(k))
+    }
+
+    /// Seals `v` for one member with our pair key, as the room passes it on.
+    fn sealed(&self, crypt: &Crypt, to: u16, v: &Value) -> Option<Value> {
+        let plain = serde_json::to_vec(v).ok()?;
+        let b = crypt.seal_dm(to, &aad(crypt.me(), to), &plain)?;
+        Some(json!({ "t": "hist", "to": to, "b": b }))
+    }
+
+    fn days_msg(&mut self, crypt: &Crypt, to: u16) -> Option<Value> {
+        let days: BTreeMap<String, String> = self.history.as_ref()?.days().into_iter().map(|(d, h)| (d.to_string(), h)).collect();
+        self.days_sent.insert(to);
+        self.sealed(crypt, to, &json!({ "t": "days", "d": days }))
+    }
+
+    /// Hellos to members we can merge with, merging with those whose key has
+    /// since come into the address book, and dropping old history. Returns
+    /// the messages to send.
+    pub fn tick(&mut self, crypt: &Crypt, members: &[u16]) -> Vec<Value> {
+        let mut out = Vec::new();
+        self.claims.retain(|m, _| members.contains(m));
+        self.helloed.retain(|m| members.contains(m));
+        self.days_sent.retain(|m| members.contains(m));
+        let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return out };
+        if self.ctx().is_none() {
+            return out;
+        }
+        if let Some(key) = self.my_key() {
+            for &m in members.iter().filter(|m| **m != crypt.me()) {
+                if self.helloed.contains(&m) || !crypt.paired(m) {
+                    continue;
+                }
+                let Some(safety) = crypt.safety(m) else { continue };
+                let Some(me) = self.me() else { break };
+                let s = me.sign(&roomhist::hello_bytes(&room, &safety, &key));
+                if let Some(msg) = self.sealed(crypt, m, &json!({ "t": "hello", "room": room, "k": key, "s": s })) {
+                    out.push(msg);
+                    self.helloed.insert(m);
+                }
+            }
+        }
+        // Someone whose key wasn't in our address book yet, and now is.
+        if self.history.is_some() {
+            let ready: Vec<u16> = self.claims.keys().copied().filter(|p| self.trusted(*p) && !self.days_sent.contains(p)).collect();
+            for p in ready {
+                out.extend(self.days_msg(crypt, p));
+            }
+        }
+        if self.last_purge.is_none_or(|t| t.elapsed() > PURGE_EVERY) {
+            self.last_purge = Some(Instant::now());
+            if let (Some(cut), Some(h)) = (self.cutoff(), self.history.as_mut()) {
+                h.purge(cut);
+            }
+        }
+        if self.history.as_ref().is_some_and(|h| h.dirty > COMPACT_AFTER || h.damaged) {
+            self.flush();
+        }
+        out
+    }
+
+    /// Saved room history from member `from`, sealed with our pair key.
+    /// Returns the messages to send back. True in the second place if our
+    /// copy changed (the page shows it).
+    pub fn on_hist(&mut self, from: u16, b: &str, crypt: &Crypt) -> (Vec<Value>, bool) {
+        let mut out = Vec::new();
+        let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return (out, false) };
+        let Some(v) = crypt.open_dm(from, &aad(from, crypt.me()), b).and_then(|p| serde_json::from_slice::<Value>(&p).ok()) else {
+            return (out, false);
+        };
+        match v["t"].as_str().unwrap_or("") {
+            "hello" => {
+                let (Some(k), Some(s)) = (v["k"].as_str().filter(|k| roomhist::is_key(k)), v["s"].as_str()) else { return (out, false) };
+                let Some(safety) = crypt.safety(from) else { return (out, false) };
+                if v["room"] != room.as_str() || !roomhist::verify(k, &roomhist::hello_bytes(&room, &safety, k), s) {
+                    return (out, false);
+                }
+                self.claims.insert(from, k.to_string());
+                if self.trusted(from) && self.history.is_some() {
+                    out.extend(self.days_msg(crypt, from));
+                }
+            }
+            "days" => {
+                if !self.trusted(from) || self.history.is_none() {
+                    return (out, false);
+                }
+                let theirs: BTreeMap<u64, String> = v["d"]
+                    .as_object()
+                    .map(|o| o.iter().filter_map(|(d, h)| Some((d.parse().ok()?, h.as_str()?.to_string()))).collect())
+                    .unwrap_or_default();
+                let recs = self.history.as_ref().map(|h| h.differing(&theirs)).unwrap_or_default();
+                let mut batch: Vec<Rec> = Vec::new();
+                let mut size = 0;
+                for r in recs {
+                    size += serde_json::to_string(&r).map_or(0, |s| s.len());
+                    batch.push(r);
+                    if size > BATCH_BYTES {
+                        out.extend(self.sealed(crypt, from, &json!({ "t": "recs", "r": std::mem::take(&mut batch) })));
+                        size = 0;
+                    }
+                }
+                if !batch.is_empty() {
+                    out.extend(self.sealed(crypt, from, &json!({ "t": "recs", "r": batch })));
+                }
+                if !self.days_sent.contains(&from) {
+                    out.extend(self.days_msg(crypt, from));
+                }
+            }
+            "recs" => {
+                if !self.trusted(from) {
+                    return (out, false);
+                }
+                let recs: Vec<Rec> = v["r"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|r| serde_json::from_value::<Rec>(r.clone()).ok())
+                    .filter(|r| r.t <= roomhist::now_ms() + 86_400_000 && r.verify(&room) && self.known(&r.a))
+                    .collect();
+                return (out, self.keep_recs(recs) > 0);
+            }
+            _ => {}
+        }
+        (out, false)
+    }
+
+    /// A text channel's saved messages for the page, leaving out the ones
+    /// the room still has (shown as they are).
+    pub fn view(&self, chan: Option<&str>, live: &HashSet<String>) -> Vec<Value> {
+        let (Some(h), Some(c)) = (self.history.as_ref(), chan) else { return Vec::new() };
+        h.view(c, VIEW).into_iter().filter(|m| !m["uid"].as_str().is_some_and(|u| live.contains(u))).collect()
+    }
+
+    /// True if our copy holds (or deleted) this message.
+    pub fn has(&self, uid: &str) -> bool {
+        self.history.as_ref().is_some_and(|h| h.has(uid))
+    }
+
+    /// Who wrote a saved message (their key).
+    pub fn author_of(&self, uid: &str) -> Option<String> {
+        self.history.as_ref().and_then(|h| h.author_of(uid)).map(str::to_string)
+    }
+
+    /// True if we're the saved room's owner.
+    pub fn am_owner(&mut self) -> bool {
+        let owner = self.room.as_ref().map(|r| r.owner.clone()).unwrap_or_default();
+        !owner.is_empty() && self.my_key().is_some_and(|k| k == owner)
+    }
+
+    /// Our key for one saved hub (to save a room to it as its owner).
+    pub fn key_for(&mut self, hub: &str) -> Option<String> {
+        if let Some(i) = self.ids.get(hub) {
+            return Some(i.public());
+        }
+        let id = Identity::load_or_make(self.hubs.get(hub)?.dir.as_ref()?).ok()?;
+        let k = id.public();
+        self.ids.insert(hub.to_string(), id);
+        Some(k)
+    }
+
+    /// A saved room, by id.
+    pub fn saved_room(&self, id: &str) -> Option<SavedRoom> {
+        self.unlocked.as_ref()?.room(id).cloned()
+    }
+
+    /// Removes a saved room from this PC, history and all.
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if self.room.as_ref().is_some_and(|r| r.id == id) {
+            self.history = None;
+        }
+        self.unlocked.as_mut().ok_or("Unlock your history first.")?.remove_room(id)
+    }
+
+    /// For the page: whether history is set up and unlocked, the room we're
+    /// in, and the saved rooms (by hub).
+    pub fn json(&self) -> Value {
+        let ctx = self.ctx();
+        json!({
+            "exists": self.vault.exists(),
+            "unlocked": self.unlocked.is_some(),
+            "busy": self.busy,
+            "error": self.error,
+            "notice": self.notice,
+            "room": self.room.as_ref().map(|r| json!({
+                "id": r.id,
+                "hub": r.hub,
+                "hubName": ctx.map(|c| c.name.clone()),
+                "inHub": ctx.is_some(),
+                "keep": ctx.map(|c| c.keep),
+                "keeping": self.keeping(),
+                "here": self.unlocked.as_ref().is_some_and(|u| u.room(&r.id).is_some()),
+                "count": self.history.as_ref().map_or(0, |h| h.len()),
+            })),
+            "rooms": self.unlocked.as_ref().map(|u| u.rooms().iter().map(|r| json!({
+                "id": r.id, "hub": r.hub, "name": r.name,
+                "channels": r.chans.len(),
+            })).collect::<Vec<_>>()).unwrap_or_default(),
+        })
+    }
+}

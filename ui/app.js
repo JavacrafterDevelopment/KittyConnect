@@ -632,7 +632,8 @@ function savedTile(s, h) {
           <span class="meta">Friends join with this code. It's the same every time this hub is opened by you.</span>
         </div>
       </div>` : '')
-      + `<div class="peers"><div class="peers-head"><span class="field-label">In the hub</span><span class="meta">${h.members.length || ''}</span></div>${hubMembersHtml(h)}</div>`;
+      + `<div class="peers"><div class="peers-head"><span class="field-label">In the hub</span><span class="meta">${h.members.length || ''}</span></div>${hubMembersHtml(h)}</div>`
+      + (h.savedHere ? savedRoomsHtml(s, h) : '');
   } else {
     head = `
       <span class="sess-title">${esc(s.name)}</span>
@@ -669,6 +670,194 @@ function savedTile(s, h) {
 function savedHtml(h) {
   return h.saved.map((s) => savedTile(s, h)).join('');
 }
+
+/* ------------------------------------------------- saved room history */
+
+// How long a hub's saved rooms keep their history (seconds).
+const KEEP_CHOICES = [[0, 'Off'], [86400, '1 day'], [604800, '7 days'], [2592000, '30 days'], [7862400, 'Until the hub expires']];
+function keepText(secs) {
+  const c = KEEP_CHOICES.find(([v]) => v === secs);
+  return c ? c[1].toLowerCase() : `${Math.round(secs / 86400)} days`;
+}
+let histState = null;
+let histMode = null;
+
+/* The saved rooms of the saved hub we're in, and its history setting. */
+function savedRoomsHtml(s, h) {
+  const hs = histState || {};
+  const keepSel = `
+    <label class="hist-keep meta">Keep room history
+      <select class="input small" data-hub-keep="1" title="For everyone in this hub. Shortening it deletes older history for everyone.">
+        ${KEEP_CHOICES.map(([v, t]) => `<option value="${v}"${v === s.keep ? ' selected' : ''}>${t}</option>`).join('')}
+      </select>
+    </label>`;
+  let rooms;
+  if (!hs.exists) {
+    rooms = `<p class="meta">Set a history password to save rooms to this hub and keep what's said in them, encrypted on this PC.
+      <button class="btn small" data-hist-open="create">Set password</button></p>`;
+  } else if (!hs.unlocked) {
+    rooms = `<p class="meta">Your saved rooms are locked. <button class="btn small" data-hist-open="unlock">Unlock</button></p>`;
+  } else {
+    const list = (hs.rooms || []).filter((r) => r.hub === s.id);
+    const inRoom = voipState && voipState.st !== 'off' && voipState.st !== 'ended' && voipState.hist && voipState.hist.room;
+    rooms = list.length ? list.map((r) => {
+      const off = (h.offers || []).find((o) => o.room === r.id);
+      const here = inRoom && voipState.hist.room.id === r.id;
+      const state = here ? 'You\'re in it' : off ? `Open now: ${esc(off.name)} has it` : 'Nobody has it open';
+      return `
+        <div class="person hist-room">
+          <span class="avatar hist-av">#</span>
+          <span class="person-name">${esc(r.name)}</span>
+          <span class="meta">${state}</span>
+          <span class="grow"></span>
+          ${here ? '' : `<button class="btn small primary" data-hist-room="${esc(r.id)}">${off ? 'Join' : 'Open'}</button>`}
+          <button class="btn small ghost" data-hist-remove="${esc(r.id)}" data-hist-name="${esc(r.name)}">Remove</button>
+        </div>`;
+    }).join('') : '<p class="meta">No saved rooms yet. In a room you host, press Save this room to keep it in this hub.</p>';
+    rooms += '<div class="row"><button class="btn small ghost" data-hist-lock="1">Lock saved history</button></div>';
+  }
+  const err = hs.error && !histMode ? `<p class="err">${esc(hs.error)}</p>` : '';
+  return `<div class="peers hist-rooms"><div class="peers-head"><span class="field-label">Saved rooms</span><span class="grow"></span>${keepSel}</div>${rooms}${err}</div>`;
+}
+
+/* Under a saved room's channel welcome: whether what's said here is kept. */
+function histNoteHtml(v, chObj) {
+  const hs = v.hist || {};
+  const r = hs.room;
+  const hubLive = hubState && hubState.kind === 'saved' && hubState.st === 'live' && hubState.savedHere;
+  if (!r) {
+    return v.isHost && hubLive && v.st === 'live'
+      ? `<p class="dc-e2e-note hist-note">💾 <button type="button" class="dc-link-btn" data-hist-save="1">Save this room to ${esc(hubState.name)}</button>
+          so everyone in the hub can open it again from the hub, and keep what's said here.</p>`
+      : '';
+  }
+  const where = r.hubName ? `Saved to ${esc(r.hubName)}.` : 'A saved room.';
+  let text;
+  if (!r.inHub) text = `${where} You haven't saved its hub on this PC, so its history isn't kept here.`;
+  else if (!r.keep) text = `${where} Its hub keeps no history.`;
+  else if (!hs.exists) text = `${where} <button type="button" class="dc-link-btn" data-hist-open="create">Set a history password</button> to keep its messages, encrypted on this PC.`;
+  else if (!hs.unlocked) text = `${where} <button type="button" class="dc-link-btn" data-hist-open="unlock">Unlock your saved history</button> to keep its messages and catch up on what you missed.`;
+  else if (chObj.ttl) text = `${where} Disappearing messages are on in this channel, so nothing here is saved.`;
+  else text = `${where} Messages here are kept for ${keepText(r.keep)}, encrypted on the PCs of hub members who keep it. Files, photos and videos aren't saved.`;
+  return `<p class="dc-e2e-note hist-note">💾 ${text}</p>`;
+}
+
+/* A saved message the room no longer has: read only, files as stand-ins. */
+function histRowsHtml(v, hist) {
+  let prev = null;
+  return hist.map((m) => {
+    const grouped = !!(prev && prev.author === m.author && !m.replyUid && (m.ts - prev.ts) < 300);
+    prev = m;
+    const reply = m.replyUid ? `
+      <div class="dc-reply-ref">
+        <span class="dc-reply-author">@${esc(m.replyAuthor || 'Someone')}</span>
+        <span class="dc-reply-text">${esc(m.replyText || 'Message')}</span>
+      </div>` : '';
+    const body = m.text ? `<div class="dc-msg-body">${formatMarkdown(m.text, v.members)}${m.edited ? '<span class="dc-edited">(edited)</span>' : ''}</div>` : '';
+    const gone = m.gone ? `<div class="dc-msg-body hist-gone"><em>${esc(m.goneText)}</em></div>` : '';
+    return `
+      <div class="dc-msg hist${grouped ? ' grouped' : ' first'}${m.replyUid ? ' has-reply' : ''}">
+        ${reply}
+        ${grouped
+          ? `<span class="dc-gutter-time">${time(m.ts)}</span>`
+          : `<span class="avatar dc-msg-av" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+             <div class="dc-msg-head">
+               <span class="dc-msg-name" style="--h:${hue(m.name)}">${esc(m.name)}</span>
+               <span class="dc-msg-time">${fullTime(m.ts)}</span>
+               ${m.pinned ? '<span class="dc-msg-pin" title="Pinned message">📌</span>' : ''}
+             </div>`}
+        ${body}${gone}
+      </div>`;
+  }).join('');
+}
+
+function openHist(mode) {
+  histMode = mode;
+  const create = mode === 'create';
+  $('hist-title').textContent = create ? 'Set a history password' : 'Unlock saved history';
+  $('hist-desc').textContent = create
+    ? `Saved rooms and their messages are encrypted on this PC with this password (AES-256, with Argon2id so guessing it is slow). Use at least 8 characters. There's no way to recover it: if you forget it, your saved history is deleted, and comes back from friends who kept it the next time you're in the room with them.`
+    : 'Your saved rooms and their messages are encrypted on this PC. Unlock them with your history password. They stay unlocked until you lock them or close Portside.';
+  hide($('hist-pass2'), !create);
+  hide($('hist-forgot'), create);
+  $('hist-ok').textContent = create ? 'Set password' : 'Unlock';
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+  $('hist-err').textContent = '';
+  post({ cmd: 'hist.dismiss' });
+  hide($('hist-modal'), false);
+  setTimeout(() => $('hist-pass').focus(), 0);
+}
+
+function closeHist() {
+  histMode = null;
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+  hide($('hist-modal'), true);
+}
+
+function renderHistModal(hs) {
+  if (!histMode || !hs) return;
+  if (hs.unlocked && !hs.busy) return closeHist();
+  const busy = !!hs.busy;
+  $('hist-ok').disabled = busy;
+  if (busy) $('hist-ok').textContent = hs.busy === 'create' ? 'Setting it…' : 'Unlocking…';
+  else $('hist-ok').textContent = histMode === 'create' ? 'Set password' : 'Unlock';
+  if (hs.error) $('hist-err').textContent = hs.error;
+}
+
+$('hist-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  const pass = $('hist-pass').value;
+  if (histMode === 'create') {
+    if (pass.length < 8) { $('hist-err').textContent = 'Use at least 8 characters.'; return; }
+    if (pass !== $('hist-pass2').value) { $('hist-err').textContent = 'The two don\'t match.'; return; }
+    post({ cmd: 'hist.create', password: pass });
+  } else {
+    if (!pass) return;
+    post({ cmd: 'hist.unlock', password: pass });
+  }
+  $('hist-err').textContent = '';
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+});
+$('hist-cancel').addEventListener('click', closeHist);
+$('hist-modal').addEventListener('click', (e) => { if (e.target === $('hist-modal')) closeHist(); });
+$('hist-forgot').addEventListener('click', () => {
+  if (!confirm('Forgot your history password? This deletes all saved room history and your saved rooms list on this PC. It can\'t be undone. Friends who kept a room\'s history give it back the next time you\'re in that room with them.')) return;
+  post({ cmd: 'hist.forgot' });
+  openHist('create');
+});
+
+// History buttons can be in the hub's tiles and the room's chat.
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  const open = t.closest('[data-hist-open]');
+  if (open) return openHist(open.dataset.histOpen);
+  if (t.closest('[data-hist-save]')) return post({ cmd: 'hist.save' });
+  if (t.closest('[data-hist-lock]')) return post({ cmd: 'hist.lock' });
+  const room = t.closest('[data-hist-room]');
+  if (room) {
+    const inOther = voipState && voipState.st !== 'off' && voipState.st !== 'ended';
+    if (inOther && !confirm('Leave the room you\'re in to open this one?')) return;
+    return post({ cmd: 'hist.open', id: room.dataset.histRoom });
+  }
+  const rm = t.closest('[data-hist-remove]');
+  if (rm && confirm(`Remove ${rm.dataset.histName || 'this room'} from your saved rooms? Its history on this PC is deleted. Others keep theirs.`)) {
+    post({ cmd: 'hist.remove', id: rm.dataset.histRemove });
+  }
+});
+document.addEventListener('change', (e) => {
+  const sel = e.target.closest('[data-hub-keep]');
+  if (!sel) return;
+  const secs = Number(sel.value);
+  const was = (hubState.saved.find((s) => s.here) || {}).keep;
+  if (was != null && secs < was && !confirm(`Keep room history for ${keepText(secs)}? Older history is deleted for everyone in this hub the next time they're online. This can't be undone.`)) {
+    sel.value = String(was);
+    return;
+  }
+  post({ cmd: 'hub.keep', secs });
+});
 
 document.addEventListener('click', (e) => {
   if (tileMenu && !e.target.closest('.tile-more')) {
@@ -1731,6 +1920,8 @@ function renderMessages(v, chObj) {
 
   const chId = chObj.id;
   const msgs = v.chat.filter((m) => convOf(m) === chId);
+  // A saved room: what's kept from before (the room's own copy shows as usual).
+  const hist = !chObj.dm && v.activeTextChannel === chId ? (v.history || []) : [];
   const editChBtn = v.isHost && !chObj.dm
     ? `<button type="button" class="dc-edit-ch-btn" data-tc-edit="${chId}">${ICON_PENCIL_SM}<span>Edit Channel</span></button>`
     : '';
@@ -1758,10 +1949,12 @@ function renderMessages(v, chObj) {
       <h2>Welcome to #${esc(chObj.name)}!</h2>
       <p>This is the start of the #${esc(chObj.name)} channel.${topicText}</p>
       <p class="dc-e2e-note">🔒 End-to-end encrypted: only the people in this room can read it, not the host's PC.</p>
+      ${histNoteHtml(v, chObj)}
       ${timerNote}
       ${editChBtn}
     </div>
-    ${msgs.length ? '<div class="dc-welcome-rule"></div>' : ''}`;
+    ${msgs.length || hist.length ? '<div class="dc-welcome-rule"></div>' : ''}
+    ${hist.length ? `${histRowsHtml(v, hist)}<div class="hist-divider"><span>${msgs.length ? 'Saved history above · this session below' : 'Saved history'}</span></div>` : ''}`;
 
   const memberById = new Map(v.members.map((m) => [m.id, m]));
   let prev = null;
@@ -4117,6 +4310,8 @@ window.onHost = (msg) => {
       break;
     case 'state': {
       lastInvitables = msg.invitables || [];
+      histState = msg.voip && msg.voip.hist;
+      renderHistModal(histState);
       renderHub(msg.hub || HUB_OFF, lastInvitables);
       renderConnections(msg.connections || []);
       renderShare(msg.share);

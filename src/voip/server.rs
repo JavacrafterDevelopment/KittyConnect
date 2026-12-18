@@ -97,6 +97,9 @@ pub const MAX_ATTACHMENT: u64 = 250 * 1024 * 1024;
 const MAX_ROOM_FILES: u64 = 1024 * 1024 * 1024;
 /// Files kept on their senders' PCs, offered in one room at once.
 const MAX_OFFERS: usize = 200;
+/// Saved room history passed between two members, sealed with their pair
+/// key (base64): one batch of records (see `voip::hist`).
+pub const MAX_HIST: usize = 600_000;
 
 /// A side connection's sender, numbered so a closing connection only detaches
 /// itself (not a newer one that replaced it).
@@ -232,6 +235,9 @@ struct Relay {
 
 struct TextChannel {
     id: u16,
+    /// Its permanent id in a saved room (32 hex digits; empty otherwise), so
+    /// saved history knows which channel a message was in.
+    uid: String,
     name: String,
     topic: String,
     history: VecDeque<Value>,
@@ -275,6 +281,32 @@ pub(crate) struct Room {
     next_relay: u32,
     /// DMs, by the two members (lower id first).
     dms: HashMap<(u16, u16), Dm>,
+    /// A saved room: its permanent id, its hub, and the signing key of
+    /// whoever saved it first (members keep its history, see `roomhist`).
+    saved: Option<Saved>,
+}
+
+/// What makes a room a saved one. The room passes it on; only members
+/// (in the hub it belongs to) can do anything with it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Saved {
+    pub id: String,
+    pub hub: String,
+    pub owner: String,
+}
+
+impl Saved {
+    /// From the host's message: real ids and a real key, or nothing.
+    fn from_msg(v: &Value) -> Option<Saved> {
+        let id = v["id"].as_str().filter(|s| crate::roomhist::is_uid(s))?;
+        let hub = v["hub"].as_str().filter(|s| crate::hubstore::is_id(s))?;
+        let owner = v["owner"].as_str().filter(|s| s.is_empty() || crate::roomhist::is_key(s)).unwrap_or("");
+        Some(Saved { id: id.into(), hub: hub.into(), owner: owner.into() })
+    }
+
+    fn json(&self) -> Value {
+        json!({ "id": self.id, "hub": self.hub, "owner": self.owner })
+    }
 }
 
 /// For tests: runs the disappearing-messages sweep as if it were `at`.
@@ -354,6 +386,16 @@ pub fn is_media(name: &str) -> bool {
 
 impl RoomServer {
     pub fn start(name: &str) -> Result<RoomServer, String> {
+        RoomServer::open(name, None)
+    }
+
+    /// Opens a saved room again: its name, id, text channels (with their
+    /// permanent ids, topics and timers) and voice channels.
+    pub fn start_saved(room: &crate::roomhist::SavedRoom) -> Result<RoomServer, String> {
+        RoomServer::open(&room.name, Some(room))
+    }
+
+    fn open(name: &str, saved: Option<&crate::roomhist::SavedRoom>) -> Result<RoomServer, String> {
         // TCP listens on both 127.0.0.1 and [::1] because the official TailCat
         // tries ::1 before 127.0.0.1 when proxying to localhost:<port>.
         let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't open the room: {e}"))?;
@@ -369,6 +411,7 @@ impl RoomServer {
             next_channel: GENERAL + 1,
             text_channels: vec![TextChannel {
                 id: TEXT_GENERAL,
+                uid: String::new(),
                 name: "general".into(),
                 topic: String::new(),
                 history: VecDeque::new(),
@@ -385,7 +428,12 @@ impl RoomServer {
             relays: HashMap::new(),
             next_relay: 1,
             dms: HashMap::new(),
+            saved: None,
         }));
+        if let Some(sr) = saved {
+            let mut r = room.lock().unwrap();
+            restore(&mut r, sr);
+        }
         let stop = Arc::new(AtomicBool::new(false));
         let host_token = token();
         let (ur, us) = (room.clone(), stop.clone());
@@ -447,6 +495,50 @@ impl Drop for RoomServer {
     }
 }
 
+/// Sets up a saved room as it was: the first text channel is `#general`
+/// (whatever it's called now), the first voice channel General.
+fn restore(r: &mut Room, sr: &crate::roomhist::SavedRoom) {
+    r.saved = Some(Saved { id: sr.id.clone(), hub: sr.hub.clone(), owner: sr.owner.clone() });
+    for (i, c) in sr.chans.iter().take(MAX_TEXT_CHANNELS).enumerate() {
+        let ttl = if TIMERS.contains(&c.ttl) { c.ttl } else { 0 };
+        let name = clean_text_channel(&c.name);
+        let tc = TextChannel { id: 0, uid: c.uid.clone(), name: if name.is_empty() { "channel".into() } else { name }, topic: clean(&c.topic, MAX_TOPIC), history: VecDeque::new(), ttl };
+        if i == 0 {
+            let general = &mut r.text_channels[0];
+            *general = TextChannel { id: TEXT_GENERAL, ..tc };
+        } else {
+            let id = r.next_text_channel;
+            r.next_text_channel += 1;
+            r.text_channels.push(TextChannel { id, ..tc });
+        }
+    }
+    if r.text_channels[0].uid.is_empty() {
+        r.text_channels[0].uid = crate::roomhist::new_uid();
+    }
+    for (i, v) in sr.voice.iter().take(MAX_CHANNELS).enumerate() {
+        let name = clean(v, 32);
+        if name.is_empty() {
+            continue;
+        }
+        if i == 0 {
+            r.channels[0].1 = name;
+        } else {
+            let id = r.next_channel;
+            r.next_channel += 1;
+            r.channels.push((id, name));
+        }
+    }
+}
+
+/// Makes the room a saved one (the host saved it): every text channel gets a
+/// permanent id.
+fn make_saved(r: &mut Room, saved: Saved) {
+    r.saved = Some(saved);
+    for c in r.text_channels.iter_mut().filter(|c| c.uid.is_empty()) {
+        c.uid = crate::roomhist::new_uid();
+    }
+}
+
 fn send(tx: &SyncSender<Out>, bytes: Vec<u8>) {
     // A member who can't keep up loses frames rather than stalling the room.
     if let Err(TrySendError::Full(_)) = tx.try_send(Out::Frame(bytes)) {}
@@ -456,7 +548,13 @@ fn text_channels_json(room: &Room) -> Value {
     json!(room
         .text_channels
         .iter()
-        .map(|c| json!({ "id": c.id, "name": c.name, "topic": c.topic, "ttl": c.ttl }))
+        .map(|c| {
+            let mut v = json!({ "id": c.id, "name": c.name, "topic": c.topic, "ttl": c.ttl });
+            if !c.uid.is_empty() {
+                v["uid"] = json!(c.uid);
+            }
+            v
+        })
         .collect::<Vec<_>>())
 }
 
@@ -613,6 +711,7 @@ fn members_json(room: &Room) -> Value {
         })).collect::<Vec<_>>(),
         "channels": room.channels.iter().map(|(id, name)| json!({ "id": id, "name": name })).collect::<Vec<_>>(),
         "textChannels": text_channels_json(room),
+        "saved": room.saved.as_ref().map(Saved::json),
     })
 }
 
@@ -1143,6 +1242,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             // End to end: everything members send is sealed between them.
             "e2e": true,
             "pubs": pubs,
+            // A saved room: members in its hub keep its history.
+            "saved": r.saved.as_ref().map(Saved::json),
             "timers": TIMERS,
             "v": PROTOCOL,
         });
@@ -1459,7 +1560,32 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                 attachment(&mut r, me, &msg, &mut uploads, &tx)
             }
 
+            // Saved room history between two members, sealed with their pair
+            // key: the room only passes it on, saying who it's from.
+            "hist" => {
+                let to = msg["to"].as_u64().unwrap_or(0) as u16;
+                if to == id || !msg["b"].as_str().is_some_and(|b| crate::voip::crypt::is_b64(b, MAX_HIST)) {
+                    continue;
+                }
+                if let Some(o) = r.members.iter().find(|o| o.id == to) {
+                    send(&o.tx, wire::json(&json!({ "t": "hist", "from": id, "b": msg["b"] })));
+                }
+            }
+
             // ------------------------------------------------- host controls
+            // The host saved the room to a hub: from now on members in that
+            // hub keep its history, and it can be opened again from the hub.
+            "room.save" => {
+                if !r.members[me].host || r.saved.is_some() {
+                    continue;
+                }
+                let Some(saved) = Saved::from_msg(&msg) else { continue };
+                make_saved(&mut r, saved);
+                let members = members_json(&r);
+                broadcast(&r, &members);
+                let host_name = r.members[me].name.clone();
+                system(&mut r, format!("{host_name} saved this room to their hub. Members of the hub can keep its history."));
+            }
             "room.rename" => {
                 if !r.members[me].host {
                     continue;
@@ -1487,7 +1613,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         let cid = r.next_text_channel;
                         r.next_text_channel = r.next_text_channel.wrapping_add(1).max(TEXT_GENERAL + 1);
                         let ttl = timer(&msg["ttl"]);
-                        r.text_channels.push(TextChannel { id: cid, name: name.clone(), topic, history: VecDeque::new(), ttl });
+                        let uid = if r.saved.is_some() { crate::roomhist::new_uid() } else { String::new() };
+                        r.text_channels.push(TextChannel { id: cid, uid, name: name.clone(), topic, history: VecDeque::new(), ttl });
                         let members = members_json(&r);
                         broadcast(&r, &members);
                         system(&mut r, format!("{host_name} created #{name}"));
