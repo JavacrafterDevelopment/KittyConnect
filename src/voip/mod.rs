@@ -808,18 +808,6 @@ impl Voip {
         }
     }
 
-    /// Saves the room we host to a saved hub: from then on members of that
-    /// hub keep its history, and can open it again from the hub.
-    pub fn save_room(&mut self, hub: &str) -> Result<(), String> {
-        let c = self.conn.as_ref().filter(|_| self.is_host && self.is_live()).ok_or("Only the room's host can save it.")?;
-        if self.hist.room().is_some() {
-            return Err("This room is saved already.".into());
-        }
-        let owner = self.hist.key_for(hub).ok_or("Save the hub on this PC first.")?;
-        c.send(json!({ "t": "room.save", "id": crate::roomhist::new_uid(), "hub": hub, "owner": owner }));
-        Ok(())
-    }
-
     /// Opens a saved room again on this PC, and joins it.
     pub fn host_saved(&mut self, room: &crate::roomhist::SavedRoom, name: &str, proxy: &EventLoopProxy<UserEvent>) {
         self.host_with(Some(room), &room.name, name, proxy);
@@ -835,14 +823,6 @@ impl Voip {
     /// The room we're in, if it's a saved one: its id and hub.
     pub fn saved_room(&self) -> Option<(String, String)> {
         self.hist.room().map(|r| (r.id.clone(), r.hub.clone()))
-    }
-
-    /// After unlocking: the room we're in, if saved, is saved here too and
-    /// its history loads.
-    pub fn refresh_hist(&mut self) {
-        let r = self.hist.room().cloned();
-        let (room, tcs, vcs) = (self.room.clone(), self.text_channels.clone(), self.channels.clone());
-        self.hist.on_room(r, &room, &tcs, &vcs);
     }
 
     /// The room says whether it's saved, and its channels: saved history follows.

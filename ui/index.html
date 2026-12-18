@@ -508,13 +508,19 @@
           <p class="lib-note">A private Discord-style room for you and your friends: text channels,
             voice channels, screen sharing, and file sharing. Text chat and file attachments travel
             over the <b>TailCat (TCP)</b> tunnel; voice and screen sharing travel over
-            <b>TailCat (UDP)</b> — both end-to-end encrypted with one room code, and nothing is kept
-            once the room ends.</p>
+            <b>TailCat (UDP)</b> — both end-to-end encrypted with one room code. A temporary room keeps
+            nothing once it ends; a saved one lives in one of your hubs, and each member keeps its
+            messages encrypted with their own password.</p>
           <div class="panes">
             <div class="card pane">
               <div class="card-head"><h3>Create a room</h3></div>
               <label class="field-label" for="voip-room-name">Room name</label>
               <input id="voip-room-name" class="input" maxlength="40" spellcheck="false" autocomplete="off" placeholder="Hangout">
+              <div class="seg" id="voip-kind" role="radiogroup" aria-label="Keep it or not">
+                <button type="button" class="seg-btn on" data-kind="temporary" role="radio" aria-checked="true">Temporary</button>
+                <button type="button" class="seg-btn" data-kind="saved" role="radio" aria-checked="false">Saved</button>
+              </div>
+              <p class="set-desc" id="voip-kind-desc"></p>
               <div class="actions">
                 <button class="btn primary" id="voip-host">Create room</button>
                 <span class="meta">You get one code to share with friends.</span>
@@ -531,6 +537,11 @@
                 <button class="btn primary" id="voip-join">Join room</button>
               </div>
             </div>
+          </div>
+          <!-- Saved rooms on this PC: open one again with its password. -->
+          <div class="card hide" id="voip-saved">
+            <div class="card-head"><h3>Saved rooms</h3></div>
+            <div id="voip-saved-list"></div>
           </div>
           <p class="err" id="voip-error"></p>
           <p class="warn" id="voip-notice"></p>
@@ -1118,18 +1129,19 @@
     </form>
   </div>
 
-  <!-- Saved room history: set the history password, or unlock with it. -->
+  <!-- Saved rooms: make one in a hub, or unlock (or set) this PC's copy's password. -->
   <div class="modal hide" id="hist-modal" role="dialog" aria-labelledby="hist-title">
     <form class="modal-card namecard" id="hist-form">
-      <div class="card-head"><h3 id="hist-title">Unlock saved history</h3></div>
+      <div class="card-head"><h3 id="hist-title">Saved room</h3></div>
       <p class="set-desc" id="hist-desc"></p>
+      <div class="hist-hubs hide" id="hist-hubs" role="radiogroup" aria-label="Save it to"></div>
       <div class="hist-fields">
-        <input id="hist-pass" class="input" type="password" autocomplete="off" maxlength="200" placeholder="History password">
+        <input id="hist-pass" class="input" type="password" autocomplete="off" maxlength="200" placeholder="Password">
         <input id="hist-pass2" class="input hide" type="password" autocomplete="off" maxlength="200" placeholder="Type it again">
       </div>
       <p class="err" id="hist-err"></p>
       <div class="actions">
-        <button type="submit" class="btn primary" id="hist-ok">Unlock</button>
+        <button type="submit" class="btn primary" id="hist-ok">OK</button>
         <button type="button" class="btn ghost" id="hist-cancel">Cancel</button>
         <span class="grow"></span>
         <button type="button" class="btn small ghost" id="hist-forgot">Forgot password?</button>

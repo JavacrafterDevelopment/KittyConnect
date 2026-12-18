@@ -112,7 +112,8 @@ pub enum UserEvent {
     /// The game API: a program on this PC connected, said something, or left.
     Api(api::ApiEvent),
     /// Saved room history was unlocked (or its password set), or wasn't.
-    Hist(Result<roomhist::Unlocked, String>),
+    /// A saved room's password was checked (or set): what to do next.
+    Hist(Result<roomhist::Opened, String>, app::history::HistThen),
 }
 
 pub enum Xfer {
@@ -801,8 +802,8 @@ fn main() {
                 }
                 true
             }
-            Event::UserEvent(UserEvent::Hist(r)) => {
-                app.on_hist(r);
+            Event::UserEvent(UserEvent::Hist(r, then)) => {
+                app.on_hist(r, then);
                 true
             }
             Event::UserEvent(UserEvent::HubKey(_, saved, result, open_after)) => {
@@ -1531,6 +1532,9 @@ impl App {
                     let _ = proxy.send_event(UserEvent::Firewall(firewall::reset()));
                 });
             }
+            // A saved room: made in one of our hubs, kept with a password
+            // (checked on its own thread; the room opens after).
+            "voip.host" if !s("hub").is_empty() => self.host_new_saved(&s("room"), &s("hub"), s("password")),
             "voip.host" => {
                 self.voip.host(&s("room"), &self.name, &self.proxy);
                 if let Some(err) = self.voip.status_error() {
@@ -1552,22 +1556,16 @@ impl App {
                 self.set_status("Left the room", "idle");
             }
             // Saved room history.
-            "hist.create" => self.hist_unlock(s("password"), true),
-            "hist.unlock" => self.hist_unlock(s("password"), false),
-            "hist.lock" => self.voip.hist.lock(),
-            "hist.forgot" => self.hist_forgot(),
-            "hist.save" => self.hist_save(),
-            "hist.open" => {
-                if self.hist_open(&s("id")) {
-                    send(webview, json!({ "type": "goto", "page": "voip", "view": "" }));
-                }
-            }
+            // Saved rooms.
+            "hist.create" => self.hist_create(s("password")),
+            "hist.unlock" => self.hist_unlock(s("password")),
+            "hist.skip" => self.voip.hist.decline(),
+            "hist.open" => self.hist_open(&s("id"), s("password"), msg["fresh"] == true),
             "hist.remove" => self.hist_remove(&s("id")),
             "hist.dismiss" => {
                 self.voip.hist.error.clear();
                 self.voip.hist.notice.clear();
             }
-            "hub.keep" => self.hub_keep(msg["secs"].as_u64().unwrap_or(0)),
             // Each of these goes to a text channel ("channel") or a DM ("dm").
             "voip.chat" => self.voip.chat(voip::client::Tgt::of(msg), &s("text"), msg["replyTo"].as_u64()),
             "voip.edit" => self.voip.edit_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0), &s("text")),

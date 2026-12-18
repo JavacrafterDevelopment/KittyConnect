@@ -64,8 +64,6 @@ pub(super) struct State {
     pub(super) next_inv: u64,
     pub(super) book: Vec<Entry>,
     pub(super) gone: Vec<Gone>,
-    /// How long its saved rooms keep their history (newest setting wins).
-    pub(super) keep: Option<hubstore::Keep>,
     pub(super) offers: Vec<Offer>,
     pub(super) sessions: Vec<GameSession>,
 }
@@ -92,7 +90,7 @@ impl State {
     /// The book, with deleted codes both ways: plain (what 0.12.0 reads) and
     /// with their times.
     pub(super) fn book_msg(&self) -> Value {
-        json!({ "op": "book", "book": self.book, "gone": hubstore::gone_codes(&self.gone), "goneAt": self.gone, "keep": self.keep })
+        json!({ "op": "book", "book": self.book, "gone": hubstore::gone_codes(&self.gone), "goneAt": self.gone })
     }
 
     pub(super) fn offers_msg(&self) -> Value {
@@ -182,7 +180,6 @@ impl HubServer {
             next_inv: 1,
             book: Vec::new(),
             gone: Vec::new(),
-            keep: None,
             offers: Vec::new(),
             sessions: Vec::new(),
         }));
@@ -451,8 +448,7 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     Some("merge") => {
                         let book: Vec<Entry> = serde_json::from_value(msg["book"].clone()).unwrap_or_default();
                         let gone = hubstore::gone_from(&msg);
-                        let keep = hubstore::merge_keep(&mut st.keep, hubstore::Keep::from_msg(&msg["keep"]));
-                        hubstore::merge(&mut st.book, &mut st.gone, &book, &gone) | keep
+                        hubstore::merge(&mut st.book, &mut st.gone, &book, &gone)
                     }
                     // They deleted their copy.
                     _ => {

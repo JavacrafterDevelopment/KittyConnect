@@ -1956,7 +1956,7 @@ mod tests {
     #[test]
     fn saved_room_history_merges_between_hub_members() {
         use super::super::hist::{Hist, HubCtx, RoomRef};
-        use crate::roomhist::{self, Identity, Rec, SavedRoom, Vault};
+        use crate::roomhist::{self, Identity, Rec, SavedRoom, Store};
 
         let base = std::env::temp_dir().join(format!("kc-hist-e2e-{}", roomhist::new_uid()));
         let hub = "fedcba9876543210fedcba9876543210".to_string();
@@ -1978,29 +1978,28 @@ mod tests {
             hub: hub.clone(),
             name: "Game night".into(),
             owner: ann_key.clone(),
-            dir: roomhist::new_uid(),
             chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["Lounge".into()],
         };
-        let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>| {
-            let mut h = Hist::with_vault(Vault::at(base.join(who).join("voip")));
-            let u = h.vault.create("correct horse battery").unwrap();
-            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), keep: 604_800, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
-            h.on_unlocked(u);
-            h
-        };
-        let mut ann_h = hist_for("ann", &ann_dir, &book);
-        let mut bo_h = hist_for("bo", &bo_dir, &book);
-        let mut cy_book = book.clone();
-        cy_book.insert(cy_key.clone(), "Cy".into());
-        let mut cy_h = hist_for("cy", &cy_dir, &cy_book);
         // Bo kept what Dee said last night, in this room.
         let dee = Identity::load_or_make(&dee_dir).unwrap();
         let last_night = roomhist::now_ms() - 20 * 3600 * 1000;
         let dee_said = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Dee".into(), x: "see you all tomorrow".into(), ..Default::default() }
             .signed(&room_id, &dee);
-        bo_h.unlocked.as_mut().unwrap().put_room(SavedRoom { dir: roomhist::new_uid(), ..saved.clone() }).unwrap();
-        bo_h.unlocked.as_ref().unwrap().append(&room_id, &[dee_said.clone()]).unwrap();
+        // Each keeps their own copy, with their own password.
+        let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>, kept: &[Rec]| {
+            let mut h = Hist::with_store(Store::at(base.join(who).join("voip")));
+            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
+            let o = h.store.create(saved.clone(), &format!("{who}'s own password")).unwrap();
+            o.append(kept).unwrap();
+            h.on_opened(o);
+            h
+        };
+        let mut ann_h = hist_for("ann", &ann_dir, &book, &[]);
+        let mut bo_h = hist_for("bo", &bo_dir, &book, std::slice::from_ref(&dee_said));
+        let mut cy_book = book.clone();
+        cy_book.insert(cy_key.clone(), "Cy".into());
+        let mut cy_h = hist_for("cy", &cy_dir, &cy_book, &[]);
         // And a forged one, "from Ann", signed by someone else: never accepted.
         let forged = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Ann".into(), a: ann_key.clone(), x: "forged".into(), ..Default::default() };
         let forged = Rec { s: Identity::new_random().sign(b"x"), ..forged };
@@ -2087,11 +2086,20 @@ mod tests {
         round(&mut [(&mut ann, &mut ann_h), (&mut bo, &mut bo_h), (&mut cy, &mut cy_h)], &mut relayed);
         assert!(!view(&bo_h).iter().any(|m| m["text"] == "tonight at 8"), "gone from Bo's copy too");
 
-        // It's all on disk for next time, sealed: Bo locks, unlocks, and has it.
+        // Ann forgot her password: a new one starts her copy from scratch,
+        // and Bo's copy fills it in again.
+        let o = ann_h.store.create(ann_h.details().unwrap(), "ann's new password").unwrap();
+        ann_h.on_opened(o);
+        assert!(view(&ann_h).is_empty());
+        round(&mut [(&mut ann, &mut ann_h), (&mut bo, &mut bo_h), (&mut cy, &mut cy_h)], &mut relayed);
+        assert!(view(&ann_h).iter().any(|m| m["text"] == "see you all tomorrow"), "refilled from Bo");
+        assert!(ann_h.store.unlock(&room_id, "ann's own password").is_err(), "the old copy is gone");
+
+        // It's all on disk for next time, sealed: Bo leaves (the key goes
+        // from memory), unlocks again, and has it.
         bo_h.leave_room();
-        bo_h.lock();
-        let u = bo_h.vault.unlock("correct horse battery").unwrap();
-        let h = u.load(&room_id);
+        let o = bo_h.store.unlock(&room_id, "bo's own password").unwrap();
+        let h = o.load();
         assert!(h.has(&dee_said.u) && h.has(&uid));
         drop(room);
         let _ = std::fs::remove_dir_all(base);

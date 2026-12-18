@@ -125,16 +125,9 @@ impl Hub {
                 }
                 self.members = list;
             }
-            HubEvent::Book { book, gone, keep } => {
+            HubEvent::Book { book, gone } => {
                 self.book = book;
                 self.gone = gone;
-                // The hub's history setting: our saved copy keeps the newest.
-                hubstore::merge_keep(&mut self.keep, keep);
-                if let Some(s) = self.saved_id.as_ref().and_then(|id| self.saved.iter_mut().find(|s| s.id == *id)) {
-                    if hubstore::merge_keep(&mut s.keep, keep) {
-                        let _ = self.store.store(s);
-                    }
-                }
                 // Our saved copy catches up: whoever came back after a while
                 // gets everyone added since, and nothing older wins.
                 let new = self.saved_id.clone().and_then(|id| self.learn(&id, &self.book.clone(), &self.gone.clone()));

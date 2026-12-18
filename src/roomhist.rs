@@ -1,24 +1,26 @@
 //! Saved voice room history: what was said in a saved room, kept on this PC
 //! encrypted, and merged with the copies other members kept.
 //!
-//! Nothing here is ever written to disk in plain text, not even for a moment:
+//! Nothing here is ever written to disk in plain text, not even for a moment,
+//! except a saved room's id, its hub and its name (so it can be listed and
+//! found before it's unlocked):
 //!
-//! - **The history key**: 32 random bytes, made once. It encrypts everything
-//!   below. It's kept in `voip/vault.json` only locked with a key made from
-//!   the history password by **Argon2id** (memory-hard, so guessing passwords
-//!   on a GPU is slow and expensive). Changing the password re-locks just
-//!   that key. There is no recovery key: forgetting the password means
-//!   deleting the history ([`Vault::wipe`]) and getting it back from friends.
+//! - **Each saved room has its own password**, set by each person for their
+//!   own copy (it's never sent anywhere). The room's key, 32 random bytes,
+//!   is kept only locked with a key made from that password by **Argon2id**
+//!   (memory-hard, so guessing passwords on a GPU is slow and expensive).
+//!   There is no recovery key: forgetting the password means deleting that
+//!   room's copy ([`Store::create`] over it) and getting it back from friends.
 //! - **Sealing**: **AES-256-GCM** with a fresh random 96-bit nonce for every
 //!   piece, bound (as associated data) to what it is and which room it's
-//!   for, with a key of its own per room (HKDF-SHA256 from the history key).
-//!   Any change to a sealed piece, even one bit, makes it refuse to open.
-//! - **On disk**, in the data folder: `voip/vault.json` (the Argon2id
-//!   settings, its salt, and the locked history key), `voip/index.bin` (the
-//!   saved rooms: names, hubs, channels; sealed), and one folder per saved
-//!   room with a random name, `voip/rooms/<random>/log.bin`: every message,
-//!   edit, pin and delete, each sealed on its own and padded to a multiple of
-//!   [`PAD`] bytes, added to the end.
+//!   for. Any change to a sealed piece, even one bit, makes it refuse to open.
+//! - **On disk**, in the data folder: one folder per saved room,
+//!   `voip/rooms/<room id>/`, with `room.json` (id, hub, name, the Argon2id
+//!   settings and salt, the locked key, and the room's channels and owner,
+//!   sealed) and `log.bin`: every message, edit, pin and delete, each sealed
+//!   on its own and padded to a multiple of [`PAD`] bytes, added to the end.
+//! - A saved room lasts as long as its hub: when the hub expires or is
+//!   deleted, its rooms are deleted too ([`Store::sweep`]).
 //!
 //! What's saved is only what members could read anyway, in a saved room's
 //! text channels: never DMs, never disappearing messages (they aren't even
@@ -65,11 +67,6 @@ pub const MIN_PASSWORD: usize = 8;
 pub const PAD: usize = 128;
 /// The most messages one saved room keeps (the oldest go first).
 pub const MAX_MESSAGES: usize = 20_000;
-/// How long a hub may keep its rooms' history: off, a day, a week, 30 days,
-/// or until the hub expires (a hub lasts 13 weeks at most).
-pub const KEEP_CHOICES: [u64; 5] = [0, 86_400, 604_800, 2_592_000, crate::hubstore::MAX_LIFE];
-/// A new saved hub keeps its rooms' history this long.
-pub const DEFAULT_KEEP: u64 = 2_592_000;
 /// Limits on what a record may hold (as the room allows).
 const MAX_TEXT: usize = 2000;
 const MAX_NAME: usize = 32;
@@ -99,11 +96,6 @@ pub fn new_uid() -> String {
 
 pub fn now_ms() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
-}
-
-/// One of [`KEEP_CHOICES`] (or the nearest shorter one).
-pub fn clean_keep(secs: u64) -> u64 {
-    KEEP_CHOICES.iter().copied().filter(|k| *k <= secs).max().unwrap_or(0)
 }
 
 // ------------------------------------------------------------------ sealing
@@ -160,109 +152,188 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't save the history: {e}"))
 }
 
-// -------------------------------------------------------------------- vault
+// -------------------------------------------------------------------- store
 
-#[derive(Serialize, Deserialize)]
-struct VaultFile {
+/// A saved room's file, `voip/rooms/<room id>/room.json`. Only what's needed
+/// to find it without the password is in the clear (the room's id, its hub
+/// and its name); its key is locked with the room password and its details
+/// (owner, channels) are sealed.
+#[derive(Clone, Serialize, Deserialize)]
+struct RoomFile {
     v: u32,
+    id: String,
+    hub: String,
+    name: String,
     kdf: String,
     m: u32,
     t: u32,
     p: u32,
     salt: String,
-    /// The history key, sealed with the password's key.
+    /// The room's key, sealed with the password's key.
     key: String,
+    /// The room's details ([`SavedRoom`]), sealed with the room's key.
+    meta: String,
 }
 
-const VAULT_AAD: &[u8] = b"portside-history-vault-v1";
+const ROOM_FORMAT: u32 = 2;
 
-/// The history folder (`voip/` in the data folder), locked.
+fn aad_for(label: &[u8], id: &str) -> Vec<u8> {
+    let mut a = label.to_vec();
+    a.extend_from_slice(id.as_bytes());
+    a
+}
+
+/// A saved room on this PC, as it's listed before it's unlocked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Stub {
+    pub id: String,
+    pub hub: String,
+    pub name: String,
+}
+
+/// Saved rooms on this PC (`voip/` in the data folder), each locked with its
+/// own password.
 #[derive(Clone, Debug)]
-pub struct Vault {
+pub struct Store {
     root: PathBuf,
-    /// Argon2id memory for new vaults (tests use less).
+    /// Argon2id memory for new rooms (tests use less).
     mem_kib: u32,
 }
 
-impl Default for Vault {
-    fn default() -> Vault {
-        Vault { root: crate::portable::data_dir().join("voip"), mem_kib: KDF_MEM_KIB }
+impl Default for Store {
+    fn default() -> Store {
+        Store { root: crate::portable::data_dir().join("voip"), mem_kib: KDF_MEM_KIB }
     }
 }
 
-impl Vault {
+impl Store {
     /// Somewhere else, with cheaper Argon2id (tests).
     #[cfg(test)]
-    pub fn at(root: PathBuf) -> Vault {
-        Vault { root, mem_kib: KDF_MIN_MEM_KIB }
+    pub fn at(root: PathBuf) -> Store {
+        Store { root, mem_kib: KDF_MIN_MEM_KIB }
     }
 
-    fn file(&self) -> PathBuf {
-        self.root.join("vault.json")
+    fn dir(&self, id: &str) -> Option<PathBuf> {
+        is_uid(id).then(|| self.root.join("rooms").join(id))
     }
 
-    /// True once a history password has been set on this PC.
-    pub fn exists(&self) -> bool {
-        self.file().is_file()
+    fn read(&self, id: &str) -> Option<RoomFile> {
+        let bytes = std::fs::read(self.dir(id)?.join("room.json")).ok()?;
+        let f: RoomFile = serde_json::from_slice(&bytes).ok()?;
+        (f.v == ROOM_FORMAT && f.id == id && crate::hubstore::is_id(&f.hub)).then_some(f)
     }
 
-    /// Sets the history password (the first time, or after a wipe) and unlocks.
-    pub fn create(&self, password: &str) -> Result<Unlocked, String> {
+    /// True if this room is saved on this PC.
+    #[cfg(test)]
+    pub fn exists(&self, id: &str) -> bool {
+        self.read(id).is_some()
+    }
+
+    /// The saved rooms on this PC.
+    pub fn list(&self) -> Vec<Stub> {
+        let mut out: Vec<Stub> = std::fs::read_dir(self.root.join("rooms"))
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| self.read(&e.file_name().to_string_lossy()))
+            .map(|f| Stub { name: clean_room_name(&f.name), id: f.id, hub: f.hub })
+            .collect();
+        out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.id.cmp(&b.id)));
+        out
+    }
+
+    /// Saves a room with a new password, and opens it. Any copy already on
+    /// this PC (its password forgotten) is deleted first.
+    pub fn create(&self, room: SavedRoom, password: &str) -> Result<Opened, String> {
         if password.chars().count() < MIN_PASSWORD {
             return Err(format!("Use at least {MIN_PASSWORD} characters."));
         }
-        if self.exists() {
-            return Err("A history password is already set. Unlock it, or use Forgot password.".into());
-        }
+        let room = room.clean().ok_or("That room can't be saved.")?;
+        self.delete(&room.id)?;
         let mut key = Zeroizing::new([0u8; 32]);
         OsRng.fill_bytes(key.as_mut());
-        self.lock_key(&key, password, self.mem_kib)?;
-        let u = Unlocked { root: self.root.clone(), key, rooms: Vec::new(), mem_kib: self.mem_kib };
-        u.save_index()?;
-        Ok(u)
-    }
-
-    /// Writes the vault file: the history key sealed with the password's key.
-    fn lock_key(&self, key: &[u8; 32], password: &str, mem_kib: u32) -> Result<(), String> {
         let mut salt = [0u8; 16];
         OsRng.fill_bytes(&mut salt);
-        let pk = password_key(password, &salt, mem_kib, KDF_PASSES, KDF_LANES)?;
-        let file = VaultFile {
-            v: 1,
+        let pk = password_key(password, &salt, self.mem_kib, KDF_PASSES, KDF_LANES)?;
+        let file = RoomFile {
+            v: ROOM_FORMAT,
+            id: room.id.clone(),
+            hub: room.hub.clone(),
+            name: String::new(),
             kdf: "argon2id".into(),
-            m: mem_kib,
+            m: self.mem_kib,
             t: KDF_PASSES,
             p: KDF_LANES,
             salt: b64(&salt),
-            key: b64(&seal(&pk, VAULT_AAD, key)),
+            key: b64(&seal(&pk, &aad_for(KEY_AAD, &room.id), key.as_ref())),
+            meta: String::new(),
         };
-        write_atomic(&self.file(), &serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?)
+        let dir = self.dir(&room.id).ok_or("That room can't be saved.")?;
+        let mut o = Opened { dir, key, room: room.clone(), file };
+        o.write()?;
+        Ok(o)
     }
 
-    /// Unlocks with the password. Takes about a second (on purpose).
-    pub fn unlock(&self, password: &str) -> Result<Unlocked, String> {
-        let bytes = std::fs::read(self.file()).map_err(|_| "No history password is set yet.".to_string())?;
-        let f: VaultFile = serde_json::from_slice(&bytes).map_err(|_| "The history's key file is damaged.".to_string())?;
-        if f.v != 1 || f.kdf != "argon2id" || !(KDF_MIN_MEM_KIB..=KDF_MAX_MEM_KIB).contains(&f.m) || !(1..=10).contains(&f.t) || !(1..=8).contains(&f.p) {
-            return Err("The history's key file is damaged.".into());
+    /// Opens a saved room with its password. Takes about a second (on purpose).
+    pub fn unlock(&self, id: &str, password: &str) -> Result<Opened, String> {
+        let f = self.read(id).ok_or("That room isn't saved on this PC.")?;
+        if f.kdf != "argon2id" || !(KDF_MIN_MEM_KIB..=KDF_MAX_MEM_KIB).contains(&f.m) || !(1..=10).contains(&f.t) || !(1..=8).contains(&f.p) {
+            return Err("This room's saved copy is damaged.".into());
         }
-        let salt = unb64(&f.salt).filter(|s| s.len() >= 16).ok_or("The history's key file is damaged.")?;
+        let salt = unb64(&f.salt).filter(|s| s.len() >= 16).ok_or("This room's saved copy is damaged.")?;
         let pk = password_key(password, &salt, f.m, f.t, f.p)?;
-        let plain = unb64(&f.key).and_then(|k| open(&pk, VAULT_AAD, &k)).ok_or("That's not the history password.")?;
-        let key: [u8; 32] = plain.as_slice().try_into().map_err(|_| "The history's key file is damaged.".to_string())?;
-        let mut u = Unlocked { root: self.root.clone(), key: Zeroizing::new(key), rooms: Vec::new(), mem_kib: self.mem_kib };
-        u.load_index()?;
-        Ok(u)
+        let plain = unb64(&f.key).and_then(|k| open(&pk, &aad_for(KEY_AAD, id), &k)).ok_or("That's not this room's password.")?;
+        let key: [u8; 32] = plain.as_slice().try_into().map_err(|_| "This room's saved copy is damaged.".to_string())?;
+        let key = Zeroizing::new(key);
+        let meta = unb64(&f.meta).and_then(|m| open(&key, &aad_for(META_AAD, id), &m)).ok_or("This room's saved copy is damaged.")?;
+        let room: SavedRoom = serde_json::from_slice(&meta).map_err(|_| "This room's saved copy is damaged.".to_string())?;
+        let room = room.clean().filter(|r| r.id == id && r.hub == f.hub).ok_or("This room's saved copy is damaged.")?;
+        Ok(Opened { dir: self.dir(id).ok_or("That room isn't saved on this PC.")?, key, room, file: f })
     }
 
-    /// Forgot password: deletes all saved history on this PC, and the key file.
-    pub fn wipe(&self) -> Result<(), String> {
-        match std::fs::remove_dir_all(&self.root) {
+    /// Deletes a saved room from this PC, history and all.
+    pub fn delete(&self, id: &str) -> Result<(), String> {
+        let Some(dir) = self.dir(id) else { return Ok(()) };
+        match std::fs::remove_dir_all(dir) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(format!("Couldn't delete the history: {e}")),
+            Err(e) => Err(format!("Couldn't delete the saved room: {e}")),
         }
     }
+
+    /// Deletes the saved rooms of hubs that are gone (expired or deleted),
+    /// and anything else in the folder that isn't a saved room (cut short by
+    /// a crash, or 0.20.7's single history password, whose rooms can't be
+    /// moved over without it). Returns how many rooms went.
+    pub fn sweep(&self, hubs: &[String]) -> usize {
+        let mut gone = 0;
+        for e in std::fs::read_dir(self.root.join("rooms")).into_iter().flatten().flatten() {
+            let name = e.file_name().to_string_lossy().to_string();
+            match self.read(&name) {
+                Some(f) if hubs.contains(&f.hub) => {}
+                Some(_) => {
+                    gone += 1;
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+                None => {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        for old in ["vault.json", "index.bin", "vault.part", "index.part"] {
+            let _ = std::fs::remove_file(self.root.join(old));
+        }
+        gone
+    }
+}
+
+const KEY_AAD: &[u8] = b"portside-room-key-v2";
+const META_AAD: &[u8] = b"portside-room-meta-v2";
+const LOG_AAD: &[u8] = b"portside-room-log-v2";
+
+fn clean_room_name(name: &str) -> String {
+    let n = crate::voip::server::clean(name, MAX_ROOM_NAME);
+    if n.is_empty() { "Hangout".into() } else { n }
 }
 
 // ------------------------------------------------------------- saved rooms
@@ -279,19 +350,17 @@ pub struct Chan {
     pub ttl: u64,
 }
 
-/// A saved room: everything needed to open it again, and to find its history.
+/// A saved room: everything needed to open it again.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedRoom {
     pub id: String,
-    /// The saved hub it belongs to (its retention, its address book).
+    /// The saved hub it belongs to (its life, its address book).
     pub hub: String,
     pub name: String,
-    /// The signing key (base64) of whoever saved it first: they can delete
+    /// The signing key (base64) of whoever made it: they can delete
     /// anyone's message for everyone, like a host.
     #[serde(default)]
     pub owner: String,
-    /// Its folder under `voip/rooms/` (random, so it says nothing).
-    pub dir: String,
     #[serde(default)]
     pub chans: Vec<Chan>,
     /// Voice channel names, General first.
@@ -302,13 +371,10 @@ pub struct SavedRoom {
 impl SavedRoom {
     /// Checks a room's details as they come from the room or the page.
     pub fn clean(mut self) -> Option<SavedRoom> {
-        if !is_uid(&self.id) || !crate::hubstore::is_id(&self.hub) || !is_uid(&self.dir) {
+        if !is_uid(&self.id) || !crate::hubstore::is_id(&self.hub) {
             return None;
         }
-        self.name = crate::voip::server::clean(&self.name, MAX_ROOM_NAME);
-        if self.name.is_empty() {
-            self.name = "Hangout".into();
-        }
+        self.name = clean_room_name(&self.name);
         if !self.owner.is_empty() && !is_key(&self.owner) {
             self.owner.clear();
         }
@@ -333,108 +399,60 @@ pub fn is_key(s: &str) -> bool {
     s.len() == 44 && unb64(s).is_some_and(|b| b.len() == 32 && VerifyingKey::from_bytes(b.as_slice().try_into().unwrap()).is_ok())
 }
 
-const INDEX_AAD: &[u8] = b"portside-history-index-v1";
-
-/// The history, unlocked: its key (cleared from memory when dropped) and the
-/// saved rooms.
-pub struct Unlocked {
-    root: PathBuf,
+/// A saved room, unlocked: its key (cleared from memory when dropped), its
+/// details, and its history log.
+pub struct Opened {
+    dir: PathBuf,
     key: Zeroizing<[u8; 32]>,
-    rooms: Vec<SavedRoom>,
-    mem_kib: u32,
+    room: SavedRoom,
+    file: RoomFile,
 }
 
-impl std::fmt::Debug for Unlocked {
+impl std::fmt::Debug for Opened {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("Unlocked").field("rooms", &self.rooms.len()).finish_non_exhaustive()
+        f.debug_struct("Opened").field("room", &self.room.id).finish_non_exhaustive()
     }
 }
 
-impl Unlocked {
-    fn index_file(&self) -> PathBuf {
-        self.root.join("index.bin")
+impl Opened {
+    pub fn room(&self) -> &SavedRoom {
+        &self.room
     }
 
-    fn load_index(&mut self) -> Result<(), String> {
-        let Ok(bytes) = std::fs::read(self.index_file()) else {
-            self.rooms.clear();
-            return Ok(());
-        };
-        let k = subkey(&self.key, "index", "");
-        let plain = open(&k, INDEX_AAD, &bytes).ok_or("The saved rooms list is damaged.")?;
-        let list: Vec<SavedRoom> = serde_json::from_slice(&plain).map_err(|_| "The saved rooms list is damaged.".to_string())?;
-        self.rooms = list.into_iter().filter_map(SavedRoom::clean).collect();
-        Ok(())
+    /// Writes `room.json` again: its name and sealed details.
+    fn write(&mut self) -> Result<(), String> {
+        self.file.name = self.room.name.clone();
+        let plain = Zeroizing::new(pad(serde_json::to_vec(&self.room).map_err(|e| e.to_string())?));
+        self.file.meta = b64(&seal(&self.key, &aad_for(META_AAD, &self.room.id), &plain));
+        write_atomic(&self.dir.join("room.json"), &serde_json::to_vec_pretty(&self.file).map_err(|e| e.to_string())?)
     }
 
-    fn save_index(&self) -> Result<(), String> {
-        let k = subkey(&self.key, "index", "");
-        let plain = Zeroizing::new(pad(serde_json::to_vec(&self.rooms).map_err(|e| e.to_string())?));
-        write_atomic(&self.index_file(), &seal(&k, INDEX_AAD, &plain))
-    }
-
-    pub fn rooms(&self) -> &[SavedRoom] {
-        &self.rooms
-    }
-
-    pub fn room(&self, id: &str) -> Option<&SavedRoom> {
-        self.rooms.iter().find(|r| r.id == id)
-    }
-
-    /// Saves a room, or updates its name and channels.
+    /// Updates the room's name and channels (its id, hub and owner stay).
     pub fn put_room(&mut self, room: SavedRoom) -> Result<(), String> {
         let room = room.clean().ok_or("That room can't be saved.")?;
-        match self.rooms.iter_mut().find(|r| r.id == room.id) {
-            Some(r) if *r == room => return Ok(()),
-            Some(r) => {
-                // The folder and owner it was saved with stay.
-                let (dir, owner) = (r.dir.clone(), if r.owner.is_empty() { room.owner.clone() } else { r.owner.clone() });
-                *r = SavedRoom { dir, owner, ..room };
-            }
-            None => self.rooms.push(room),
+        let owner = if self.room.owner.is_empty() { room.owner.clone() } else { self.room.owner.clone() };
+        let room = SavedRoom { id: self.room.id.clone(), hub: self.room.hub.clone(), owner, ..room };
+        if room == self.room {
+            return Ok(());
         }
-        self.save_index()
+        self.room = room;
+        self.write()
     }
 
-    /// Deletes a saved room and its history.
-    pub fn remove_room(&mut self, id: &str) -> Result<(), String> {
-        let Some(pos) = self.rooms.iter().position(|r| r.id == id) else { return Ok(()) };
-        let r = self.rooms.remove(pos);
-        let _ = std::fs::remove_dir_all(self.root.join("rooms").join(&r.dir));
-        self.save_index()
+    fn log_file(&self) -> PathBuf {
+        self.dir.join("log.bin")
     }
 
-    /// Deletes the saved rooms of hubs that are gone (expired or deleted),
-    /// history and all. Returns how many went.
-    pub fn sweep(&mut self, hubs: &[String]) -> usize {
-        let gone: Vec<String> = self.rooms.iter().filter(|r| !hubs.contains(&r.hub)).map(|r| r.id.clone()).collect();
-        for id in &gone {
-            let _ = self.remove_room(id);
-        }
-        // Folders nothing points at (a crash between steps).
-        if let Ok(entries) = std::fs::read_dir(self.root.join("rooms")) {
-            for e in entries.flatten() {
-                let name = e.file_name().to_string_lossy().to_string();
-                if !self.rooms.iter().any(|r| r.dir == name) {
-                    let _ = std::fs::remove_dir_all(e.path());
-                }
-            }
-        }
-        gone.len()
+    fn log_key(&self) -> Zeroizing<[u8; 32]> {
+        subkey(&self.key, "log", &self.room.id)
     }
 
-    fn log_file(&self, room: &SavedRoom) -> PathBuf {
-        self.root.join("rooms").join(&room.dir).join("log.bin")
-    }
-
-    /// A saved room's history, read back from its log.
-    pub fn load(&self, id: &str) -> History {
-        let mut h = History::default();
-        let Some(room) = self.room(id) else { return h };
-        h.owner = room.owner.clone();
-        let Ok(bytes) = std::fs::read(self.log_file(room)) else { return h };
-        let k = subkey(&self.key, "room", &room.id);
-        let aad = log_aad(&room.id);
+    /// The room's history, read back from its log.
+    pub fn load(&self) -> History {
+        let mut h = History { owner: self.room.owner.clone(), ..Default::default() };
+        let Ok(bytes) = std::fs::read(self.log_file()) else { return h };
+        let k = self.log_key();
+        let aad = aad_for(LOG_AAD, &self.room.id);
         let mut at = 0;
         let mut recs = Vec::new();
         while at + 4 <= bytes.len() {
@@ -460,36 +478,31 @@ impl Unlocked {
         h
     }
 
-    /// Adds records to a saved room's log.
-    pub fn append(&self, id: &str, recs: &[Rec]) -> Result<(), String> {
+    /// Adds records to the log.
+    pub fn append(&self, recs: &[Rec]) -> Result<(), String> {
         if recs.is_empty() {
             return Ok(());
         }
-        let room = self.room(id).ok_or("That room isn't saved.")?;
-        let path = self.log_file(room);
-        if let Some(d) = path.parent() {
-            std::fs::create_dir_all(d).map_err(|e| format!("Couldn't save the history: {e}"))?;
-        }
-        let bytes = self.frames(room, recs)?;
+        std::fs::create_dir_all(&self.dir).map_err(|e| format!("Couldn't save the history: {e}"))?;
+        let bytes = self.frames(recs)?;
         use std::io::Write;
-        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("Couldn't save the history: {e}"))?;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(self.log_file()).map_err(|e| format!("Couldn't save the history: {e}"))?;
         f.write_all(&bytes).map_err(|e| format!("Couldn't save the history: {e}"))
     }
 
-    /// Writes a saved room's log again with only what it holds now (after
-    /// edits, deletes, expiry or damage).
-    pub fn compact(&self, id: &str, h: &mut History) -> Result<(), String> {
-        let room = self.room(id).ok_or("That room isn't saved.")?;
-        let bytes = self.frames(room, &h.records())?;
-        write_atomic(&self.log_file(room), &bytes)?;
+    /// Writes the log again with only what it holds now (after edits,
+    /// deletes, expiry or damage).
+    pub fn compact(&self, h: &mut History) -> Result<(), String> {
+        let bytes = self.frames(&h.records())?;
+        write_atomic(&self.log_file(), &bytes)?;
         h.dirty = 0;
         h.damaged = false;
         Ok(())
     }
 
-    fn frames(&self, room: &SavedRoom, recs: &[Rec]) -> Result<Vec<u8>, String> {
-        let k = subkey(&self.key, "room", &room.id);
-        let aad = log_aad(&room.id);
+    fn frames(&self, recs: &[Rec]) -> Result<Vec<u8>, String> {
+        let k = self.log_key();
+        let aad = aad_for(LOG_AAD, &self.room.id);
         let mut out = Vec::new();
         for r in recs {
             let plain = Zeroizing::new(pad(serde_json::to_vec(r).map_err(|e| e.to_string())?));
@@ -499,20 +512,6 @@ impl Unlocked {
         }
         Ok(out)
     }
-
-    /// Sets a new history password (the history itself stays as it is).
-    pub fn change_password(&self, password: &str) -> Result<(), String> {
-        if password.chars().count() < MIN_PASSWORD {
-            return Err(format!("Use at least {MIN_PASSWORD} characters."));
-        }
-        Vault { root: self.root.clone(), mem_kib: self.mem_kib }.lock_key(&self.key, password, self.mem_kib)
-    }
-}
-
-fn log_aad(room: &str) -> Vec<u8> {
-    let mut a = b"portside-history-log-v1".to_vec();
-    a.extend_from_slice(room.as_bytes());
-    a
 }
 
 /// Pads JSON with spaces (which JSON ignores) to a multiple of [`PAD`].
@@ -1038,7 +1037,6 @@ mod tests {
             hub: hub_id(),
             name: "Kit's room".into(),
             owner: owner.into(),
-            dir: new_uid(),
             chans: vec![Chan { uid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["General".into()],
         }
@@ -1053,24 +1051,24 @@ mod tests {
         format!("{n:02x}").repeat(16)
     }
 
-    /// Everything written to disk is sealed: no message text, room name,
-    /// channel name or person's name can be found in any file, and the
-    /// password unlocks it again while a wrong one doesn't.
+    /// Everything written to disk is sealed: no message text, channel name
+    /// or person's name can be found in any file (only the room's id, hub
+    /// and name are in the clear, so it can be listed), and the password
+    /// unlocks it again while a wrong one doesn't.
     #[test]
     fn nothing_readable_is_ever_written_to_disk() {
         let root = tmp("plain");
-        let v = Vault::at(root.clone());
-        assert!(v.create("short").is_err(), "too short");
-        let mut u = v.create("correct horse battery").unwrap();
+        let s = Store::at(root.clone());
         let me = Identity::new_random();
-        u.put_room(saved_room(&me.public())).unwrap();
+        assert!(s.create(saved_room(&me.public()), "short").is_err(), "too short");
+        let o = s.create(saved_room(&me.public()), "correct horse battery").unwrap();
         let secret_text = "the treasure is under the oak tree";
         let recs = vec![msg(&me, &uid(1), 1_000_000, secret_text), msg(&me, &uid(2), 1_000_500, "second message")];
-        u.append(&room_id(), &recs).unwrap();
-        let mut h = u.load(&room_id());
+        o.append(&recs).unwrap();
+        let mut h = o.load();
         assert_eq!(h.len(), 2);
-        u.compact(&room_id(), &mut h).unwrap();
-        drop(u);
+        o.compact(&mut h).unwrap();
+        drop(o);
 
         fn walk(d: &Path, out: &mut Vec<PathBuf>) {
             for e in std::fs::read_dir(d).unwrap().flatten() {
@@ -1083,27 +1081,23 @@ mod tests {
         }
         let mut files = Vec::new();
         walk(&root, &mut files);
-        assert!(files.len() >= 3, "vault, index and a log: {files:?}");
+        assert_eq!(files.len(), 2, "room.json and a log: {files:?}");
         for f in &files {
             let bytes = std::fs::read(f).unwrap();
-            for needle in ["treasure", "oak tree", "second message", "Kit's room", "general", "Kit", "General", &room_id(), &hub_id()] {
+            for needle in ["treasure", "oak tree", "second message", "general", "Kit\"", "General", &me.public()] {
                 assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()), "{needle:?} is readable in {f:?}");
             }
-        }
-        // Folder names say nothing either.
-        for f in &files {
-            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
-            assert!(!rel.contains(&room_id()) && !rel.contains(&hub_id()), "{rel}");
         }
         // Each record is padded: the log's size is a whole number of padded pieces.
         let log = files.iter().find(|f| f.ends_with("log.bin")).unwrap();
         let len = std::fs::read(log).unwrap().len();
         assert_eq!((len - 2 * (4 + NONCE + TAG)) % PAD, 0);
 
-        assert_eq!(v.unlock("wrong password").unwrap_err(), "That's not the history password.");
-        let u = v.unlock("correct horse battery").unwrap();
-        assert_eq!(u.rooms().len(), 1);
-        assert_eq!(u.load(&room_id()).view("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 10)[0]["text"], secret_text);
+        assert_eq!(s.list(), vec![Stub { id: room_id(), hub: hub_id(), name: "Kit's room".into() }]);
+        assert_eq!(s.unlock(&room_id(), "wrong password").unwrap_err(), "That's not this room's password.");
+        let o = s.unlock(&room_id(), "correct horse battery").unwrap();
+        assert_eq!(o.room(), &saved_room(&me.public()));
+        assert_eq!(o.load().view("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 10)[0]["text"], secret_text);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1113,55 +1107,62 @@ mod tests {
     #[test]
     fn tampering_is_caught() {
         let root = tmp("tamper");
-        let v = Vault::at(root.clone());
-        let mut u = v.create("correct horse battery").unwrap();
+        let s = Store::at(root.clone());
         let me = Identity::new_random();
-        let room = saved_room(&me.public());
-        u.put_room(room.clone()).unwrap();
-        u.append(&room_id(), &[msg(&me, &uid(1), 1_000_000, "one"), msg(&me, &uid(2), 2_000_000, "two")]).unwrap();
-        let log = root.join("rooms").join(&room.dir).join("log.bin");
+        let o = s.create(saved_room(&me.public()), "correct horse battery").unwrap();
+        o.append(&[msg(&me, &uid(1), 1_000_000, "one"), msg(&me, &uid(2), 2_000_000, "two")]).unwrap();
+        let log = root.join("rooms").join(room_id()).join("log.bin");
         let mut bytes = std::fs::read(&log).unwrap();
         let first = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
         let second = 4 + first + 4 + 20;
         bytes[second] ^= 1;
         std::fs::write(&log, &bytes).unwrap();
-        let h = u.load(&room_id());
+        let h = o.load();
         assert_eq!(h.len(), 1);
         assert!(h.damaged);
-        // The key file: a changed key can't be opened with the password.
-        let vf = root.join("vault.json");
-        let mut j: Value = serde_json::from_slice(&std::fs::read(&vf).unwrap()).unwrap();
-        let mut k = unb64(j["key"].as_str().unwrap()).unwrap();
-        k[20] ^= 1;
-        j["key"] = json!(b64(&k));
-        std::fs::write(&vf, j.to_string()).unwrap();
-        assert!(v.unlock("correct horse battery").is_err());
+        // The room file: changed details, or a changed key, don't open.
+        let rf = root.join("rooms").join(room_id()).join("room.json");
+        let orig: Value = serde_json::from_slice(&std::fs::read(&rf).unwrap()).unwrap();
+        for field in ["key", "meta"] {
+            let mut j = orig.clone();
+            let mut k = unb64(j[field].as_str().unwrap()).unwrap();
+            k[20] ^= 1;
+            j[field] = json!(b64(&k));
+            std::fs::write(&rf, j.to_string()).unwrap();
+            assert!(s.unlock(&room_id(), "correct horse battery").is_err(), "{field}");
+        }
         // A file asking for cheap Argon2id is refused.
+        let mut j = orig.clone();
         j["m"] = json!(8);
-        std::fs::write(&vf, j.to_string()).unwrap();
-        assert_eq!(v.unlock("correct horse battery").unwrap_err(), "The history's key file is damaged.");
+        std::fs::write(&rf, j.to_string()).unwrap();
+        assert_eq!(s.unlock(&room_id(), "correct horse battery").unwrap_err(), "This room's saved copy is damaged.");
+        // Moving one room's file to another room's folder doesn't open either.
+        let mut j = orig.clone();
+        j["id"] = json!(uid(7));
+        let other = root.join("rooms").join(uid(7));
+        std::fs::create_dir_all(&other).unwrap();
+        std::fs::write(other.join("room.json"), j.to_string()).unwrap();
+        assert!(s.unlock(&uid(7), "correct horse battery").is_err());
         let _ = std::fs::remove_dir_all(root);
     }
 
-    /// Forgot password: everything goes, and a new password starts fresh.
+    /// Forgot a room's password: a new one deletes the old copy and starts
+    /// fresh; other rooms aren't touched.
     #[test]
-    fn forgetting_the_password_deletes_the_history() {
+    fn forgetting_a_password_deletes_that_rooms_copy() {
         let root = tmp("forgot");
-        let v = Vault::at(root.clone());
-        let mut u = v.create("correct horse battery").unwrap();
-        u.put_room(saved_room("")).unwrap();
-        drop(u);
-        v.wipe().unwrap();
-        assert!(!v.exists());
-        assert!(!root.exists());
-        let u = v.create("a brand new password").unwrap();
-        assert!(u.rooms().is_empty());
-        // Changing the password keeps the history.
-        let mut u = u;
-        u.put_room(saved_room("")).unwrap();
-        u.change_password("another new password").unwrap();
-        assert!(v.unlock("a brand new password").is_err());
-        assert_eq!(v.unlock("another new password").unwrap().rooms().len(), 1);
+        let s = Store::at(root.clone());
+        let me = Identity::new_random();
+        let o = s.create(saved_room(""), "correct horse battery").unwrap();
+        o.append(&[msg(&me, &uid(1), 5, "x")]).unwrap();
+        let other = SavedRoom { id: uid(8), ..saved_room("") };
+        s.create(other.clone(), "the other password").unwrap();
+        assert!(s.exists(&room_id()));
+        let o = s.create(saved_room(""), "a brand new password").unwrap();
+        assert!(o.load().is_empty());
+        assert!(s.unlock(&room_id(), "correct horse battery").is_err());
+        assert!(s.unlock(&room_id(), "a brand new password").is_ok());
+        assert_eq!(s.unlock(&uid(8), "the other password").unwrap().room(), &other);
         let _ = std::fs::remove_dir_all(root);
     }
 
@@ -1241,8 +1242,6 @@ mod tests {
         let mut bad_kind = good.clone();
         bad_kind.f = "exe".into();
         assert!(!bad_kind.verify(&room));
-        assert_eq!(clean_keep(100_000), 86_400);
-        assert_eq!(clean_keep(u64::MAX), crate::hubstore::MAX_LIFE);
         assert_eq!(stand_in(file_kind("cat.PNG")), "Old photo no longer available");
         assert_eq!(stand_in(file_kind("clip.mp4")), "Old video no longer available");
         assert_eq!(stand_in(file_kind("notes.txt")), "Old file no longer available");
@@ -1251,26 +1250,34 @@ mod tests {
     #[test]
     fn saved_rooms_and_hubs() {
         let root = tmp("rooms");
-        let v = Vault::at(root.clone());
-        let mut u = v.create("correct horse battery").unwrap();
-        let mut r = saved_room("");
-        u.put_room(r.clone()).unwrap();
-        // Updating keeps its folder.
-        let dir = r.dir.clone();
-        r.dir = new_uid();
+        let s = Store::at(root.clone());
+        let owner = Identity::new_random();
+        let mut r = saved_room(&owner.public());
+        let mut o = s.create(r.clone(), "correct horse battery").unwrap();
+        // Updating keeps its id, hub and owner.
         r.name = "Renamed".into();
-        u.put_room(r.clone()).unwrap();
-        assert_eq!(u.room(&room_id()).unwrap().dir, dir);
-        assert_eq!(u.room(&room_id()).unwrap().name, "Renamed");
-        u.append(&room_id(), &[msg(&Identity::new_random(), &uid(1), 5, "x")]).unwrap();
-        assert!(root.join("rooms").join(&dir).is_dir());
-        // A bad room isn't saved.
-        assert!(u.put_room(SavedRoom { id: "../x".into(), ..r.clone() }).is_err());
+        r.owner = Identity::new_random().public();
+        r.hub = uid(5);
+        o.put_room(r.clone()).unwrap();
+        assert_eq!(o.room().name, "Renamed");
+        assert_eq!(o.room().owner, owner.public());
+        assert_eq!(o.room().hub, hub_id());
+        assert_eq!(s.list()[0].name, "Renamed");
+        o.append(&[msg(&Identity::new_random(), &uid(1), 5, "x")]).unwrap();
+        // A bad room isn't saved, and bad ids reach no folder.
+        assert!(s.create(SavedRoom { id: "../x".into(), ..r.clone() }, "correct horse battery").is_err());
+        assert!(!s.exists("../x"));
+        // Leftovers (0.20.7's files, a folder cut short) are cleared.
+        std::fs::write(root.join("vault.json"), "{}").unwrap();
+        std::fs::create_dir_all(root.join("rooms").join(uid(3))).unwrap();
+        assert_eq!(s.sweep(&[hub_id()]), 0);
+        assert!(!root.join("vault.json").exists());
+        assert!(!root.join("rooms").join(uid(3)).exists());
+        assert!(s.exists(&room_id()));
         // Its hub went: the room and its history go too.
-        assert_eq!(u.sweep(&[hub_id()]), 0);
-        assert_eq!(u.sweep(&[]), 1);
-        assert!(u.rooms().is_empty());
-        assert!(!root.join("rooms").join(&dir).exists());
+        assert_eq!(s.sweep(&[]), 1);
+        assert!(s.list().is_empty());
+        assert!(!root.join("rooms").join(room_id()).exists());
         let _ = std::fs::remove_dir_all(root);
     }
 

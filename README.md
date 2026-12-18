@@ -214,20 +214,31 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   when the time is up; each shows ⏱ and how long it has left.
 - Everyone in a room needs Portside 0.20.6 or later (room protocol v6, for
   end-to-end encryption); older versions are told to update.
-- **Saved rooms and history** (0.20.7): in a room that was opened from a hub,
-  the host can press **Save this room**. Its channels and text history are
-  then kept in `data/voip` by everyone who has set a **history password**
-  (8 characters or more), and the room shows up in the hub's tile, where
-  **Join** opens it again: whoever clicks first hosts it, and the others join
-  them. Copies merge: when you join, the people there send you what you
-  missed and you send them what they missed, so everyone ends up with the
-  same history. Only people in the hub's address book get or give history.
-  - On disk everything is sealed with AES-256-GCM under a random key, and that
-    key is sealed with one made from your password by Argon2id (256 MiB,
-    3 passes). Portside uses audited libraries for both (RustCrypto `aes-gcm`
-    and `argon2`); tests check them against the official NIST and RFC test
-    vectors and check that nothing readable is ever written. The history is
-    locked again when Portside closes.
+- **Temporary or Saved** (0.20.8): when you make a room, pick **Temporary**
+  (the default: everything stays in memory and is gone when the room ends;
+  nothing is written to disk) or **Saved**. Saved asks which of your saved
+  hubs it belongs to, and a password. The room lasts as long as that hub
+  does, and shows up under **Saved rooms** on the VOIP page, where **Open**
+  asks for its password and opens it again: if someone in the hub already
+  has it open you join them, otherwise you host it.
+  - **Everyone keeps their own copy, with their own password.** When you
+    join a saved room in one of your hubs, Portside checks whether you kept
+    it before: if so it asks for your password, if not it asks you to set
+    one (or **Not now**). The people there send you what you missed, and
+    you send them what they missed, so everyone ends up with the same
+    history. Only people in the hub's address book get or give history.
+  - **Forgot password**: type a new one instead. Your old copy is deleted
+    and filled in again from the others (when you're reopening it yourself,
+    the chat starts again and fills in when they join).
+  - On disk, `voip/rooms/<room id>/` holds `room.json` and `log.bin`. Only
+    the room's id, hub and name are readable; everything else (channels,
+    every message, edit, pin and delete) is sealed with AES-256-GCM under
+    the room's own random key, and that key is sealed with one made from
+    your password by Argon2id (256 MiB, 3 passes). Portside uses audited
+    libraries for both (RustCrypto `aes-gcm` and `argon2`); tests check them
+    against the official NIST and RFC test vectors and check that nothing
+    readable is ever written. The key is only in memory while you're in
+    the room.
   - Every saved message is signed by its author (Ed25519, one key per person
     per hub, published in the hub's address book), so nobody can slip a fake
     or edited message into someone else's copy. Edits by the author, pins,
@@ -235,17 +246,11 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   - Files, photos and videos are never saved: they show as *Old photo no
     longer available* (or video, file). Messages in channels with a
     disappearing timer, and DMs, aren't saved at all. Reactions aren't saved.
-  - **How long it's kept** is set per hub in its tile (1 day, 1 week, 30 days
-    or as long as the hub lasts; 30 days by default). Anyone who saved the hub
-    can change it, the newest change wins, and it can't outlast the hub. When
-    a hub is deleted or expires, its saved rooms go too.
-  - **Forgot password** deletes your saved history and saved rooms list; you
-    set a new password and get the history back from the others the next
-    time you're in the room with them.
-  - Not in this version: unlocking automatically on this PC, and saving DMs.
+  - When a hub is deleted or expires, its saved rooms go too.
   - The host still sees what it sees in any room, plus that a room is saved
     and when sealed history blobs pass between two people (not what's in
-    them). Sharing history needs Portside 0.20.7 for everyone involved.
+    them). Saved rooms need Portside 0.20.8 for everyone involved; 0.20.7's
+    saved history (one password for everything) is cleared on update.
 - **Share screen**: pick a whole **screen** or one **window** (a game, a
   browser...). A window keeps streaming when other windows cover it; when it's
   minimized, Windows and macOS stop drawing it, so viewers keep the last

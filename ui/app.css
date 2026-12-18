@@ -3114,9 +3114,11 @@ select.input { padding: 7px 9px; }
 .dc-safety { display: block; font-size: 15px; letter-spacing: 0.04em; line-height: 1.7; word-spacing: 6px; padding: 12px; margin: 10px 0; border-radius: 8px; background: var(--dc-bg-pill, rgba(127,127,127,0.12)); color: var(--dc-ink); text-align: center; user-select: all; }
 
 /* Saved room history */
-.hist-rooms .peers-head { gap: 8px; align-items: center; }
-.hist-keep { display: inline-flex; gap: 6px; align-items: center; }
-.hist-keep select { width: auto; }
+.hist-hubs { display: grid; gap: 6px; margin: 10px 0 2px; max-height: 220px; overflow: auto; }
+.hist-hub { display: flex; align-items: center; gap: 10px; padding: 8px 10px; border: 1px solid var(--rule); border-radius: 10px; cursor: pointer; }
+.hist-hub:has(input:checked) { border-color: var(--accent, var(--ink-soft)); background: var(--paper-deep); }
+#voip-saved { margin-top: 16px; }
+#voip-kind-desc { margin-top: 6px; }
 .hist-room .hist-av { --h: 210; font-weight: 700; }
 .hist-fields { display: grid; gap: 8px; margin: 10px 0 4px; }
 .dc-msg.hist { opacity: 0.85; }
