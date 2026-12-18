@@ -301,6 +301,20 @@ impl Hub {
     /// Merges another copy's book into our saved copy of hub `id`, newest
     /// wins, and keeps it. Returns how many people are new to us (None if we
     /// don't have it saved).
+    /// Address book entries people in a saved room of hub `id` passed on
+    /// (see `voip::hist`): merged into our copy, newest wins, and passed on
+    /// to the hub too if we're in it.
+    pub fn learn_book(&mut self, id: &str, book: &[Entry], gone: &[Gone]) {
+        if self.learn(id, book, gone).is_none() {
+            return;
+        }
+        if self.is_live() && self.id == id && self.expires.is_some() {
+            if let Some(c) = &self.conn {
+                c.send(json!({ "op": "merge", "book": book, "goneAt": gone }));
+            }
+        }
+    }
+
     pub(super) fn learn(&mut self, id: &str, book: &[Entry], gone: &[Gone]) -> Option<usize> {
         let s = self.saved.iter_mut().find(|s| s.id == id)?;
         let before: Vec<String> = s.book.iter().map(|e| e.code.clone()).collect();

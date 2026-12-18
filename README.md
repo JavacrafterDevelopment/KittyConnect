@@ -260,6 +260,24 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
     one (or **Not now**). The people there send you what you missed, and
     you send them what they missed, so everyone ends up with the same
     history. Only people in the hub's address book get or give history.
+  - **Each saved message is one record**: its id,
+    channel, the time in UTC (shown in your own time zone), the author's
+    name and key, the text, and any reply, file kind, edit, pin or delete.
+    Each record is sealed on its own and added to the log, so copies merge
+    message by message and a crash can't lose the rest. Saved and live
+    messages show as one conversation, grouped by person.
+  - **Keys travel in the room** (0.21.1): people in a saved room who are in
+    its hub pass each other their address book entries (with their signing
+    keys) over the encrypted room connection, so everyone's messages are
+    kept even if you haven't been in the hub together since someone joined
+    it. Only people already in your copy of the book are added this way.
+    Messages waiting for someone's key are held, also through a move to
+    another copy, and kept once it arrives. The channel says whose messages
+    aren't being kept yet, and why.
+  - **Guests** (0.21.1): someone in a saved room who isn't in its hub has no
+    key of their own. What they write is kept on the PCs of hub members who
+    saw it, marked *Guest*, signed by whoever kept it, under the same id on
+    every copy. Nothing is kept on the guest's own PC.
   - **Forgot password**: type a new one instead. Your old copy is deleted
     and filled in again from the others (when you're reopening it yourself,
     the chat starts again and fills in when they join).
@@ -275,7 +293,9 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   - Every saved message is signed by its author (Ed25519, one key per person
     per hub, published in the hub's address book), so nobody can slip a fake
     or edited message into someone else's copy. Edits by the author, pins,
-    and deletes by the author or the room's owner merge the same way.
+    and deletes by the author or the room's owner merge the same way. (A
+    guest's message can be deleted by anyone who kept it, when the guest or
+    the host deletes it in the room; guests' edits aren't saved.)
   - Files, photos and videos are never saved: they show as *Old photo no
     longer available* (or video, file). Messages in channels with a
     disappearing timer, and DMs, aren't saved at all. Reactions aren't saved.

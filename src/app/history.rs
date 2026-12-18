@@ -146,6 +146,10 @@ impl App {
     /// that don't have one yet, and open copies offered in the active hub.
     pub(crate) fn hist_tick(&mut self) -> bool {
         self.hub.ensure_room_keys(&self.proxy);
+        // Keys and people passed on by others in a saved room.
+        for (hub, book, gone) in self.voip.hist.take_books() {
+            self.hub.learn_book(&hub, &book, &gone);
+        }
         self.voip.hist.set_hubs(self.hub.hist_hubs());
         if let Some(hub_id) = self.hub.active_hub_id().map(str::to_string) {
             if let Some((room_id, room_hub)) = self.voip.active_saved_room() {

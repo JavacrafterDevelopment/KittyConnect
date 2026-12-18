@@ -48,6 +48,11 @@ pub struct HubCtx {
     pub rooms: Vec<crate::hub::RoomAddr>,
     /// Ours: the port, TailCat's key file and the code (None until made).
     pub mine: Option<(u16, PathBuf, String)>,
+    /// Our copy of its address book (and deleted codes), to pass on to the
+    /// people in a saved room who are in it too, and our own hub code.
+    pub book: Vec<crate::hubstore::Entry>,
+    pub gone: Vec<crate::hubstore::Gone>,
+    pub my_code: String,
 }
 
 /// The room we're in, when it's a saved one.
@@ -104,6 +109,13 @@ pub struct Hist {
     history: Option<History>,
     /// Signed records from this session waiting for unlock or hub key sync.
     pending: Vec<Rec>,
+    /// Those of a room we're moving to another copy of: (room id, records).
+    carry: Option<(String, Vec<Rec>)>,
+    /// Address book entries people in the room passed on, for the Hub to
+    /// merge into our saved copy: (hub, entries, deleted codes).
+    book_in: Vec<(String, Vec<crate::hubstore::Entry>, Vec<crate::hubstore::Gone>)>,
+    /// Members we've passed our address book to.
+    books_sent: HashSet<u16>,
     /// Members whose hello checked out: their hub key.
     claims: HashMap<u16, String>,
     helloed: HashSet<u16>,
@@ -247,6 +259,14 @@ impl Hist {
         self.history = None;
         roomhist::merge_seen(&mut self.seen, &o.room().seen);
         self.seen_at = None;
+        // Messages still waiting when we moved here come along.
+        if let Some((id, recs)) = self.carry.take() {
+            if id == o.room().id {
+                for r in recs {
+                    self.buffer_pending(r);
+                }
+            }
+        }
         self.opened = Some(o);
         self.refresh_list();
         self.days_sent.clear();
@@ -259,6 +279,11 @@ impl Hist {
     /// room (its log written first).
     pub fn take_opened(&mut self) -> Option<Opened> {
         self.note_seen(true);
+        // Messages waiting for someone's key go with the copy (they're
+        // saved once it arrives, in the copy we move to).
+        if let (Some(r), false) = (self.room.as_ref(), self.pending.is_empty()) {
+            self.carry = Some((r.id.clone(), std::mem::take(&mut self.pending)));
+        }
         self.flush();
         self.history = None;
         self.opened.take()
@@ -298,6 +323,7 @@ impl Hist {
         self.claims.clear();
         self.helloed.clear();
         self.days_sent.clear();
+        self.books_sent.clear();
     }
 
     /// Everyone here (whose hub key checked out) and us were seen now: kept
@@ -351,8 +377,11 @@ impl Hist {
         if saved != self.room {
             // A room we unlocked just before opening or joining it stays unlocked.
             let keep = self.opened.take().filter(|o| saved.as_ref().is_some_and(|r| r.id == o.room().id));
+            // And so do its messages still waiting for someone's key.
+            let waiting = if keep.is_some() { std::mem::take(&mut self.pending) } else { Vec::new() };
             self.leave_room();
             self.opened = keep;
+            self.pending = waiting;
             self.room = saved;
         }
         let Some(r) = self.room.clone() else { return };
@@ -488,7 +517,11 @@ impl Hist {
     /// it. Sets the message's permanent id ("uid") either way it checks out.
     pub fn on_chat(&mut self, m: &mut Value, chan: Option<String>) {
         let h = m.as_object_mut().and_then(|o| o.remove("h"));
-        let Some(rec) = h.and_then(|h| serde_json::from_value::<Rec>(h).ok()) else { return };
+        let Some(rec) = h.and_then(|h| serde_json::from_value::<Rec>(h).ok()) else {
+            // No signed record: a guest (not in the hub, so no key of their
+            // own) wrote it. We keep it as we saw it, if we keep this room.
+            return self.keep_guest(m, chan);
+        };
         let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return };
         // Disappearing messages and DMs are never saved.
         if !m["expires"].is_null() || !m["dm"].is_null() || m["system"] == true {
@@ -513,6 +546,38 @@ impl Hist {
         } else if self.keeping() || !self.hubs_known {
             self.buffer_pending(rec);
         }
+    }
+
+    /// A message from a guest in a saved room we keep: kept, signed by us
+    /// as the one who saw it, and marked a guest's. Never on the guest's own
+    /// PC (they don't have the hub, so they keep nothing), never a DM or a
+    /// disappearing message, and never one we couldn't open.
+    fn keep_guest(&mut self, m: &mut Value, chan: Option<String>) {
+        let (Some(chan), Some(room)) = (chan, self.room.as_ref().map(|r| r.id.clone())) else { return };
+        if !self.keeping() || !m["expires"].is_null() || !m["dm"].is_null() || m["system"] == true || m["locked"] == true || m["enc"].is_string() {
+            return;
+        }
+        let (Some(id), Some(ts)) = (m["id"].as_u64(), m["ts"].as_u64()) else { return };
+        let name = crate::voip::server::clean(m["name"].as_str().unwrap_or("Guest"), 32);
+        let text = m["text"].as_str().unwrap_or("").to_string();
+        let f = m["file"]["name"].as_str().map(|n| roomhist::file_kind(n).to_string()).unwrap_or_default();
+        if text.is_empty() && f.is_empty() {
+            return;
+        }
+        let u = roomhist::guest_uid(&room, &chan, id, ts, &name, &text);
+        let rec = Rec { k: "m".into(), u: u.clone(), c: chan, t: ts.saturating_mul(1000).max(1), n: name, x: text, f, g: true, ..Default::default() };
+        let Some(rec) = self.sign(rec) else { return };
+        m["uid"] = json!(u);
+        if self.opened.is_some() && self.history.is_some() {
+            self.keep_recs(vec![rec]);
+        } else {
+            self.buffer_pending(rec);
+        }
+    }
+
+    /// True if saved message `uid` is a guest's (deleted by anyone who kept it).
+    pub fn is_guests(&self, uid: &str) -> bool {
+        self.history.as_ref().is_some_and(|h| h.is_guests(uid))
     }
 
     /// Checks a record that came with an edit of saved message `uid`, and keeps it.
@@ -565,6 +630,66 @@ impl Hist {
         Some(json!({ "t": "hist", "to": to, "b": b }))
     }
 
+    /// Our entry in the room's hub's address book, with our signing key.
+    fn my_entry(&self, key: &str) -> Option<crate::hubstore::Entry> {
+        let c = self.ctx()?;
+        let mut e = c.book.iter().find(|e| e.code == c.my_code)?.clone();
+        e.sign = key.to_string();
+        Some(e)
+    }
+
+    /// Someone's own address book entry, from their checked hello (their
+    /// key `k`): kept if they're already in our copy of the hub's book (by
+    /// their hub code) and we don't have a different key for them. So
+    /// people in the hub get each other's keys in the room itself, hub open
+    /// or not, and nobody outside the hub gets in this way.
+    fn learn_entry(&mut self, me: &Value, k: &str) {
+        let Ok(e) = serde_json::from_value::<crate::hubstore::Entry>(me.clone()) else { return };
+        let Some(c) = self.ctx() else { return };
+        if e.sign != k || c.gone.iter().any(|g| g.code == e.code && g.at >= e.at) {
+            return;
+        }
+        let Some(ours) = c.book.iter().find(|b| b.code == e.code) else { return };
+        if !ours.sign.is_empty() && ours.sign != k {
+            return;
+        }
+        if ours.sign == k && e.at <= ours.at {
+            return;
+        }
+        // Our entry for them is as new or newer: it just gains their key.
+        let e = if e.at <= ours.at { crate::hubstore::Entry { sign: k.to_string(), ..ours.clone() } } else { e };
+        let hub = c.hub.clone();
+        self.book_in.push((hub, vec![e], Vec::new()));
+    }
+
+    /// Our copy of the hub's address book, for a member we trust.
+    fn book_msg(&mut self, crypt: &Crypt, to: u16) -> Option<Value> {
+        self.books_sent.insert(to);
+        let c = self.ctx()?;
+        let msg = json!({ "t": "book", "b": c.book, "g": c.gone });
+        self.sealed(crypt, to, &msg)
+    }
+
+    /// Address book entries people in the room passed on, for the Hub.
+    pub fn take_books(&mut self) -> Vec<(String, Vec<crate::hubstore::Entry>, Vec<crate::hubstore::Gone>)> {
+        std::mem::take(&mut self.book_in)
+    }
+
+    /// Who in the room isn't having their messages kept here yet, for the
+    /// page: members whose key isn't in our copy of the hub's address book
+    /// (held until it is), and how many messages are waiting.
+    pub fn untrusted(&self) -> Vec<u16> {
+        self.claims.keys().copied().filter(|p| !self.trusted(*p)).collect()
+    }
+
+    pub fn has_said_hello(&self, member: u16) -> bool {
+        self.claims.contains_key(&member)
+    }
+
+    pub fn waiting(&self) -> usize {
+        self.pending.len()
+    }
+
     fn days_msg(&mut self, crypt: &Crypt, to: u16) -> Option<Value> {
         let days: BTreeMap<String, String> = self.history.as_ref()?.days().into_iter().map(|(d, h)| (d.to_string(), h)).collect();
         self.days_sent.insert(to);
@@ -583,6 +708,7 @@ impl Hist {
         self.claims.retain(|m, _| members.contains(m));
         self.helloed.retain(|m| members.contains(m));
         self.days_sent.retain(|m| members.contains(m));
+        self.books_sent.retain(|m| members.contains(m));
         let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return out };
         if self.ctx().is_none() {
             return out;
@@ -595,7 +721,10 @@ impl Hist {
                 let Some(safety) = crypt.safety(m) else { continue };
                 let Some(me) = self.me() else { break };
                 let s = me.sign(&roomhist::hello_bytes(&room, &safety, &key));
-                if let Some(msg) = self.sealed(crypt, m, &json!({ "t": "hello", "room": room, "k": key, "s": s })) {
+                // Our own address book entry, with our key, for anyone in
+                // the hub whose copy doesn't have our key yet.
+                let entry = self.my_entry(&key);
+                if let Some(msg) = self.sealed(crypt, m, &json!({ "t": "hello", "room": room, "k": key, "s": s, "me": entry })) {
                     out.push(msg);
                     self.helloed.insert(m);
                 }
@@ -607,6 +736,10 @@ impl Hist {
             for p in ready {
                 out.extend(self.days_msg(crypt, p));
             }
+        }
+        let ready: Vec<u16> = self.claims.keys().copied().filter(|p| self.trusted(*p) && !self.books_sent.contains(p)).collect();
+        for p in ready {
+            out.extend(self.book_msg(crypt, p));
         }
         self.note_seen(false);
         if self.last_purge.is_none_or(|t| t.elapsed() > PURGE_EVERY) {
@@ -638,13 +771,30 @@ impl Hist {
                     return (out, false);
                 }
                 self.claims.insert(from, k.to_string());
+                self.learn_entry(&v["me"], k);
                 if self.trusted(from) {
+                    out.extend(self.book_msg(crypt, from));
                     self.seen_at = None;
                     out.extend(self.sealed(crypt, from, &json!({ "t": "seen", "l": self.seen })));
                     if self.history.is_some() {
                         out.extend(self.days_msg(crypt, from));
                     }
                 }
+            }
+            // Their copy of the hub's address book: anyone in it we didn't
+            // know about yet (or whose key we were missing) is kept.
+            "book" => {
+                if !self.trusted(from) {
+                    return (out, false);
+                }
+                let (Some(hub), Ok(book), gone) = (
+                    self.room.as_ref().map(|r| r.hub.clone()),
+                    serde_json::from_value::<Vec<crate::hubstore::Entry>>(v["b"].clone()),
+                    crate::hubstore::gone_from(&json!({ "goneAt": v["g"] })),
+                ) else {
+                    return (out, false);
+                };
+                self.book_in.push((hub, book.into_iter().take(crate::hubstore::MAX_BOOK).collect(), gone));
             }
             // Who their copy remembers being here, and when.
             "seen" => {
@@ -804,6 +954,7 @@ mod tests {
             dir: Some(dir.clone()),
             rooms: Vec::new(),
             mine: None,
+            ..Default::default()
         }
     }
 

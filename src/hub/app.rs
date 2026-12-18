@@ -718,6 +718,9 @@ impl Hub {
                 dir: self.store.dir_of(&s.id),
                 rooms: self.room_addrs(&s.id),
                 mine: self.my_room_addr(&s.id),
+                book: s.book.clone(),
+                gone: s.gone.clone(),
+                my_code: s.code.clone(),
             })
             .collect()
     }
