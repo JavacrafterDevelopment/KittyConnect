@@ -60,8 +60,8 @@ pub const KDF_LANES: u32 = 1;
 /// guessing cheap.
 const KDF_MIN_MEM_KIB: u32 = 19 * 1024;
 const KDF_MAX_MEM_KIB: u32 = 4 * 1024 * 1024;
-/// The shortest history password.
-pub const MIN_PASSWORD: usize = 8;
+/// Passwords shorter than this are allowed, but the page calls them weak.
+pub const WEAK_BELOW: usize = 8;
 /// Records are padded to a multiple of this many bytes before sealing, so
 /// the log doesn't give away how long each message is.
 pub const PAD: usize = 128;
@@ -245,8 +245,8 @@ impl Store {
     /// Saves a room with a new password, and opens it. Any copy already on
     /// this PC (its password forgotten) is deleted first.
     pub fn create(&self, room: SavedRoom, password: &str) -> Result<Opened, String> {
-        if password.chars().count() < MIN_PASSWORD {
-            return Err(format!("Use at least {MIN_PASSWORD} characters."));
+        if password.is_empty() {
+            return Err("Type a password.".into());
         }
         let room = room.clean().ok_or("That room can't be saved.")?;
         self.delete(&room.id)?;
@@ -1060,7 +1060,8 @@ mod tests {
         let root = tmp("plain");
         let s = Store::at(root.clone());
         let me = Identity::new_random();
-        assert!(s.create(saved_room(&me.public()), "short").is_err(), "too short");
+        assert!(s.create(saved_room(&me.public()), "").is_err(), "empty");
+        assert!(Store::at(tmp("weak")).create(saved_room(""), "abc").is_ok(), "weak is allowed");
         let o = s.create(saved_room(&me.public()), "correct horse battery").unwrap();
         let secret_text = "the treasure is under the oak tree";
         let recs = vec![msg(&me, &uid(1), 1_000_000, secret_text), msg(&me, &uid(2), 1_000_500, "second message")];

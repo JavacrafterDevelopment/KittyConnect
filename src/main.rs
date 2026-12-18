@@ -10,6 +10,7 @@ mod beacon;
 #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
 mod capture;
 mod code;
+mod crashlog;
 // The end-to-end encryption check (tools/encryption-check/run.sh).
 #[cfg(all(test, target_os = "linux"))]
 mod e2e;
@@ -512,6 +513,8 @@ impl PortJoin {
 
 struct App {
     proxy: EventLoopProxy<UserEvent>,
+    /// The note the last crash left, until it's dismissed.
+    crash: Option<String>,
     share: ShareHost,
     recv: Recv,
     hosts: Vec<PortHost>,
@@ -563,6 +566,7 @@ fn main() {
         }
     }
 
+    crashlog::install();
     let event_loop = EventLoopBuilder::<UserEvent>::with_user_event().build();
     let proxy = event_loop.create_proxy();
 
@@ -1181,6 +1185,7 @@ impl App {
         });
         App {
             api: api::Api::new(api::load(), emit),
+            crash: crashlog::last(),
             proxy,
             share: ShareHost {
                 st: St::Off,
@@ -1551,6 +1556,16 @@ impl App {
                     self.set_status("Joining the room through TailCat…", "busy");
                 }
             }
+            "crash.dismiss" => {
+                crashlog::dismiss();
+                self.crash = None;
+            }
+            "voip.retry" => {
+                if let Some(code) = self.voip.retry.take() {
+                    self.voip.join(&code, &self.name, &self.proxy);
+                    self.set_status("Joining the room through TailCat…", "busy");
+                }
+            }
             "voip.leave" => {
                 self.voip.leave();
                 self.set_status("Left the room", "idle");
@@ -1821,6 +1836,7 @@ impl App {
         json!({
             "type": "state",
             "status": { "text": self.status.0, "kind": self.status.1 },
+            "crash": self.crash,
             "name": self.name,
             "share": {
                 "st": self.share.st.name(),

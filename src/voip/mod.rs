@@ -154,6 +154,8 @@ struct NativeShare {
 }
 
 const CHAT_KEEP: usize = 1200;
+/// How long joining a room may take before it's given up on.
+const JOIN_WAIT: Duration = Duration::from_secs(45);
 /// A file whose message hasn't opened yet (its sender's key hasn't come).
 const NO_KEY: &str = "This file's key hasn't arrived yet. Try again in a moment.";
 /// How often a sharer sends the room a new preview of their share.
@@ -227,6 +229,10 @@ pub struct Voip {
     mode: Mode,
     /// "off" | "starting" | "live" | "ended"
     st: &'static str,
+    /// When joining started: a room that hasn't answered in [`JOIN_WAIT`] is given up on.
+    joining_since: Option<Instant>,
+    /// The code of a room we couldn't reach, for Try again.
+    pub retry: Option<String>,
     error: String,
     pub notice: String,
     room: String,
@@ -321,6 +327,8 @@ impl Default for Voip {
             gen: 0,
             mode: Mode::Off,
             st: "off",
+            joining_since: None,
+            retry: None,
             error: String::new(),
             notice: String::new(),
             room: String::new(),
@@ -448,6 +456,7 @@ impl Voip {
         self.server = None;
         self.mode = Mode::Off;
         self.code = None;
+        self.joining_since = None;
         self.my_key.clear();
         self.media_addr = None;
         self.media_error.clear();
@@ -576,6 +585,8 @@ impl Voip {
         }
         self.conn = Some(client::connect(local, None, name.clone(), None, self.audio.clone(), self.gen, proxy.clone()));
         self.code = Some(code::voip(c.ports[0], &c.addr));
+        self.joining_since = Some(Instant::now());
+        self.retry = None;
         self.my_name = name;
         self.mode = Mode::Joined;
         self.st = "starting";
@@ -659,6 +670,7 @@ impl Voip {
         }
         Some(json!({
             "st": self.st,
+            "retry": self.retry.is_some(),
             "mode": self.mode_name(),
             "room": self.room,
             "me": self.me,
@@ -1919,6 +1931,14 @@ impl Voip {
                 c.send(o);
             }
         }
+        // A room that never answers: give up (and offer Try again) rather
+        // than say "Connecting" forever.
+        if self.mode == Mode::Joined && self.st == "starting" && self.joining_since.is_some_and(|t| t.elapsed() > JOIN_WAIT) {
+            let code = self.code.clone();
+            self.end("Couldn't reach the room within 45 seconds. The host may have closed it, or the connection is slow.".into());
+            self.retry = code;
+            return true;
+        }
         if self.mode != Mode::Joined || !self.is_live() {
             return purged;
         }
@@ -1990,6 +2010,7 @@ impl Voip {
     pub fn json(&self) -> Value {
         json!({
             "st": self.st,
+            "retry": self.retry.is_some(),
             "mode": self.mode_name(),
             "error": self.error,
             "notice": self.notice,

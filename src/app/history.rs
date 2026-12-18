@@ -33,8 +33,8 @@ impl App {
     }
 
     fn check_password(&mut self, password: &str) -> bool {
-        if password.chars().count() < roomhist::MIN_PASSWORD {
-            self.voip.hist.error = format!("Use at least {} characters.", roomhist::MIN_PASSWORD);
+        if password.is_empty() {
+            self.voip.hist.error = "Type a password.".into();
             return false;
         }
         true

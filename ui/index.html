@@ -545,6 +545,7 @@
           </div>
           <p class="err" id="voip-error"></p>
           <p class="warn" id="voip-notice"></p>
+          <div class="actions hide" id="voip-retry-row"><button class="btn primary" id="voip-retry">Try again</button></div>
         </div>
 
         <!-- In a room: Discord 3-column layout (channels + dock | chat/stage | members). -->
@@ -1129,6 +1130,13 @@
     </form>
   </div>
 
+  <!-- The last run crashed: its note, to copy and send. -->
+  <div class="crash-banner hide" id="crash-banner" role="alert">
+    <span class="grow">Portside closed unexpectedly last time. Copying the details helps get it fixed.</span>
+    <button type="button" class="btn small" id="crash-copy">Copy details</button>
+    <button type="button" class="btn small ghost" id="crash-dismiss">Dismiss</button>
+  </div>
+
   <!-- Saved rooms: make one in a hub, or unlock (or set) this PC's copy's password. -->
   <div class="modal hide" id="hist-modal" role="dialog" aria-labelledby="hist-title">
     <form class="modal-card namecard" id="hist-form">
@@ -1139,6 +1147,7 @@
         <input id="hist-pass" class="input" type="password" autocomplete="off" maxlength="200" placeholder="Password">
         <input id="hist-pass2" class="input hide" type="password" autocomplete="off" maxlength="200" placeholder="Type it again">
       </div>
+      <p class="hist-weak hide" id="hist-weak">Weak password: someone who gets this PC's files could guess it. Longer is stronger.</p>
       <p class="err" id="hist-err"></p>
       <div class="actions">
         <button type="submit" class="btn primary" id="hist-ok">OK</button>

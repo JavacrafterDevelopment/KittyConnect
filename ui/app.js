@@ -670,6 +670,17 @@ function savedHtml(h) {
   return h.saved.map((s) => savedTile(s, h)).join('');
 }
 
+/* The last run's crash note. */
+let crashNote = null;
+$('crash-copy').addEventListener('click', () => {
+  if (crashNote && navigator.clipboard) navigator.clipboard.writeText(crashNote).catch(() => {});
+  $('crash-copy').textContent = 'Copied';
+});
+$('crash-dismiss').addEventListener('click', () => {
+  hide($('crash-banner'), true);
+  post({ cmd: 'crash.dismiss' });
+});
+
 /* ------------------------------------------------------------ saved rooms */
 
 let histState = null;
@@ -711,9 +722,9 @@ function renderSavedRooms(hs) {
 }
 
 const HIST_TEXT = {
-  new: ['Make a saved room', 'Pick the hub to save it to. It lasts as long as the hub does. Then set a password: your copy of the room is encrypted on this PC with it (AES-256, with Argon2id so guessing it is slow). Everyone who joins sets their own. Use at least 8 characters; it can\'t be recovered.', 'Create room'],
+  new: ['Make a saved room', 'Pick the hub to save it to. It lasts as long as the hub does. Then set a password: your copy of the room is encrypted on this PC with it (AES-256, with Argon2id so guessing it is slow). Everyone who joins sets their own. It can\'t be recovered, so pick one you\'ll remember.', 'Create room'],
   unlock: ['Unlock this saved room', 'You kept this room on this PC before. Type its password to keep it and catch up on what you missed.', 'Unlock'],
-  create: ['Keep this saved room?', 'Set a password to keep this room\'s messages on this PC, encrypted with it (AES-256, with Argon2id so guessing it is slow). It\'s only for your copy; nobody else needs it. Use at least 8 characters; it can\'t be recovered.', 'Keep it'],
+  create: ['Keep this saved room?', 'Set a password to keep this room\'s messages on this PC, encrypted with it (AES-256, with Argon2id so guessing it is slow). It\'s only for your copy; nobody else needs it. It can\'t be recovered, so pick one you\'ll remember.', 'Keep it'],
   reset: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted, and the people in the room send you theirs.', 'Set password'],
   open: ['Open saved room', 'Type this room\'s password to open it.', 'Open'],
   fresh: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted and the room starts again; the others fill it in when they join.', 'Open'],
@@ -735,6 +746,7 @@ function openHist(mode, id, name) {
   $('hist-pass').value = '';
   $('hist-pass2').value = '';
   $('hist-err').textContent = '';
+  hide($('hist-weak'), true);
   const hubs = (histState && histState.hubs) || [];
   hide($('hist-hubs'), mode !== 'new');
   if (mode === 'new') {
@@ -786,6 +798,13 @@ function renderHistModal(hs) {
   }
 }
 
+/* Any password is allowed; a short or all-digit one is called weak. */
+function renderWeak() {
+  const p = $('hist-pass').value;
+  const weak = HIST_NEW_PASS.has(histMode) && p.length > 0 && (p.length < 8 || /^\d+$/.test(p));
+  hide($('hist-weak'), !weak);
+}
+$('hist-pass').addEventListener('input', renderWeak);
 $('hist-hubs').addEventListener('change', (e) => {
   if (e.target.name === 'hist-hub') histHub = e.target.value;
 });
@@ -794,7 +813,7 @@ $('hist-form').addEventListener('submit', (e) => {
   if (!histMode || (histState && histState.busy)) return;
   const pass = $('hist-pass').value;
   if (HIST_NEW_PASS.has(histMode)) {
-    if (pass.length < 8) { $('hist-err').textContent = 'Use at least 8 characters.'; return; }
+    if (!pass) { $('hist-err').textContent = 'Type a password.'; return; }
     if (pass !== $('hist-pass2').value) { $('hist-err').textContent = 'The two don\'t match.'; return; }
   } else if (!pass) return;
   switch (histMode) {
@@ -1567,6 +1586,7 @@ $('voip-host').addEventListener('click', () => {
   if (voipKind === 'saved') return openHist('new');
   post({ cmd: 'voip.host', room: $('voip-room-name').value.trim() || 'Hangout' });
 });
+$('voip-retry').addEventListener('click', () => post({ cmd: 'voip.retry' }));
 $('voip-join').addEventListener('click', () => {
   post({ cmd: 'voip.join', code: $('voip-code').value });
 });
@@ -2142,6 +2162,7 @@ function renderVoip(v) {
   show($('voip-error'), !inRoom && v.error);
   $('voip-notice').textContent = v.notice;
   show($('voip-notice'), !inRoom && v.notice);
+  hide($('voip-retry-row'), inRoom || !v.retry);
   if (!inRoom) {
     voipLastGen = null;
     voipCenterView = 'chat';
@@ -4334,6 +4355,8 @@ window.onHost = (msg) => {
       break;
     case 'state': {
       lastInvitables = msg.invitables || [];
+      crashNote = msg.crash || null;
+      hide($('crash-banner'), !crashNote);
       histState = msg.voip && msg.voip.hist;
       renderHistModal(histState);
       renderSavedRooms(histState);
