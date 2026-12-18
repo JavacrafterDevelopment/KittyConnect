@@ -75,12 +75,13 @@ const TYPING_EVERY: Duration = Duration::from_secs(2);
 pub const GENERAL: u16 = 1;
 /// The default text channel (`#general`), always present.
 pub const TEXT_GENERAL: u16 = 1;
-/// Attachments up to this size are sent to the host and kept in its memory
-/// (never on disk) while the room is open. Bigger ones stay on the sender's
-/// PC and are streamed through the room only when someone downloads them.
-pub const MAX_ATTACHMENT: u64 = 100 * 1024 * 1024;
-/// All the attachments kept in the host's memory for one room together.
-const MAX_ROOM_FILES: u64 = 512 * 1024 * 1024;
+/// Photos and videos up to this size are sent to the host and kept in its
+/// memory (never on disk) while the room is open, so they can show and play
+/// in chat. Every other file, and bigger photos and videos, stays on the
+/// sender's PC and is streamed through the room only when someone downloads it.
+pub const MAX_ATTACHMENT: u64 = 250 * 1024 * 1024;
+/// All the photos and videos kept in the host's memory for one room together.
+const MAX_ROOM_FILES: u64 = 1024 * 1024 * 1024;
 /// Files kept on their senders' PCs, offered in one room at once.
 const MAX_OFFERS: usize = 200;
 
@@ -296,7 +297,18 @@ pub fn clean_text_channel(s: &str) -> String {
 
 pub fn is_image(name: &str) -> bool {
     let n = name.to_ascii_lowercase();
-    [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"].iter().any(|e| n.ends_with(e))
+    [".png", ".apng", ".jpg", ".jpeg", ".jfif", ".gif", ".webp", ".bmp", ".avif", ".ico"].iter().any(|e| n.ends_with(e))
+}
+
+/// Videos the app's web view can play in chat.
+pub fn is_video(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    [".mp4", ".m4v", ".mov", ".webm", ".ogv"].iter().any(|e| n.ends_with(e))
+}
+
+/// Photos and videos: the only files the host keeps (in memory).
+pub fn is_media(name: &str) -> bool {
+    is_image(name) || is_video(name)
 }
 
 impl RoomServer {
@@ -712,8 +724,11 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
             let name = clean(msg["name"].as_str().unwrap_or("file"), 120);
             let err = if size == 0 {
                 Some("That file is empty.".to_string())
+            } else if !is_media(&name) {
+                // Older apps send small files of every kind this way.
+                Some("The host only keeps photos and videos now. Update Portside (the Launcher can do it) to send other files.".to_string())
             } else if size > MAX_ATTACHMENT {
-                Some(format!("Files up to {} MB can be sent in chat.", MAX_ATTACHMENT / 1024 / 1024))
+                Some(format!("Photos and videos up to {} MB can be sent in chat.", MAX_ATTACHMENT / 1024 / 1024))
             } else if r.stored + size > MAX_ROOM_FILES {
                 Some("This room has no room left for attachments.".to_string())
             } else {
@@ -825,7 +840,7 @@ fn post_attachment(r: &mut Room, me: usize, msg: &Value, data: Held, fname: Stri
     let text = clean(msg["text"].as_str().unwrap_or(""), MAX_TEXT);
     let ch = resolve_text_channel(r, msg["channel"].as_u64());
     let name = r.members[me].name.clone();
-    let mut file = json!({ "aid": aid, "name": fname, "size": size, "image": is_image(&fname) });
+    let mut file = json!({ "aid": aid, "name": fname, "size": size, "image": is_image(&fname), "video": is_video(&fname) });
     if on_sender {
         file["onSender"] = json!(true);
     }
@@ -920,6 +935,9 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             "udp": true,
             // Files over MAX_ATTACHMENT can be offered from the sender's PC.
             "offers": true,
+            // Only photos and videos (up to MAX_ATTACHMENT) are sent to the
+            // host; everything else is offered from the sender's PC.
+            "mediaOnly": true,
             "media": media_json(&r),
             "v": PROTOCOL,
         });
@@ -1446,5 +1464,6 @@ mod tests {
         assert_eq!(clean("  Bob\u{0007}  ", 32), "Bob");
         assert_eq!(clean(&"x".repeat(50), 32).len(), 32);
         assert!(is_image("Shot.PNG") && !is_image("a.zip"));
+        assert!(is_video("clip.MP4") && is_media("x.webm") && !is_media("movie.mkv") && is_image("a.avif"));
     }
 }

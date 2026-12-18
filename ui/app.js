@@ -948,6 +948,7 @@ $('recv-files').addEventListener('click', (e) => {
 
 const ICON_X = '<svg width="11" height="11" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 const ICON_DL = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.5v8M4.6 7.3 8 10.7l3.4-3.4M3 13.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_PLAY = '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4L13 8z"/></svg>';
 const ICON_FOLDER = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6.4c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
 function renderShare(s) {
@@ -2271,6 +2272,8 @@ function jumpToMessage(msgId, chId) {
 $('voip-chat').addEventListener('click', (e) => {
   const dl = e.target.closest('[data-dl]');
   if (dl) return post({ cmd: 'voip.download', aid: Number(dl.dataset.dl) });
+  const ld = e.target.closest('[data-load]');
+  if (ld) return post({ cmd: 'voip.load', aid: Number(ld.dataset.load) });
   const sh = e.target.closest('[data-show]');
   if (sh) return post({ cmd: 'voip.reveal', aid: Number(sh.dataset.show) });
 
@@ -2713,6 +2716,22 @@ const chatImages = new Map();
 let chatImagesGen = null;
 function fillChatImages(list, gen) {
   if (gen !== chatImagesGen) { chatImages.clear(); chatImagesGen = gen; chatPinned = true; }
+  list.querySelectorAll('.att-video-slot').forEach((slot) => {
+    // Kept like the images, so a video keeps playing through each re-render.
+    const src = slot.dataset.src;
+    let vid = chatImages.get(src);
+    if (!vid) {
+      vid = document.createElement('video');
+      vid.className = 'att-video';
+      vid.controls = true;
+      vid.preload = 'metadata';
+      vid.title = slot.dataset.alt;
+      vid.addEventListener('loadedmetadata', () => { if (chatPinned) list.scrollTop = list.scrollHeight; });
+      vid.src = src;
+      chatImages.set(src, vid);
+    }
+    slot.replaceWith(vid);
+  });
   list.querySelectorAll('.att-img-slot').forEach((slot) => {
     const src = slot.dataset.src;
     let img = chatImages.get(src);
@@ -2743,11 +2762,26 @@ $('voip-chat').addEventListener('scroll', () => {
    the sender's PC (not with the host) and only come across when downloaded. */
 function attachmentHtml(f, v, from) {
   const d = v.downloads[String(f.aid)];
-  const img = v.previews.includes(f.aid)
-    ? `<span class="att-img-slot" data-src="/att/${v.gen}/${f.aid}" data-alt="${esc(f.name)}"></span>`
-    : '';
+  const ld = (v.loads || {})[String(f.aid)];
+  const ready = v.previews.includes(f.aid);
+  const src = `/att/${v.gen}/${f.aid}`;
+  // Photos and videos the host keeps can be shown or played in chat. They're
+  // fetched into memory only (never to disk): small photos straight away,
+  // videos and big photos when clicked.
+  const inChat = (f.image || f.video) && !f.onSender;
+  let media = '';
+  if (ready && f.video) media = `<span class="att-video-slot" data-src="${src}" data-alt="${esc(f.name)}"></span>`;
+  else if (ready) media = `<span class="att-img-slot" data-src="${src}" data-alt="${esc(f.name)}"></span>`;
   let action = `<button class="btn small" data-dl="${f.aid}">${ICON_DL} Download</button>`;
+  if (inChat && !ready && !(ld && ld.st === 'downloading')) {
+    action = `<button class="btn small" data-load="${f.aid}">${f.video ? `${ICON_PLAY} Play` : `${ICON_EYE} Show`}</button>${action}`;
+  }
   let meta = size(f.size);
+  if (ld && ld.st === 'downloading') {
+    meta = ld.size ? `Loading ${size(ld.got)} of ${size(ld.size)} · ${pct(ld.got, ld.size)}%` : 'Loading…';
+  } else if (ld && ld.st === 'error') {
+    meta = ld.error;
+  }
   if (f.onSender) {
     meta += from
       ? ` · on ${from}'s PC, sent when you download it`
@@ -2763,12 +2797,12 @@ function attachmentHtml(f, v, from) {
   } else if (d && d.st === 'error') {
     meta = d.error;
   }
-  return `${img}
+  return `${media}
     <div class="att">
       <span class="file-ico">${esc(ext(f.name).slice(0, 4))}</span>
       <div class="file-main">
         <span class="file-name" title="${esc(f.name)}">${esc(f.name)}</span>
-        <span class="file-meta${d && d.st === 'error' ? ' bad' : ''}">${esc(meta)}</span>
+        <span class="file-meta${(d && d.st === 'error') || (ld && ld.st === 'error' && !d) ? ' bad' : ''}">${esc(meta)}</span>
       </div>
       ${action}
     </div>`;
