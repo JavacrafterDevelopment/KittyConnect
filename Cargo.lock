@@ -1927,7 +1927,7 @@ dependencies = [
 
 [[package]]
 name = "kittyconnect"
-version = "0.20.5"
+version = "0.20.6"
 dependencies = [
  "arboard",
  "base64 0.22.1",
