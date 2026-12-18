@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.7",
-      "published": "2026-12-18T06:38:49Z",
-      "notes": "## What's Changed\n* Saved voice rooms with encrypted, mergeable history (0.20.7) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/22\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.6...v0.20.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.7",
+      "version": "0.20.8",
+      "published": "2026-12-18T07:38:59Z",
+      "notes": "## What's Changed\n* Saved rooms: pick Saved or Temporary when making a room, one password per room (0.20.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/23\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.7...v0.20.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.7/KittyConnect-windows-x64.zip",
-        "size": 15169537,
-        "sha256": "557f1f2d7af4de8c50c0f31b734b4939e7a1f5a821cfc797b107e848ff246356"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.8/KittyConnect-windows-x64.zip",
+        "size": 15178762,
+        "sha256": "85ae3304dba532dbc1ef94b6fcbc22fff5f6236420ec1f173fd84a2abf86ecd1"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5896192,
-          "sha256": "03a8e73e1ab1f375efc9a079ad1e5c3a583465e57e6b9f7c2e588fa855beae82"
+          "size": 5918720,
+          "sha256": "fa26357c01d44897ef53725bf86510e88ac35509f529bff70e238e3ba121c912"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "dda87c70960478710b260d0d9cc1e40d39f728bfb513a73d31c50d59cf2d1014"
+          "sha256": "aa5c5fe35f137553f51f2d86ac9972bbce57e3dbad6bda6f40e6d12d2695f5c7"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.20.7",
-      "published": "2026-12-18T06:38:49Z",
-      "notes": "## What's Changed\n* Saved voice rooms with encrypted, mergeable history (0.20.7) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/22\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.6...v0.20.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.7",
+      "version": "0.20.8",
+      "published": "2026-12-18T07:38:59Z",
+      "notes": "## What's Changed\n* Saved rooms: pick Saved or Temporary when making a room, one password per room (0.20.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/23\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.7...v0.20.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.7/KittyConnect-windows-x64.zip",
-        "size": 15169537,
-        "sha256": "557f1f2d7af4de8c50c0f31b734b4939e7a1f5a821cfc797b107e848ff246356"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.8/KittyConnect-windows-x64.zip",
+        "size": 15178762,
+        "sha256": "85ae3304dba532dbc1ef94b6fcbc22fff5f6236420ec1f173fd84a2abf86ecd1"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 5896192,
-          "sha256": "03a8e73e1ab1f375efc9a079ad1e5c3a583465e57e6b9f7c2e588fa855beae82"
+          "size": 5918720,
+          "sha256": "fa26357c01d44897ef53725bf86510e88ac35509f529bff70e238e3ba121c912"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "dda87c70960478710b260d0d9cc1e40d39f728bfb513a73d31c50d59cf2d1014"
+          "sha256": "aa5c5fe35f137553f51f2d86ac9972bbce57e3dbad6bda6f40e6d12d2695f5c7"
         },
         {
           "path": "Start KittyConnect.bat",

@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.7",
-      "published": "2026-12-18T06:38:49Z",
-      "notes": "## What's Changed\n* Saved voice rooms with encrypted, mergeable history (0.20.7) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/22\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.6...v0.20.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.7",
+      "version": "0.20.8",
+      "published": "2026-12-18T07:38:59Z",
+      "notes": "## What's Changed\n* Saved rooms: pick Saved or Temporary when making a room, one password per room (0.20.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/23\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.7...v0.20.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.7/KittyConnect-macos.zip",
-        "size": 18129310,
-        "sha256": "742db64bceb961b3605796aab5056264ee62f9d3f843cf4a473ea7bc46fd2321"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.8/KittyConnect-macos.zip",
+        "size": 18146275,
+        "sha256": "0db1af59ad13649e61e4979fd30a3e88e0ec81ef0341cb7712441f8852762c13"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "c5a1c16c58b6dd6a818ae1022458499fce3cd1106c79c5fcacdb3d7820bd7d7a"
+          "sha256": "6f7683c5bb1882467bcd8b7632091832d945b286a390c6e9973ebc1754b3ae80"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "d678aa11c3f06490bb95eb81180ee0416f1e0b2019b20ddc5daaa24e04e33273"
+          "sha256": "80a76657e994807ed4eeea97bef2a23517a50dbe07c0cb16f7e474e68e2cf989"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 10802960,
-          "sha256": "4a6de4d2088015ca6feae36f10d2733c03caf59415783c6622fb2a7cab512487"
+          "size": 10835792,
+          "sha256": "e79721d70b6e5676f5b4a8583cc85e01b7f8b892fc52a08562e95f9368db960c"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "c7c5a2564a0227593a9a6e7f152d68e13a03b31ab82e8a88a55a750d08ccd942"
+          "sha256": "b32efb165c3b4069c95c0f1d2840c2ac8a09e60557aa1b520b2b15de41288fa5"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.20.7",
-      "published": "2026-12-18T06:38:49Z",
-      "notes": "## What's Changed\n* Saved voice rooms with encrypted, mergeable history (0.20.7) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/22\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.6...v0.20.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.7",
+      "version": "0.20.8",
+      "published": "2026-12-18T07:38:59Z",
+      "notes": "## What's Changed\n* Saved rooms: pick Saved or Temporary when making a room, one password per room (0.20.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/23\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.7...v0.20.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.7/KittyConnect-macos.zip",
-        "size": 18129310,
-        "sha256": "742db64bceb961b3605796aab5056264ee62f9d3f843cf4a473ea7bc46fd2321"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.8/KittyConnect-macos.zip",
+        "size": 18146275,
+        "sha256": "0db1af59ad13649e61e4979fd30a3e88e0ec81ef0341cb7712441f8852762c13"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "c5a1c16c58b6dd6a818ae1022458499fce3cd1106c79c5fcacdb3d7820bd7d7a"
+          "sha256": "6f7683c5bb1882467bcd8b7632091832d945b286a390c6e9973ebc1754b3ae80"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "d678aa11c3f06490bb95eb81180ee0416f1e0b2019b20ddc5daaa24e04e33273"
+          "sha256": "80a76657e994807ed4eeea97bef2a23517a50dbe07c0cb16f7e474e68e2cf989"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 10802960,
-          "sha256": "4a6de4d2088015ca6feae36f10d2733c03caf59415783c6622fb2a7cab512487"
+          "size": 10835792,
+          "sha256": "e79721d70b6e5676f5b4a8583cc85e01b7f8b892fc52a08562e95f9368db960c"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "c7c5a2564a0227593a9a6e7f152d68e13a03b31ab82e8a88a55a750d08ccd942"
+          "sha256": "b32efb165c3b4069c95c0f1d2840c2ac8a09e60557aa1b520b2b15de41288fa5"
         },
         {
           "path": "Start KittyConnect.command",
