@@ -57,7 +57,12 @@ const KEY_RETRY: Duration = Duration::from_secs(1);
 /// 6 = end-to-end encrypted between members (see `crypt`): chat, files,
 ///     voice, screen video and sound reach the room only sealed; DMs;
 ///     disappearing messages.
-pub const PROTOCOL: u64 = 6;
+/// 7 = saved rooms at fixed addresses (0.20.9): a room can be peeked at,
+///     moves to another open copy of itself, and members follow. Saved
+///     rooms turn away anything older; temporary rooms still take 6.
+pub const PROTOCOL: u64 = 7;
+/// The oldest protocol a temporary room (and a room we join) still takes.
+pub const MIN_PROTOCOL: u64 = 6;
 /// Sealed text (base64) from a member: a message with its reply and file
 /// details (up to 2000 characters of text, as before).
 const MAX_SEALED: usize = 12_000;
@@ -378,19 +383,24 @@ pub fn is_media(name: &str) -> bool {
 
 impl RoomServer {
     pub fn start(name: &str) -> Result<RoomServer, String> {
-        RoomServer::open(name, None)
+        RoomServer::open(name, None, None)
     }
 
     /// Opens a saved room again: its name, id, text channels (with their
     /// permanent ids, topics and timers) and voice channels.
-    pub fn start_saved(room: &crate::roomhist::SavedRoom) -> Result<RoomServer, String> {
-        RoomServer::open(&room.name, Some(room))
+    /// `port`: our fixed room port in its hub, if we have one (another port
+    /// is picked if something else has it).
+    pub fn start_saved(room: &crate::roomhist::SavedRoom, port: Option<u16>) -> Result<RoomServer, String> {
+        RoomServer::open(&room.name, Some(room), port)
     }
 
-    fn open(name: &str, saved: Option<&crate::roomhist::SavedRoom>) -> Result<RoomServer, String> {
+    fn open(name: &str, saved: Option<&crate::roomhist::SavedRoom>, fixed: Option<u16>) -> Result<RoomServer, String> {
         // TCP listens on both 127.0.0.1 and [::1] because the official TailCat
         // tries ::1 before 127.0.0.1 when proxying to localhost:<port>.
-        let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't open the room: {e}"))?;
+        let (v4, v6) = match fixed.and_then(|p| crate::loopback::listen_at(p).ok()) {
+            Some(l) => l,
+            None => crate::loopback::listen().map_err(|e| format!("Couldn't open the room: {e}"))?,
+        };
         let port = v4.local_addr().map_err(|e| e.to_string())?.port();
         // UDP listens on its own 127.0.0.1 port for kc-voip --udp.
         let udp = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| format!("Couldn't open the room for voice: {e}"))?;
@@ -458,6 +468,21 @@ impl RoomServer {
 
     /// Publishes the room's `kc-voip --udp` address so joined members can open
     /// their UDP media tunnel for voice and screen sharing.
+    /// This copy of a saved room is joining another open copy (at `code`,
+    /// `host`'s): everyone here hears where to go before it closes.
+    pub fn send_moved(&self, code: &str, host: &str) {
+        if let Ok(r) = self.room.lock() {
+            broadcast(&r, &json!({ "t": "moved", "code": code, "host": host }));
+        }
+    }
+
+    /// The move waits for a quiet moment in voice (`on`), or not any more.
+    pub fn send_moving(&self, host: &str, on: bool) {
+        if let Ok(r) = self.room.lock() {
+            broadcast(&r, &json!({ "t": "moving", "host": host, "on": on }));
+        }
+    }
+
     pub fn set_media(&self, addr: String) {
         if let Ok(mut r) = self.room.lock() {
             r.media_addr = Some(addr.clone());
@@ -1141,6 +1166,18 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     if hello["t"] == "channel" {
         return serve_side(reader, &hello, room);
     }
+    // A moment's look from someone opening a saved room: is this it, and
+    // how many are in it? (Nothing else about the room.)
+    if hello["t"] == "peek" {
+        let peeked = {
+            let r = room.lock().unwrap();
+            let host = r.members.iter().find(|m| m.host).map(|m| m.name.clone()).unwrap_or_default();
+            let saved = r.saved.as_ref().map(|s| json!({ "id": s.id, "hub": s.hub }));
+            json!({ "t": "peeked", "v": PROTOCOL, "saved": saved, "members": r.members.len(), "host": host })
+        };
+        let _ = reader.write_all(&wire::json(&peeked));
+        return;
+    }
     if hello["t"] != "hello" {
         return;
     }
@@ -1148,7 +1185,14 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
     // each member brings the public keys the others seal it with.
     let (ex, ek) = (hello["e2e"]["x"].as_str().unwrap_or(""), hello["e2e"]["k"].as_str().unwrap_or(""));
     let keys_ok = crate::voip::crypt::is_b64_of(ex, crate::voip::crypt::X_LEN) && crate::voip::crypt::is_b64_of(ek, crate::voip::crypt::EK_LEN);
-    if hello["v"].as_u64().unwrap_or(1) < PROTOCOL || !keys_ok {
+    let saved_room = room.lock().unwrap().saved.is_some();
+    let v = hello["v"].as_u64().unwrap_or(1);
+    if saved_room && keys_ok && (MIN_PROTOCOL..PROTOCOL).contains(&v) {
+        let bye = json!({ "t": "closed", "reason": "This saved room needs a newer Portside (0.20.9 or later). Update it (the Launcher can do it) and join again." });
+        let _ = reader.write_all(&wire::json(&bye));
+        return;
+    }
+    if v < MIN_PROTOCOL || !keys_ok {
         let bye = json!({ "t": "closed", "reason": "This room needs a newer Portside (end-to-end encrypted rooms, 0.20.6 or later). Update it (the Launcher can do it) and join again." });
         let _ = reader.write_all(&wire::json(&bye));
         return;
@@ -1632,6 +1676,43 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                         system(&mut r, format!("{host_name} removed #{}", removed.name));
                     }
                     _ => {}
+                }
+            }
+            // A saved room's other copy joined this one: channels made in it
+            // while the two were apart are added (never removed or renamed).
+            "chans.merge" => {
+                if r.saved.is_none() {
+                    continue;
+                }
+                let who = r.members[me].name.clone();
+                let mut added = Vec::new();
+                for c in msg["text"].as_array().into_iter().flatten().take(MAX_TEXT_CHANNELS) {
+                    let Some(uid) = c["uid"].as_str().filter(|u| crate::roomhist::is_uid(u)) else { continue };
+                    let name = clean_text_channel(c["name"].as_str().unwrap_or(""));
+                    if name.is_empty() || r.text_channels.len() >= MAX_TEXT_CHANNELS || r.text_channels.iter().any(|t| t.uid == uid) {
+                        continue;
+                    }
+                    let cid = r.next_text_channel;
+                    r.next_text_channel = r.next_text_channel.wrapping_add(1).max(TEXT_GENERAL + 1);
+                    let topic = clean(c["topic"].as_str().unwrap_or(""), MAX_TOPIC);
+                    let ttl = timer(&c["ttl"]);
+                    r.text_channels.push(TextChannel { id: cid, uid: uid.into(), name: name.clone(), topic, history: VecDeque::new(), ttl });
+                    added.push(format!("#{name}"));
+                }
+                for v in msg["voice"].as_array().into_iter().flatten().take(MAX_CHANNELS) {
+                    let name = clean(v.as_str().unwrap_or(""), 32);
+                    if name.is_empty() || r.channels.len() >= MAX_CHANNELS || r.channels.iter().any(|(_, n)| n.eq_ignore_ascii_case(&name)) {
+                        continue;
+                    }
+                    let cid = r.next_channel;
+                    r.next_channel = r.next_channel.wrapping_add(1).max(GENERAL + 1);
+                    r.channels.push((cid, name.clone()));
+                    added.push(name);
+                }
+                if !added.is_empty() {
+                    let members = members_json(&r);
+                    broadcast(&r, &members);
+                    system(&mut r, format!("{who} brought over channels from their copy of the room: {}", added.join(", ")));
                 }
             }
             "channels" => {

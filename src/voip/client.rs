@@ -959,7 +959,7 @@ fn udp_room(welcome: &Value) -> Option<(u16, &str)> {
     let id = welcome["you"].as_u64().filter(|v| *v <= u16::MAX as u64)? as u16;
     let key = welcome["key"].as_str().filter(|k| !k.is_empty())?;
     let ver = welcome["v"].as_u64().unwrap_or(0);
-    (welcome["udp"] == true && ver >= super::server::PROTOCOL).then_some((id, key))
+    (welcome["udp"] == true && ver >= super::server::MIN_PROTOCOL).then_some((id, key))
 }
 
 /// This member's UDP socket for voice and video: on 127.0.0.1, connected to
@@ -1349,7 +1349,7 @@ mod tests {
     #[test]
     fn old_clients_are_told_to_update() {
         let room = RoomServer::start("Test").unwrap();
-        for v in 1..PROTOCOL {
+        for v in 1..super::super::server::MIN_PROTOCOL {
             let mut s = TcpStream::connect(SocketAddr::from((Ipv4Addr::LOCALHOST, room.port))).unwrap();
             s.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             s.write_all_frame(&json!({ "t": "hello", "v": v, "name": "Old" })).unwrap();
@@ -1980,6 +1980,7 @@ mod tests {
             owner: ann_key.clone(),
             chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["Lounge".into()],
+            seen: Vec::new(),
         };
         // Bo kept what Dee said last night, in this room.
         let dee = Identity::load_or_make(&dee_dir).unwrap();
@@ -1989,7 +1990,7 @@ mod tests {
         // Each keeps their own copy, with their own password.
         let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>, kept: &[Rec]| {
             let mut h = Hist::with_store(Store::at(base.join(who).join("voip")));
-            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
+            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()), ..Default::default() }]);
             let o = h.store.create(saved.clone(), &format!("{who}'s own password")).unwrap();
             o.append(kept).unwrap();
             h.on_opened(o);
@@ -2004,7 +2005,7 @@ mod tests {
         let forged = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Ann".into(), a: ann_key.clone(), x: "forged".into(), ..Default::default() };
         let forged = Rec { s: Identity::new_random().sign(b"x"), ..forged };
 
-        let room = RoomServer::start_saved(&saved).unwrap();
+        let room = RoomServer::start_saved(&saved, None).unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
         let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
         let mut bo = Member::join(addr, "Bo", None);

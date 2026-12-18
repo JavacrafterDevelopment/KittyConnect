@@ -801,7 +801,8 @@ function renderHistModal(hs) {
 /* Any password is allowed; a short or all-digit one is called weak. */
 function renderWeak() {
   const p = $('hist-pass').value;
-  const weak = HIST_NEW_PASS.has(histMode) && p.length > 0 && (p.length < 8 || /^\d+$/.test(p));
+  const below = (histState && histState.weakBelow) || 8;
+  const weak = HIST_NEW_PASS.has(histMode) && p.length > 0 && (p.length < below || /^\d+$/.test(p));
   hide($('hist-weak'), !weak);
 }
 $('hist-pass').addEventListener('input', renderWeak);

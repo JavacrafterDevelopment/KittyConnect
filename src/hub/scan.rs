@@ -55,26 +55,26 @@ pub(super) struct Scan {
 /// more start, and the TailCat of each one still going is closed, which ends
 /// its wait at once.
 #[derive(Default)]
-pub(super) struct Stop {
-    pub(super) stopped: AtomicBool,
+pub struct Stop {
+    pub(crate) stopped: AtomicBool,
     pub(super) running: Mutex<Vec<Arc<Mutex<Option<Proc>>>>>,
 }
 
 impl Stop {
-    pub(super) fn stop(&self) {
+    pub fn stop(&self) {
         self.stopped.store(true, Ordering::Relaxed);
         for p in self.running.lock().unwrap().drain(..) {
             p.lock().unwrap().take();
         }
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
+    pub fn is_stopped(&self) -> bool {
         self.stopped.load(Ordering::Relaxed)
     }
 
     /// Keeps a check's TailCat where `stop` can close it; None (and it's
     /// closed) if the scan has been stopped already.
-    pub(super) fn hold(&self, p: Proc) -> Option<Arc<Mutex<Option<Proc>>>> {
+    pub fn hold(&self, p: Proc) -> Option<Arc<Mutex<Option<Proc>>>> {
         let mut running = self.running.lock().unwrap();
         if self.is_stopped() {
             return None;
@@ -176,7 +176,7 @@ impl Hub {
         }
         // Whose it is, if they're in our book; the look finds out anyway.
         let name = s.book.iter().find(|e| e.code == code).map(|e| e.name.clone()).unwrap_or_else(|| "Someone".into());
-        let target = Entry { name, code: code.to_string(), at: 0, v: 0, sign: String::new() };
+        let target = Entry { name, code: code.to_string(), ..Entry::default() };
         self.start_scan(&id, vec![target], false, true, &proxy);
     }
 

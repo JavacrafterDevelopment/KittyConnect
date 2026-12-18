@@ -432,6 +432,8 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                             Some(mut e) => {
                                 // Their key for signing saved room history (0.20.7 on).
                                 e.sign = hubstore::clean_sign(msg["sign"].as_str().unwrap_or_default());
+                                // Their fixed address for the saved rooms they host (0.20.9 on).
+                                e.room = hubstore::clean_room(msg["room"].as_str().unwrap_or_default());
                                 // Everyone's member list says who could take over.
                                 let new_code = st.members.iter_mut().find(|m| m.id == id).filter(|m| m.code.as_ref() != Some(&e.code)).map(|m| {
                                     m.code = Some(e.code.clone());

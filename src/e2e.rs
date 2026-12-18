@@ -97,6 +97,10 @@ fn route(a: &mut Apps, ev: UserEvent) {
             let app = if tag == a.friend.hub.tag { &mut a.friend } else { &mut a.host };
             app.on_hub_scan(&id, no, e, r);
         }
+        UserEvent::RoomKey(tag, id, port, r) => {
+            let app = if tag == a.friend.hub.tag { &mut a.friend } else { &mut a.host };
+            app.hub.on_room_key(&id, port, r);
+        }
         UserEvent::Ping(t, r) => {
             a.friend.on_ping(t, r);
         }
@@ -798,7 +802,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let (i2, z) = (id.clone(), zed.clone());
     d.on(move |a| {
         let s = a.friend.hub.saved.iter_mut().find(|s| s.id == i2).unwrap();
-        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now(), v: hubstore::HUB_FORMAT, sign: String::new() });
+        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now(), v: hubstore::HUB_FORMAT, ..Default::default() });
         let s = s.clone();
         a.friend.hub.store.store(&s).unwrap();
     });

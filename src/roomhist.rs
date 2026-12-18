@@ -350,8 +350,45 @@ pub struct Chan {
     pub ttl: u64,
 }
 
-/// A saved room: everything needed to open it again.
+/// When someone in a saved room was last there: their signing key for the
+/// hub (so their name comes from the hub's address book) and when (seconds
+/// since 1970). Kept sealed with the room's details, and merged between
+/// copies, latest wins.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Seen {
+    pub k: String,
+    pub at: u64,
+}
+
+/// The most people a saved room remembers as last seen.
+pub const MAX_SEEN: usize = 64;
+
+/// Merges `theirs` into `ours`, latest wins. True if ours changed.
+pub fn merge_seen(ours: &mut Vec<Seen>, theirs: &[Seen]) -> bool {
+    let mut changed = false;
+    let now = crate::hubstore::now();
+    for t in theirs.iter().filter(|t| is_key(&t.k) && t.at <= now + 86_400) {
+        match ours.iter_mut().find(|o| o.k == t.k) {
+            Some(o) if t.at > o.at => {
+                o.at = t.at;
+                changed = true;
+            }
+            Some(_) => {}
+            None => {
+                ours.push(t.clone());
+                changed = true;
+            }
+        }
+    }
+    if ours.len() > MAX_SEEN {
+        ours.sort_by_key(|o| std::cmp::Reverse(o.at));
+        ours.truncate(MAX_SEEN);
+    }
+    changed
+}
+
+/// A saved room: everything needed to open it again.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SavedRoom {
     pub id: String,
     /// The saved hub it belongs to (its life, its address book).
@@ -366,6 +403,9 @@ pub struct SavedRoom {
     /// Voice channel names, General first.
     #[serde(default)]
     pub voice: Vec<String>,
+    /// Who has been in it, and when they were last there (0.20.9 on).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub seen: Vec<Seen>,
 }
 
 impl SavedRoom {
@@ -390,6 +430,8 @@ impl SavedRoom {
             c.ttl = if crate::voip::server::TIMERS.contains(&c.ttl) { c.ttl } else { 0 };
         }
         self.voice = self.voice.iter().map(|v| crate::voip::server::clean(v, 32)).filter(|v| !v.is_empty()).take(8).collect();
+        let seen = std::mem::take(&mut self.seen);
+        merge_seen(&mut self.seen, &seen);
         Some(self)
     }
 }
@@ -431,12 +473,23 @@ impl Opened {
     pub fn put_room(&mut self, room: SavedRoom) -> Result<(), String> {
         let room = room.clean().ok_or("That room can't be saved.")?;
         let owner = if self.room.owner.is_empty() { room.owner.clone() } else { self.room.owner.clone() };
-        let room = SavedRoom { id: self.room.id.clone(), hub: self.room.hub.clone(), owner, ..room };
+        // Who was last seen when is kept, whatever the room says.
+        let mut seen = self.room.seen.clone();
+        merge_seen(&mut seen, &room.seen);
+        let room = SavedRoom { id: self.room.id.clone(), hub: self.room.hub.clone(), owner, seen, ..room };
         if room == self.room {
             return Ok(());
         }
         self.room = room;
         self.write()
+    }
+
+    /// Who was last seen when, merged in (latest wins) and kept if it changed.
+    pub fn put_seen(&mut self, seen: &[Seen]) -> Result<bool, String> {
+        if !merge_seen(&mut self.room.seen, seen) {
+            return Ok(false);
+        }
+        self.write().map(|_| true)
     }
 
     fn log_file(&self) -> PathBuf {
@@ -1039,6 +1092,7 @@ mod tests {
             owner: owner.into(),
             chans: vec![Chan { uid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), name: "general".into(), topic: String::new(), ttl: 0 }],
             voice: vec!["General".into()],
+            seen: Vec::new(),
         }
     }
 

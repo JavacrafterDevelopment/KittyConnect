@@ -16,8 +16,10 @@ pub mod aec;
 pub mod audio;
 pub mod client;
 pub mod crypt;
+pub mod find;
 pub mod hist;
 pub mod media;
+pub mod moves;
 pub mod server;
 pub mod share_audio;
 pub mod wire;
@@ -319,6 +321,8 @@ pub struct Voip {
     /// Saved room history: the encrypted store, and the room we're in if
     /// it's a saved one (see [`hist`]).
     pub hist: hist::Hist,
+    /// Saved rooms finding each other, joining up and carrying on (see [`moves`]).
+    mv: moves::Moves,
 }
 
 impl Default for Voip {
@@ -392,6 +396,7 @@ impl Default for Voip {
             gains: HashMap::new(),
             audio: Arc::default(),
             hist: hist::Hist::default(),
+            mv: moves::Moves::default(),
         }
     }
 }
@@ -449,6 +454,7 @@ impl Voip {
 
     fn reset(&mut self) {
         self.hist.leave_room();
+        self.mv.reset();
         self.stop_voice();
         self.conn = None;
         self.media_proc = None;
@@ -495,10 +501,20 @@ impl Voip {
     /// exposed via official TailCat (TCP); voice and screen sharing via
     /// `kc-voip --udp` (UDP).
     pub fn host(&mut self, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
-        self.host_with(None, room, name, proxy);
+        self.mv.find = None;
+        self.host_with(None, room, name, None, proxy);
     }
 
-    fn host_with(&mut self, saved: Option<&crate::roomhist::SavedRoom>, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+    /// `fixed`: our fixed address for a saved room (port, TailCat's key file,
+    /// code), so whoever opens it finds it there.
+    fn host_with(
+        &mut self,
+        saved: Option<&crate::roomhist::SavedRoom>,
+        room: &str,
+        name: &str,
+        fixed: Option<(u16, std::path::PathBuf, String)>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         self.reset();
         self.proxy = Some(proxy.clone());
         self.error.clear();
@@ -510,7 +526,7 @@ impl Voip {
             Err(e) => return self.error = e,
         };
         let started = match saved {
-            Some(s) => server::RoomServer::start_saved(s),
+            Some(s) => server::RoomServer::start_saved(s, fixed.as_ref().map(|f| f.0)),
             None => server::RoomServer::start(room),
         };
         let srv = match started {
@@ -518,7 +534,10 @@ impl Voip {
             Err(e) => return self.error = e,
         };
         // 1. Official TailCat TCP tunnel for text channels, room control & file attachments.
-        let tcp_args = vec!["serve".into(), "--key=new".into(), srv.port.to_string()];
+        let fixed = fixed.filter(|f| f.0 == srv.port && saved.is_some());
+        let key = fixed.as_ref().map_or_else(|| "--key=new".to_string(), |f| format!("--key={}", f.1.display()));
+        self.mv.fixed = fixed.map(|f| f.2);
+        let tcp_args = vec!["serve".into(), key, srv.port.to_string()];
         match tailcat::spawn(Role::VoipHost, &tcp_args, proxy) {
             Ok(p) => self.proc = Some(p),
             Err(e) => return self.error = e,
@@ -683,15 +702,22 @@ impl Voip {
     }
 
     pub fn leave(&mut self) {
+        self.mv.find = None;
+        self.mv.after = None;
         self.reset();
         self.st = "off";
         self.chat.clear();
     }
 
     fn end(&mut self, why: String) {
+        // A saved room kept here carries on, at whoever's next in line.
+        let follow = self.plan_follow();
         self.reset();
         self.st = "ended";
         self.notice = why;
+        if let Some((room, opened, next, voice)) = follow {
+            self.follow(room, opened, next, voice);
+        }
     }
 
     // --------------------------------------------------- Discord chat & rooms
@@ -820,10 +846,6 @@ impl Voip {
         }
     }
 
-    /// Opens a saved room again on this PC, and joins it.
-    pub fn host_saved(&mut self, room: &crate::roomhist::SavedRoom, name: &str, proxy: &EventLoopProxy<UserEvent>) {
-        self.host_with(Some(room), &room.name, name, proxy);
-    }
 
     /// The active text channel's saved messages the room no longer has.
     fn history_view(&self) -> Vec<Value> {
@@ -1613,6 +1635,16 @@ impl Voip {
                             }
                         }
                         self.follow_share_sound();
+                        self.on_members();
+                    }
+                    // Our saved room joined another open copy of itself: follow.
+                    "moved" => {
+                        let (code, host) = (m["code"].as_str().unwrap_or("").to_string(), m["host"].as_str().unwrap_or("").to_string());
+                        self.on_moved(&code, &host);
+                    }
+                    // It's about to, at the next quiet moment in voice.
+                    "moving" => {
+                        self.mv.note = (m["on"] == true).then(|| server::clean(m["host"].as_str().unwrap_or(""), 32));
                     }
                     "chat" => {
                         let mut m = m;
@@ -1931,6 +1963,7 @@ impl Voip {
                 c.send(o);
             }
         }
+        let moved = self.mv_tick();
         // A room that never answers: give up (and offer Try again) rather
         // than say "Connecting" forever.
         if self.mode == Mode::Joined && self.st == "starting" && self.joining_since.is_some_and(|t| t.elapsed() > JOIN_WAIT) {
@@ -1940,7 +1973,7 @@ impl Voip {
             return true;
         }
         if self.mode != Mode::Joined || !self.is_live() {
-            return purged;
+            return purged || moved;
         }
         let now = Instant::now();
         let mut changed = false;
@@ -1961,7 +1994,7 @@ impl Voip {
                 c.send(json!({ "t": "ping", "n": self.ping_n }));
             }
         }
-        changed || purged
+        changed || purged || moved
     }
 
     pub fn shutdown(&mut self) {
@@ -2053,6 +2086,8 @@ impl Voip {
             // ones the room no longer has), and how history is set up.
             "history": self.history_view(),
             "hist": self.hist.json(),
+            // Saved rooms: a search or move under way, who's connecting, who's offline.
+            "mv": self.moves_json(),
             "activeTextChannel": self.active_channel(),
             "activeDm": match self.active { client::Tgt::Dm(d) => json!(d), _ => Value::Null },
             "dmTimers": self.dm_timers.iter().map(|(id, t)| (id.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),
