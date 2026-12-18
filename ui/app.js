@@ -466,10 +466,36 @@ $('hub-host').addEventListener('click', () => {
 $('hub-join').addEventListener('click', () => post({ cmd: 'hub.join', code: $('hub-code').value }));
 $('hub-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('hub-join').click(); });
 
+/* In-app confirmation popup (native window.confirm silently returns false on macOS WKWebView). */
+let confirmResolve = null;
+function closeConfirm(ok) {
+  const fn = confirmResolve;
+  confirmResolve = null;
+  hide($('confirm-modal'), true);
+  if (fn) fn(!!ok);
+}
+function askConfirm(text, { title = 'Confirm', ok = 'Continue', danger = false } = {}) {
+  if (confirmResolve) closeConfirm(false);
+  $('confirm-title').textContent = title;
+  $('confirm-text').textContent = text;
+  const okBtn = $('confirm-ok');
+  okBtn.textContent = ok;
+  okBtn.className = `btn ${danger ? 'danger' : 'primary'}`;
+  hide($('confirm-modal'), false);
+  okBtn.focus();
+  return new Promise((resolve) => { confirmResolve = resolve; });
+}
+$('confirm-ok').addEventListener('click', () => closeConfirm(true));
+$('confirm-cancel').addEventListener('click', () => closeConfirm(false));
+$('confirm-modal').addEventListener('click', (e) => { if (e.target === $('confirm-modal')) closeConfirm(false); });
+window.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape' && confirmResolve) { e.preventDefault(); closeConfirm(false); }
+});
+
 /* Leave (joined) or delete (a temporary hub of ours: closing it deletes it). */
-$('hub-leave').addEventListener('click', () => {
+$('hub-leave').addEventListener('click', async () => {
   if (hubState.mode === 'host' && hubState.members.length > 1
-    && !confirm('Delete your hub? Everyone in it is disconnected, and its code stops working.')) return;
+    && !await askConfirm('Delete your hub? Everyone in it is disconnected, and its code stops working.', { title: 'Delete hub?', ok: 'Delete hub', danger: true })) return;
   post({ cmd: 'hub.leave' });
 });
 $('voip-show-hub').addEventListener('change', (e) => post({ cmd: 'hub.show', kind: 'voip', on: e.target.checked }));
@@ -495,9 +521,10 @@ function closeDelete() {
   hide($('hub-del-modal'), true);
 }
 $('hub-del-me').addEventListener('click', () => { post({ cmd: 'hub.delete', id: deleting, everyone: false }); closeDelete(); });
-$('hub-del-all').addEventListener('click', () => {
-  if (!confirm('Delete it for everyone in it now? This can\'t be undone.')) return;
-  post({ cmd: 'hub.delete', id: deleting, everyone: true });
+$('hub-del-all').addEventListener('click', async () => {
+  const id = deleting;
+  if (!id || !await askConfirm('Delete it for everyone in it now? This can\'t be undone.', { title: 'Delete for everyone?', ok: 'Delete for everyone', danger: true })) return;
+  post({ cmd: 'hub.delete', id, everyone: true });
   closeDelete();
 });
 $('hub-del-cancel').addEventListener('click', closeDelete);
@@ -721,14 +748,19 @@ function histNoteHtml(v, chObj) {
 function renderSavedRooms(hs) {
   const rooms = (hs && hs.rooms) || [];
   hide($('voip-saved'), !rooms.length);
-  setHtml($('voip-saved-list'), rooms.map((r) => `
-    <div class="person hist-room">
-      <span class="avatar hist-av">#</span>
-      <span class="grow"><span class="name">${esc(r.name)}</span>
-        <span class="meta">${esc(r.hubName)} · ${timeLeft(r.expiresIn)} left</span></span>
-      <button class="btn small primary" data-hist-room="${esc(r.id)}" data-hist-name="${esc(r.name)}">Open</button>
-      <button class="btn small ghost" data-hist-remove="${esc(r.id)}" data-hist-name="${esc(r.name)}">Remove</button>
-    </div>`).join(''));
+  const offers = hubState && hubState.mode !== 'off' ? (hubState.offers || []) : [];
+  setHtml($('voip-saved-list'), rooms.map((r) => {
+    const live = offers.find((o) => o.kind === 'voip' && o.room === r.id);
+    const openBadge = live ? ` · Open (${esc(live.name)})` : '';
+    return `
+      <div class="person hist-room">
+        <span class="avatar hist-av">#</span>
+        <span class="grow"><span class="name">${esc(r.name)}</span>
+          <span class="meta">${esc(r.hubName)} · ${timeLeft(r.expiresIn)} left${openBadge}</span></span>
+        <button class="btn small primary" data-hist-room="${esc(r.id)}" data-hist-name="${esc(r.name)}">Open</button>
+        <button class="btn small ghost" data-hist-remove="${esc(r.id)}" data-hist-name="${esc(r.name)}">Remove</button>
+      </div>`;
+  }).join(''), true);
 }
 
 const HIST_TEXT = {
@@ -852,7 +884,7 @@ $('hist-forgot').addEventListener('click', () => {
   openHist(histMode === 'open' ? 'fresh' : 'reset');
 });
 
-document.addEventListener('click', (e) => {
+document.addEventListener('click', async (e) => {
   const t = e.target;
   if (t.closest('[data-hist-keep]')) {
     const r = histState && histState.room;
@@ -861,13 +893,19 @@ document.addEventListener('click', (e) => {
   }
   const room = t.closest('[data-hist-room]');
   if (room) {
+    const id = room.dataset.histRoom;
+    const name = room.dataset.histName;
     const inOther = voipState && voipState.st !== 'off' && voipState.st !== 'ended';
-    if (inOther && !confirm('Leave the room you\'re in to open this one?')) return;
-    return openHist('open', room.dataset.histRoom, room.dataset.histName);
+    if (inOther && !await askConfirm('Leave the room you\'re in to open this one?', { title: 'Leave current room?', ok: 'Leave & open' })) return;
+    return openHist('open', id, name);
   }
   const rm = t.closest('[data-hist-remove]');
-  if (rm && confirm(`Remove ${rm.dataset.histName || 'this room'} from this PC? Your copy of its messages is deleted. Others keep theirs.`)) {
-    post({ cmd: 'hist.remove', id: rm.dataset.histRemove });
+  if (rm) {
+    const id = rm.dataset.histRemove;
+    const name = rm.dataset.histName || 'this room';
+    if (await askConfirm(`Remove ${name} from this PC? Your copy of its messages is deleted. Others keep theirs.`, { title: `Remove ${name}?`, ok: 'Remove', danger: true })) {
+      post({ cmd: 'hist.remove', id });
+    }
   }
 });
 
@@ -907,8 +945,9 @@ document.addEventListener('click', (e) => {
 });
 
 /* Leaving the hub you're in for another one: say so first. */
-function leaveFirst() {
-  return hubState.mode === 'off' || confirm('Leave the hub you\'re in?');
+async function leaveFirst() {
+  if (hubState.mode === 'off') return true;
+  return askConfirm('Leave the hub you\'re in?', { title: 'Leave hub?', ok: 'Leave' });
 }
 
 /* ------------------------------------------------------------- render */
@@ -957,6 +996,7 @@ function renderHub(h, items) {
   hide($('hub-offers-section'), !offers.length);
   $('hub-offer-count').textContent = offers.length ? String(offers.length) : '';
   setHtml($('hub-offers'), offersHtml(offers), true);
+  if (histState) renderSavedRooms(histState);
   $('hub-invite-count').textContent = h.invites.length ? String(h.invites.length) : '';
   setHtml($('hub-invites'), invitesHtml(h.invites), true);
   if (tileMenu && !h.saved.some((s) => s.id === tileMenu)) tileMenu = null;
@@ -986,14 +1026,16 @@ function hideToast() {
 }
 
 /* Joining a room leaves the room you're in: say so first. */
-function okToJoin(kind) {
-  return !(kind === 'voip' && voipState && voipState.st !== 'off' && voipState.st !== 'ended'
-    && !confirm('Leave the room you\'re in to join this one?'));
+async function okToJoin(kind) {
+  if (kind === 'voip' && voipState && voipState.st !== 'off' && voipState.st !== 'ended') {
+    return askConfirm('Leave the room you\'re in to join this one?', { title: 'Leave current room?', ok: 'Leave & join' });
+  }
+  return true;
 }
 
-function joinInvite(id) {
+async function joinInvite(id) {
   const inv = hubState.invites.find((i) => i.id === id);
-  if (!inv || !okToJoin(inv.kind)) return;
+  if (!inv || !await okToJoin(inv.kind)) return;
   hideToast();
   post({ cmd: 'hub.accept', id });
 }
@@ -1004,11 +1046,13 @@ $('toast-dismiss').addEventListener('click', () => {
   hideToast();
 });
 
-$('hub-room').addEventListener('click', (e) => {
+$('hub-room').addEventListener('click', async (e) => {
   const kick = e.target.closest('[data-hub-kick]');
   if (kick) {
     const m = hubState.members.find((x) => x.id === Number(kick.dataset.hubKick));
-    if (m && confirm(`Remove ${m.name} from the hub?`)) post({ cmd: 'hub.kick', id: m.id });
+    if (m && await askConfirm(`Remove ${m.name} from the hub?`, { title: `Remove ${m.name}?`, ok: 'Remove', danger: true })) {
+      post({ cmd: 'hub.kick', id: m.id });
+    }
   }
 });
 // The Invite card sits outside the temporary hub's bar (a saved hub uses it too).
@@ -1034,11 +1078,15 @@ $('hub-invites').addEventListener('click', (e) => {
   const d = e.target.closest('[data-inv-dismiss]');
   if (d) post({ cmd: 'hub.dismiss', id: Number(d.dataset.invDismiss) });
 });
-$('hub-offers').addEventListener('click', (e) => {
+$('hub-offers').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-offer-from]');
-  if (b && okToJoin(b.dataset.offerKind)) post({ cmd: 'hub.acceptOffer', from: Number(b.dataset.offerFrom), oid: b.dataset.offerOid });
+  if (!b) return;
+  const from = Number(b.dataset.offerFrom);
+  const oid = b.dataset.offerOid;
+  const kind = b.dataset.offerKind;
+  if (await okToJoin(kind)) post({ cmd: 'hub.acceptOffer', from, oid });
 });
-$('hub-saved').addEventListener('click', (e) => {
+$('hub-saved').addEventListener('click', async (e) => {
   const t = e.target;
   const more = t.closest('[data-saved-more]');
   if (more) {
@@ -1050,7 +1098,7 @@ $('hub-saved').addEventListener('click', (e) => {
     if (close.dataset.tileClose === 'close') {
       // Someone in it who saved it takes over, so the others stay in.
       const others = hubState.members.length > 1;
-      if (others && !confirm('Close your copy? Someone else in it takes over, so everyone stays in the hub.')) return;
+      if (others && !await askConfirm('Close your copy? Someone else in it takes over, so everyone stays in the hub.', { title: 'Close your copy?', ok: 'Close', danger: true })) return;
       return post({ cmd: 'hub.close' });
     }
     return post({ cmd: 'hub.leave' });
@@ -1064,11 +1112,17 @@ $('hub-saved').addEventListener('click', (e) => {
   const kick = t.closest('[data-hub-kick]');
   if (kick) {
     const m = hubState.members.find((x) => x.id === Number(kick.dataset.hubKick));
-    if (m && confirm(`Remove ${m.name} from the hub?`)) post({ cmd: 'hub.kick', id: m.id });
+    if (m && await askConfirm(`Remove ${m.name} from the hub?`, { title: `Remove ${m.name}?`, ok: 'Remove', danger: true })) {
+      post({ cmd: 'hub.kick', id: m.id });
+    }
     return;
   }
   const open = t.closest('[data-saved-open]');
-  if (open && leaveFirst()) return post({ cmd: 'hub.open', id: open.dataset.savedOpen });
+  if (open) {
+    const id = open.dataset.savedOpen;
+    if (await leaveFirst()) post({ cmd: 'hub.open', id });
+    return;
+  }
   const scan = t.closest('[data-saved-scan]');
   if (scan) return post({ cmd: 'hub.scan', id: scan.dataset.savedScan });
   const del = t.closest('[data-saved-del]');
@@ -1077,7 +1131,11 @@ $('hub-saved').addEventListener('click', (e) => {
     return openDelete(del.dataset.savedDel, del.dataset.savedName, !!del.dataset.savedHere, true);
   }
   const join = t.closest('[data-scan-join]');
-  if (join && leaveFirst()) return post({ cmd: 'hub.joinCode', code: join.dataset.scanJoin });
+  if (join) {
+    const code = join.dataset.scanJoin;
+    if (await leaveFirst()) post({ cmd: 'hub.joinCode', code });
+    return;
+  }
   if (t.closest('[data-prompt-cancel]')) post({ cmd: 'hub.dismissPrompt' });
 });
 
@@ -1121,11 +1179,13 @@ function renderConnections(rows) {
     : '<div class="empty">Nothing connected. Whatever you open or join in any tab shows up here.</div>', true);
 }
 
-$('conn-list').addEventListener('click', (e) => {
+$('conn-list').addEventListener('click', async (e) => {
   const b = e.target.closest('[data-conn-drop]');
   if (!b) return;
-  if (b.dataset.connWho && !confirm(`Disconnect ${b.dataset.connWho}?`)) return;
-  post({ cmd: 'conn.drop', id: b.dataset.connDrop });
+  const dropId = b.dataset.connDrop;
+  const who = b.dataset.connWho;
+  if (who && !await askConfirm(`Disconnect ${who}?`, { title: `Disconnect ${who}?`, ok: 'Disconnect', danger: true })) return;
+  post({ cmd: 'conn.drop', id: dropId });
 });
 
 /* The VOIP tab's shortcut: send the room to everyone in the hub. */
@@ -1599,6 +1659,10 @@ $('voip-host').addEventListener('click', () => {
 });
 $('voip-retry').addEventListener('click', () => post({ cmd: 'voip.retry' }));
 $('voip-find-cancel').addEventListener('click', () => post({ cmd: 'voip.findCancel' }));
+$('voip-finding').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-voip-find-join]');
+  if (b) post({ cmd: 'voip.findJoin', code: b.dataset.voipFindJoin });
+});
 $('voip-move-now').addEventListener('click', () => post({ cmd: 'voip.moveNow' }));
 $('voip-join').addEventListener('click', () => {
   post({ cmd: 'voip.join', code: $('voip-code').value });
@@ -2204,9 +2268,36 @@ function renderVoip(v) {
   const finding = v.mv && v.mv.finding;
   hide($('voip-finding'), inRoom || !finding);
   if (finding) {
-    $('voip-finding-text').textContent = finding.follow
-      ? `The host left ${finding.room}. Looking for where it carries on…`
-      : `Looking for whoever has ${finding.room} open…`;
+    const hits = finding.hits || [];
+    const textEl = $('voip-finding-text');
+    if (hits.length) {
+      hide($('voip-finding-spin'), true);
+      textEl.classList.add('okline');
+      textEl.textContent = `${finding.room} is already open. Join them:`;
+      hide($('voip-finding-hits'), false);
+      setHtml($('voip-finding-hits'), hits.map((x) => {
+        const detail = x.members != null ? `${x.members} ${x.members === 1 ? 'person' : 'people'}` : 'in the hub';
+        return `
+          <div class="person">
+            <span class="avatar" style="--h:${hue(x.host)}">${esc(initials(x.host))}</span>
+            <span class="person-name"><b>${esc(x.host)}</b> has it open <span class="meta">· ${detail}</span></span>
+            <span class="grow"></span>
+            <button class="btn small primary" data-voip-find-join="${esc(x.code)}">Join</button>
+          </div>`;
+      }).join(''), true);
+      const rem = Math.max(0, (finding.total || 0) - (finding.checked || 0));
+      hide($('voip-finding-still'), !finding.running || rem <= 0);
+      if (finding.running && rem > 0) $('voip-finding-still').textContent = `Still checking ${rem} more…`;
+    } else {
+      hide($('voip-finding-spin'), false);
+      hide($('voip-finding-hits'), true);
+      hide($('voip-finding-still'), true);
+      textEl.classList.remove('okline');
+      const prog = finding.total ? ` (${finding.checked || 0} of ${finding.total})` : '';
+      textEl.textContent = finding.follow
+        ? `The host left ${finding.room}. Looking for where it carries on…${prog}`
+        : `Looking for whoever has ${finding.room} open…${prog}`;
+    }
   }
   if (!inRoom) {
     voipLastGen = null;
@@ -2243,7 +2334,8 @@ function renderVoip(v) {
   if (v.st === 'starting') $('voip-starting-text').textContent = v.mode === 'host' ? 'Opening room via TailCat…' : 'Connecting via TailCat…';
 
   // Dropdown host-only visibility
-  $('voip-dd-leave').textContent = v.mode === 'host' ? 'End Room' : 'Leave Room';
+  const savedHandover = v.mode === 'host' && v.hist && v.hist.room && v.members.length > 1;
+  $('voip-dd-leave').textContent = v.mode === 'host' && !savedHandover ? 'End Room' : 'Leave Room';
   hide($('voip-dd-host-sep'), !v.isHost);
   document.querySelectorAll('[data-guild-act="add-tc"], [data-guild-act="add-vc"], [data-guild-act="rename"]').forEach((el) => hide(el, !v.isHost));
 
@@ -2257,8 +2349,8 @@ function renderVoip(v) {
   $('voip-udp-pill').className = `pill ${uCls}`;
   $('voip-udp-pill').querySelector('.pill-text').textContent = uTxt;
   setHtml($('voip-media-link'), v.mediaLink ? linkPill(v.mediaLink, 'UDP media') : '');
-  $('voip-leave').textContent = v.mode === 'host' ? 'End room' : 'Leave room';
-  $('voip-leave').title = v.mode === 'host' ? 'Closes the room for everyone' : '';
+  $('voip-leave').textContent = v.mode === 'host' && !savedHandover ? 'End room' : 'Leave room';
+  $('voip-leave').title = savedHandover ? 'Someone else in the room takes over hosting so everyone stays in' : (v.mode === 'host' ? 'Closes the room for everyone' : '');
   $('voip-room-code').textContent = v.code || '';
   hide($('voip-codebox'), !v.code);
 
@@ -4093,7 +4185,7 @@ function openMenu(m, x, y) {
   }
 }
 
-menu.addEventListener('click', (e) => {
+menu.addEventListener('click', async (e) => {
   const dm = e.target.closest('[data-dm]');
   if (dm) { closeMenu(); openDm(Number(dm.dataset.dm)); return; }
   const vf = e.target.closest('[data-verify-ctx]');
@@ -4107,9 +4199,11 @@ menu.addEventListener('click', (e) => {
   const b = e.target.closest('[data-mod]');
   if (!b) return;
   const id = Number(menu.dataset.member);
-  if (b.dataset.mod === 'kick' && !confirm(`Disconnect ${menu.dataset.name} from the room?`)) return;
-  post({ cmd: 'voip.mod', action: b.dataset.mod, id });
+  const action = b.dataset.mod;
+  const name = menu.dataset.name;
   closeMenu();
+  if (action === 'kick' && !await askConfirm(`Disconnect ${name} from the room?`, { title: `Disconnect ${name}?`, ok: 'Disconnect', danger: true })) return;
+  post({ cmd: 'voip.mod', action, id });
 });
 
 document.getElementById('page-voip').addEventListener('contextmenu', (e) => {

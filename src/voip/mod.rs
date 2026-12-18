@@ -457,9 +457,9 @@ impl Voip {
         self.mv.reset();
         self.stop_voice();
         self.conn = None;
+        self.server = None;
         self.media_proc = None;
         self.proc = None;
-        self.server = None;
         self.mode = Mode::Off;
         self.code = None;
         self.joining_since = None;
@@ -702,17 +702,75 @@ impl Voip {
         }))
     }
 
-    pub fn leave(&mut self) {
+    fn stop_hosting(&mut self, hand_over: bool) -> Option<(String, String)> {
+        if self.mode != Mode::Hosting || self.server.is_none() {
+            return None;
+        }
+        let room_name = self.room.clone();
+        let others = self.members.len() > 1;
+        if hand_over && self.saved_room().is_some() {
+            if let Some((_, next_name, _)) = self.server.as_ref().and_then(|s| s.hand_over()) {
+                // Keep our room and TailCat alive long enough for members to
+                // receive the handover notice before tearing down.
+                let (server, proc, media) = (self.server.take(), self.proc.take(), self.media_proc.take());
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(1500));
+                    drop(server);
+                    std::thread::sleep(Duration::from_millis(500));
+                    drop(proc);
+                    drop(media);
+                });
+                return Some((next_name, room_name));
+            }
+        }
+        // Drop RoomServer while TailCat is still open so `"closed"` flushes to peers.
+        let (server, proc, media) = (self.server.take(), self.proc.take(), self.media_proc.take());
+        drop(server);
+        if others {
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(600));
+                drop(proc);
+                drop(media);
+            });
+        } else {
+            drop(proc);
+            drop(media);
+        }
+        None
+    }
+
+    pub fn leave(&mut self) -> bool {
         self.mv.find = None;
         self.mv.after = None;
+        self.mv.following = None;
+        let handed = self.stop_hosting(true);
         self.reset();
         self.st = "off";
         self.chat.clear();
+        if let Some((next, room)) = handed {
+            let room = if room.is_empty() { "the saved room".to_string() } else { room };
+            self.notice = format!("{next} took over {room}, so everyone else stays in it.");
+            return true;
+        }
+        false
     }
 
     fn end(&mut self, why: String) {
+        self.end_with(why, true);
+    }
+
+    fn end_with(&mut self, why: String, allow_follow: bool) {
+        if allow_follow && self.st == "starting" {
+            if let Some(f) = self.mv.following.take() {
+                let opened = self.hist.take_opened();
+                self.reset();
+                self.st = "ended";
+                self.follow(f.room, opened, false, f.voice);
+                return;
+            }
+        }
         // A saved room kept here carries on, at whoever's next in line.
-        let follow = self.plan_follow();
+        let follow = if allow_follow { self.plan_follow() } else { None };
         self.reset();
         self.st = "ended";
         self.notice = why;
@@ -1574,12 +1632,14 @@ impl Voip {
                 }
                 // A saved room: its history loads, and what's in the room's
                 // copy from before we came is kept too.
+                self.mv.following = None;
                 self.hist_room(&w["saved"]);
                 let mut chat = std::mem::take(&mut self.chat);
                 for m in chat.iter_mut() {
                     self.hist_chat(m);
                 }
                 self.chat = chat;
+                self.report_saved_ready();
                 if self.mode == Mode::Joined {
                     // First check right away, then every 30 seconds.
                     self.link.next_ping = Some(Instant::now());
@@ -1637,6 +1697,13 @@ impl Voip {
                         }
                         self.follow_share_sound();
                         self.on_members();
+                    }
+                    // The host of this saved room left and handed hosting to `to`.
+                    "handover" => {
+                        let to = m["to"].as_u64().unwrap_or(0) as u16;
+                        let code = m["code"].as_str().unwrap_or("").to_string();
+                        let host = m["host"].as_str().unwrap_or("").to_string();
+                        self.on_handover(to, &code, &host);
                     }
                     // Our saved room joined another open copy of itself: follow.
                     "moved" => {
@@ -1762,7 +1829,7 @@ impl Voip {
                     }
                     "closed" => {
                         let why = m["reason"].as_str().unwrap_or("The room was closed.").to_string();
-                        self.end(why);
+                        self.end_with(why, m["kicked"] != true);
                     }
                     _ => {}
                 }
@@ -1892,6 +1959,13 @@ impl Voip {
             }
             VoipEvent::Failed(why) => {
                 if self.st == "starting" {
+                    if let Some(f) = self.mv.following.take() {
+                        let opened = self.hist.take_opened();
+                        self.reset();
+                        self.st = "ended";
+                        self.follow(f.room, opened, false, f.voice);
+                        return None;
+                    }
                     self.reset();
                     self.st = "off";
                     self.error = why;
@@ -1968,6 +2042,13 @@ impl Voip {
         // A room that never answers: give up (and offer Try again) rather
         // than say "Connecting" forever.
         if self.mode == Mode::Joined && self.st == "starting" && self.joining_since.is_some_and(|t| t.elapsed() > JOIN_WAIT) {
+            if let Some(f) = self.mv.following.take() {
+                let opened = self.hist.take_opened();
+                self.reset();
+                self.st = "ended";
+                self.follow(f.room, opened, false, f.voice);
+                return true;
+            }
             let code = self.code.clone();
             self.end("Couldn't reach the room within 45 seconds. The host may have closed it, or the connection is slow.".into());
             self.retry = code;
@@ -1998,8 +2079,13 @@ impl Voip {
         changed || purged || moved
     }
 
-    pub fn shutdown(&mut self) {
+    pub fn shutdown(&mut self) -> bool {
+        self.mv.find = None;
+        self.mv.after = None;
+        self.mv.following = None;
+        let handed = self.stop_hosting(true).is_some();
         self.reset();
+        handed
     }
 
     /// For the end-to-end check: events from two rooms in one process are

@@ -548,9 +548,13 @@
           <div class="actions hide" id="voip-retry-row"><button class="btn primary" id="voip-retry">Try again</button></div>
           <!-- Opening a saved room: looking at everyone's room address for whoever has it open. -->
           <div class="card finding hide" id="voip-finding">
-            <span class="dc-spinner"></span>
-            <span id="voip-finding-text"></span>
-            <button class="btn small" id="voip-find-cancel">Cancel</button>
+            <div class="finding-head">
+              <span class="dc-spinner" id="voip-finding-spin"></span>
+              <span id="voip-finding-text"></span>
+              <button class="btn small" id="voip-find-cancel">Cancel</button>
+            </div>
+            <div class="finding-hits hide" id="voip-finding-hits"></div>
+            <p class="meta hide" id="voip-finding-still"></p>
           </div>
         </div>
 
@@ -1179,6 +1183,19 @@
         <button type="button" class="btn danger" id="hub-del-all">Delete for everyone</button>
         <span class="grow"></span>
         <button type="button" class="btn ghost" id="hub-del-cancel">Cancel</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- In-app confirmation dialog (native window.confirm is blocked in macOS WKWebView). -->
+  <div class="modal hide" id="confirm-modal" role="dialog" aria-labelledby="confirm-title" aria-modal="true">
+    <div class="modal-card namecard">
+      <div class="card-head"><h3 id="confirm-title">Confirm</h3></div>
+      <p class="set-desc" id="confirm-text"></p>
+      <div class="actions del-actions">
+        <button type="button" class="btn primary" id="confirm-ok">Continue</button>
+        <span class="grow"></span>
+        <button type="button" class="btn ghost" id="confirm-cancel">Cancel</button>
       </div>
     </div>
   </div>

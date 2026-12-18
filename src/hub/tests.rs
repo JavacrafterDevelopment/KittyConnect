@@ -632,3 +632,25 @@ fn game_sessions_messages_and_activity_go_through_the_hub() {
     jo.send(json!({ "op": "bye" }));
     assert_eq!(sam.wait("sessions")["list"], json!([]));
 }
+
+#[test]
+fn room_offers_filters_by_active_hub_and_voip_room_id() {
+    let hub_id = hubstore::new_id();
+    let other_hub = hubstore::new_id();
+    let room_id = crate::roomhist::new_uid();
+    let other_room = crate::roomhist::new_uid();
+    let mut hub = Hub::default();
+    hub.id = hub_id.clone();
+    hub.offers = vec![
+        json!({ "kind": "voip", "room": room_id, "name": "Alice", "code": VOIP }),
+        json!({ "kind": "voip", "room": other_room, "name": "Bob", "code": VOIP }),
+        json!({ "kind": "file", "room": room_id, "name": "Carl", "code": VOIP }),
+    ];
+    // Offline hub returns nothing.
+    assert!(hub.room_offers(&hub_id, &room_id).is_empty());
+
+    hub.st = "live";
+    assert_eq!(hub.active_hub_id(), Some(hub_id.as_str()));
+    assert_eq!(hub.room_offers(&hub_id, &room_id), vec![("Alice".to_string(), VOIP.to_string())]);
+    assert!(hub.room_offers(&other_hub, &room_id).is_empty());
+}

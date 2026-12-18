@@ -78,6 +78,8 @@ const COMPACT_AFTER: usize = 200;
 const VIEW: usize = 500;
 /// How often who's here is written to our copy (when nobody came or went).
 const SEEN_EVERY: Duration = Duration::from_secs(60);
+/// Signed chat records buffered while waiting for unlock or peer signing keys.
+const MAX_PENDING: usize = 500;
 
 #[derive(Default)]
 pub struct Hist {
@@ -100,6 +102,8 @@ pub struct Hist {
     stubs: Vec<Stub>,
     /// The room's history, when it's saved here and unlocked.
     history: Option<History>,
+    /// Signed records from this session waiting for unlock or hub key sync.
+    pending: Vec<Rec>,
     /// Members whose hello checked out: their hub key.
     claims: HashMap<u16, String>,
     helloed: HashSet<u16>,
@@ -174,6 +178,7 @@ impl Hist {
     }
 
     /// True if the unlocked copy is of the room we're in.
+    #[cfg(test)]
     pub fn is_open(&self) -> bool {
         self.opened.is_some()
     }
@@ -200,6 +205,10 @@ impl Hist {
             }
             self.refresh_list();
         }
+        if self.history.is_none() && self.keeping() && self.opened.is_some() {
+            self.load_history();
+        }
+        self.drain_pending();
     }
 
     /// Reads the saved rooms on this PC again.
@@ -285,6 +294,7 @@ impl Hist {
         self.opened = None;
         self.history = None;
         self.declined = false;
+        self.pending.clear();
         self.claims.clear();
         self.helloed.clear();
         self.days_sent.clear();
@@ -381,6 +391,7 @@ impl Hist {
             }
             self.history = Some(h);
         }
+        self.drain_pending();
     }
 
     /// A text channel's permanent id, from the room's list.
@@ -440,6 +451,39 @@ impl Hist {
         peers.into_iter().filter_map(|p| self.sealed(crypt, p, &json!({ "t": "recs", "r": [rec] }))).collect()
     }
 
+    fn buffer_pending(&mut self, rec: Rec) {
+        if self.pending.iter().any(|p| p.k == rec.k && p.u == rec.u && p.t == rec.t) {
+            return;
+        }
+        if self.pending.len() >= MAX_PENDING {
+            self.pending.remove(0);
+        }
+        self.pending.push(rec);
+    }
+
+    fn drain_pending(&mut self) {
+        if self.hubs_known && self.room.is_some() && !self.keeping() {
+            self.pending.clear();
+            return;
+        }
+        if self.opened.is_none() || self.history.is_none() || self.pending.is_empty() {
+            return;
+        }
+        let mut ready = Vec::new();
+        let mut wait = Vec::new();
+        for rec in std::mem::take(&mut self.pending) {
+            if self.known(&rec.a) {
+                ready.push(rec);
+            } else {
+                wait.push(rec);
+            }
+        }
+        self.pending = wait;
+        if !ready.is_empty() {
+            self.keep_recs(ready);
+        }
+    }
+
     /// Checks a record that came with a chat message (`m`, opened) and keeps
     /// it. Sets the message's permanent id ("uid") either way it checks out.
     pub fn on_chat(&mut self, m: &mut Value, chan: Option<String>) {
@@ -459,22 +503,34 @@ impl Hist {
             && m["text"].as_str() == Some(rec.x.as_str())
             && file_ok
             && rec.t <= roomhist::now_ms() + 86_400_000
-            && rec.verify(&room)
-            && self.known(&rec.a);
+            && rec.verify(&room);
         if !fair {
             return;
         }
         m["uid"] = json!(rec.u);
-        self.keep_recs(vec![rec]);
+        if self.known(&rec.a) && self.opened.is_some() && self.history.is_some() {
+            self.keep_recs(vec![rec]);
+        } else if self.keeping() || !self.hubs_known {
+            self.buffer_pending(rec);
+        }
     }
 
     /// Checks a record that came with an edit of saved message `uid`, and keeps it.
     pub fn on_edit(&mut self, m: &Value, uid: Option<&str>) {
         let Some(rec) = m.get("h").and_then(|h| serde_json::from_value::<Rec>(h.clone()).ok()) else { return };
         let Some(room) = self.room.as_ref().map(|r| r.id.clone()) else { return };
-        let fair = rec.k == "e" && Some(rec.u.as_str()) == uid && m["text"].as_str() == Some(rec.x.as_str()) && rec.verify(&room) && self.known(&rec.a);
-        if fair {
+        let fair = rec.k == "e"
+            && Some(rec.u.as_str()) == uid
+            && m["text"].as_str() == Some(rec.x.as_str())
+            && rec.t <= roomhist::now_ms() + 86_400_000
+            && rec.verify(&room);
+        if !fair {
+            return;
+        }
+        if self.known(&rec.a) && self.opened.is_some() && self.history.is_some() {
             self.keep_recs(vec![rec]);
+        } else if self.keeping() || !self.hubs_known {
+            self.buffer_pending(rec);
         }
     }
 
@@ -704,5 +760,144 @@ impl Hist {
                 Some(json!({ "id": s.id, "name": s.name, "hub": s.hub, "hubName": h.name, "expiresIn": h.expires.saturating_sub(now) }))
             }).collect::<Vec<_>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_hub_setup() -> (PathBuf, String, String, String, Identity, Identity, SavedRoom) {
+        let root = std::env::temp_dir().join(format!("kc-voip-hist-{}", roomhist::new_uid()));
+        let my_dir = root.join("hub-me");
+        let peer_dir = root.join("hub-peer");
+        std::fs::create_dir_all(&my_dir).unwrap();
+        std::fs::create_dir_all(&peer_dir).unwrap();
+        let me = Identity::load_or_make(&my_dir).unwrap();
+        let peer = Identity::load_or_make(&peer_dir).unwrap();
+        let hub = crate::hubstore::new_id();
+        let room_id = roomhist::new_uid();
+        let chan_uid = roomhist::new_uid();
+        let room = SavedRoom {
+            id: room_id,
+            hub: hub.clone(),
+            name: "Hangout".into(),
+            owner: me.public(),
+            chans: vec![roomhist::Chan { uid: chan_uid.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            voice: vec!["General".into()],
+            seen: Vec::new(),
+        };
+        (root, hub, chan_uid, my_dir.to_string_lossy().to_string(), me, peer, room)
+    }
+
+    fn hub_ctx(hub: &str, dir: &PathBuf, peer: Option<(&Identity, &str)>, me: (&Identity, &str)) -> HubCtx {
+        let mut keys = HashMap::new();
+        keys.insert(me.0.public(), me.1.to_string());
+        if let Some((p, name)) = peer {
+            keys.insert(p.public(), name.to_string());
+        }
+        HubCtx {
+            hub: hub.to_string(),
+            name: "Test Hub".into(),
+            expires: crate::hubstore::now() + 3600,
+            keys,
+            dir: Some(dir.clone()),
+            rooms: Vec::new(),
+            mine: None,
+        }
+    }
+
+    fn signed_chat(room: &str, chan: &str, sender: &Identity, who: &str, text: &str, ts: u64) -> Value {
+        let rec = Rec {
+            k: "m".into(),
+            u: roomhist::new_uid(),
+            c: chan.into(),
+            t: ts,
+            n: who.into(),
+            x: text.into(),
+            ..Default::default()
+        }
+        .signed(room, sender);
+        json!({ "text": text, "from": 2, "channel": 1, "h": rec })
+    }
+
+    #[test]
+    fn saves_other_members_messages_and_buffers_until_unlocked_or_key_arrives() {
+        let (root, hub, chan, my_dir, me, peer, room) = test_hub_setup();
+        let store = Store::at(root.join("voip"));
+        let mut hist = Hist::with_store(store.clone());
+
+        // Set hub WITH peer's signing key already known.
+        let mut peer_ctx = Hist::with_store(Store::at(root.join("peer-sender")));
+        peer_ctx.set_hubs(vec![hub_ctx(&hub, &root.join("hub-peer"), Some((&me, "Me")), (&peer, "Friend"))]);
+
+        hist.set_hubs(vec![hub_ctx(&hub, &PathBuf::from(&my_dir), Some((&peer, "Friend")), (&me, "Me"))]);
+        let tcs = vec![json!({ "id": 1, "uid": chan, "name": "general", "topic": "", "ttl": 0 })];
+        let vcs = vec![json!({ "id": 1, "name": "General" })];
+        hist.on_room(
+            Some(RoomRef { id: room.id.clone(), hub: hub.clone(), owner: room.owner.clone() }),
+            "Hangout",
+            &tcs,
+            &vcs,
+        );
+
+        // 1. Message arrives BEFORE unlock: buffered in memory, saved as soon as unlocked.
+        let now = roomhist::now_ms();
+        let mut early = signed_chat(&room.id, &chan, &peer, "Friend", "before unlock", now);
+        hist.on_chat(&mut early, Some(chan.clone()));
+        assert!(early["uid"].as_str().is_some(), "uid should still be assigned");
+
+        let opened = store.create(room.clone(), "pw").unwrap();
+        hist.on_opened(opened);
+
+        // 2. Peer message while unlocked saves immediately.
+        let mut live_peer = signed_chat(&room.id, &chan, &peer, "Friend", "after unlock", now + 1);
+        hist.on_chat(&mut live_peer, Some(chan.clone()));
+
+        // 3. Message from a hub member whose key wasn't in c.keys yet buffers until set_hubs delivers it.
+        let late_dir = root.join("hub-late");
+        std::fs::create_dir_all(&late_dir).unwrap();
+        let late_peer = Identity::load_or_make(&late_dir).unwrap();
+        let mut late_msg = signed_chat(&room.id, &chan, &late_peer, "Late", "late key", now + 2);
+        hist.on_chat(&mut late_msg, Some(chan.clone()));
+
+        // Stranger whose key is never added to the hub must not be saved.
+        let stranger = Identity::new_random();
+        let mut stranger_msg = signed_chat(&room.id, &chan, &stranger, "Stranger", "untrusted", now + 3);
+        hist.on_chat(&mut stranger_msg, Some(chan.clone()));
+
+        // Not saved yet for late_peer or stranger.
+        let saved_now: Vec<String> = hist
+            .view(Some(&chan), &HashSet::new())
+            .into_iter()
+            .filter_map(|v| v["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(saved_now, vec!["before unlock", "after unlock"]);
+
+        // Now hub sync brings late_peer's key into c.keys.
+        let mut updated_ctx = hub_ctx(&hub, &PathBuf::from(&my_dir), Some((&peer, "Friend")), (&me, "Me"));
+        updated_ctx.keys.insert(late_peer.public(), "Late".into());
+        hist.set_hubs(vec![updated_ctx]);
+
+        // Re-open fresh from encrypted store on disk to prove persistence.
+        hist.leave_room();
+        let unlocked = store.unlock(&room.id, "pw").unwrap();
+        let mut verify_hist = Hist::with_store(store);
+        verify_hist.set_hubs(vec![hub_ctx(&hub, &PathBuf::from(&my_dir), Some((&peer, "Friend")), (&me, "Me"))]);
+        verify_hist.on_room(
+            Some(RoomRef { id: room.id.clone(), hub: hub.clone(), owner: room.owner.clone() }),
+            "Hangout",
+            &tcs,
+            &vcs,
+        );
+        verify_hist.on_opened(unlocked);
+
+        let texts: Vec<String> = verify_hist
+            .view(Some(&chan), &HashSet::new())
+            .into_iter()
+            .filter_map(|v| v["text"].as_str().map(str::to_string))
+            .collect();
+        assert_eq!(texts, vec!["before unlock", "after unlock", "late key"]);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

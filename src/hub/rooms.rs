@@ -21,6 +21,9 @@ impl Hub {
     /// Every second: any saved hub of ours without a room address gets one
     /// (a key takes a few seconds, off the UI thread).
     pub fn ensure_room_keys(&mut self, proxy: &EventLoopProxy<UserEvent>) {
+        if self.ensure_own_book_fields() && self.is_live() {
+            self.share_address();
+        }
         let now = Instant::now();
         let need: Vec<String> = self
             .saved
@@ -48,6 +51,7 @@ impl Hub {
     /// address book entry, and tell the hub if we're in it.
     pub fn on_room_key(&mut self, id: &str, port: u16, result: Result<String, String>) {
         let addr = result.ok().and_then(|a| tailcat::to_hybrid(&a));
+        let sign = self.own_sign(id);
         let Some(s) = self.saved.iter_mut().find(|s| s.id == id) else {
             self.room_keys.remove(id);
             return;
@@ -62,6 +66,9 @@ impl Hub {
         let (mine, room) = (s.code.clone(), s.room_code.clone());
         if let Some(e) = s.book.iter_mut().find(|e| e.code == mine) {
             e.room = room;
+            if e.sign.is_empty() && !sign.is_empty() {
+                e.sign = sign;
+            }
             e.at = hubstore::now().max(e.at + 1);
         }
         let _ = self.store.store(s);

@@ -23,9 +23,6 @@ use super::{server, wire};
 pub const PEEK_WAIT: Duration = Duration::from_secs(15);
 /// Looks running at once.
 const AT_ONCE: usize = 16;
-/// Open: if nobody has answered by now, our own copy opens (the looks go
-/// on, and if one finds another open copy the two join up).
-pub const OPEN_WAIT: Duration = Duration::from_secs(5);
 /// The host of a saved room went away: whoever's next in line opens their
 /// copy at once; everyone else looks for it, and only opens their own if
 /// nobody has one open by now.
@@ -51,11 +48,20 @@ pub struct Peeked {
     pub members: u64,
 }
 
+/// An open copy of a saved room found while opening or scanning.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Hit {
+    pub code: String,
+    pub host: String,
+    pub members: Option<u64>,
+    pub from_hub: bool,
+}
+
 /// Why we're looking.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Why {
-    /// Open was pressed: join the first copy found, or open ours after
-    /// `wait`.
+    /// Open was pressed: show every open copy as found; open ours only when
+    /// all checks finish with none found.
     Open,
     /// The room we were in closed (its host left): find where it went.
     Follow,
@@ -71,7 +77,10 @@ pub struct Finding {
     pub started: Instant,
     /// How long until our own copy opens if nobody answers (None: never).
     pub wait: Option<Duration>,
+    pub total: usize,
+    pub checked: usize,
     pub left: usize,
+    pub hits: Vec<Hit>,
     pub stop: Arc<Stop>,
     /// Our copy, unlocked, while we look (it goes with us into the room).
     pub opened: Option<crate::roomhist::Opened>,
