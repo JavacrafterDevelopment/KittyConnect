@@ -37,7 +37,6 @@ pub struct HubCtx {
     pub name: String,
     /// How long its saved rooms keep their history (seconds; 0: off).
     pub keep: u64,
-    pub expires: u64,
     /// Everyone's signing keys in its address book, with their names.
     pub keys: HashMap<String, String>,
     /// Its folder (our signing key for it lives there).
@@ -513,16 +512,6 @@ impl Hist {
     pub fn view(&self, chan: Option<&str>, live: &HashSet<String>) -> Vec<Value> {
         let (Some(h), Some(c)) = (self.history.as_ref(), chan) else { return Vec::new() };
         h.view(c, VIEW).into_iter().filter(|m| !m["uid"].as_str().is_some_and(|u| live.contains(u))).collect()
-    }
-
-    /// True if our copy holds (or deleted) this message.
-    pub fn has(&self, uid: &str) -> bool {
-        self.history.as_ref().is_some_and(|h| h.has(uid))
-    }
-
-    /// Who wrote a saved message (their key).
-    pub fn author_of(&self, uid: &str) -> Option<String> {
-        self.history.as_ref().and_then(|h| h.author_of(uid)).map(str::to_string)
     }
 
     /// True if we're the saved room's owner.

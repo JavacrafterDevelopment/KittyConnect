@@ -650,12 +650,6 @@ impl Hub {
         self.offered = want.into_iter().map(|(o, _, c, r)| (o, key(&c, &r))).collect();
     }
 
-    /// The hub's history setting for its saved rooms (seconds), as everyone's
-    /// copies agree on it, while we're in a saved hub.
-    pub fn keep_secs(&self) -> Option<u64> {
-        self.expires.map(|_| hubstore::keep_secs(self.keep))
-    }
-
     /// Sets how long this saved hub's rooms keep their history, for everyone.
     pub fn set_keep(&mut self, secs: u64) -> Result<(), String> {
         let Some(id) = self.saved_id.clone().filter(|_| self.is_live()) else {
@@ -682,7 +676,6 @@ impl Hub {
                 hub: s.id.clone(),
                 name: s.name.clone(),
                 keep: hubstore::keep_secs(s.keep),
-                expires: s.expires,
                 keys: s.book.iter().filter(|e| !e.sign.is_empty()).map(|e| (e.sign.clone(), e.name.clone())).collect(),
                 dir: self.store.dir_of(&s.id),
             })

@@ -1985,7 +1985,7 @@ mod tests {
         let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>| {
             let mut h = Hist::with_vault(Vault::at(base.join(who).join("voip")));
             let u = h.vault.create("correct horse battery").unwrap();
-            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), keep: 604_800, expires: u64::MAX, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
+            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), keep: 604_800, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
             h.on_unlocked(u);
             h
         };
