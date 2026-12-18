@@ -1269,7 +1269,7 @@ impl Voip {
 
     // ------------------------------------------------- volume and the host
 
-    /// Someone's volume for me only (0 = muted for me, 1 = normal, 2 = 200%).
+    /// Someone's volume for me only (0 = muted for me, 1 = normal, 4 = 400%).
     pub fn set_volume(&mut self, id: u16, gain: f32) {
         self.gains.insert(id, gain);
         if let Some(c) = &self.conn {

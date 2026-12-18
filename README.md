@@ -98,11 +98,15 @@ each thing.
   themselves, keys and all.
 - *Invite*: whatever you have open (a voice room, a file share, ports, a game
   server, a shared folder) is listed with **Invite everyone**; tick people
-  under **Send to** to invite only them. In a voice room, **Invite hub** next
-  to its code does the same. Port invites carry the port numbers, so friends
+  under **Send to** to invite only them. Port invites carry the port numbers, so friends
   join with one press.
-- **Open to hub**: everything you open shows up for everyone in the hub,
-  under **Open in the hub**, while it's open, to join with one press.
+- **Show in hub**: a switch next to each thing in the Invite list (and in a
+  voice room's invite box and menu), one for each kind: rooms, file shares,
+  ports, game servers and folders. While it's on, whatever of that kind you
+  have open shows up for everyone in the hub, under **Open in the hub**, to
+  join with one press, including people who join the hub later: nobody needs
+  inviting again. It goes away when you close the thing. Portside remembers
+  the switches.
 - Rooms, file shares, ports, game servers and folders shared through a hub
   still get new keys every time; only the hub itself can be saved.
 - *Invites* you get show up in the Hub tab (under Saved hubs), and in the
@@ -232,7 +236,7 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   sender has to stay in the room). Downloading to your Downloads folder is the
   only time a file is written to disk. Attachments live only as long as the
   room.
-- **Right-click someone** for their volume (0–200%) and **Mute for me**. These
+- **Right-click someone** for their volume (0–400%) and **Mute for me**. These
   only change what you hear, and are remembered by name.
 - The **host** can also add/edit/remove text and voice channels, rename the
   room, **Mute for everyone** (their voice stops reaching anyone, they're told,

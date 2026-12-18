@@ -201,13 +201,9 @@
               <div id="hub-picks"></div>
               <div id="hub-invitables"></div>
               <p class="meta" id="hub-sent"></p>
-              <label class="set-row hub-open-row">
-                <span class="set-text">
-                  <span class="set-title">Open to hub</span>
-                  <span class="set-desc">Everything you open (a room, files, ports, a game server, a folder) shows up for everyone in the hub while it's open, to join with one press.</span>
-                </span>
-                <input type="checkbox" id="hub-open-to-hub" class="switch">
-              </label>
+              <p class="set-desc hub-show-desc"><b>Show in hub</b>: switch it on for a kind of thing (a room, files, ports, a game server, a folder)
+                and whatever of it you open shows up for everyone in the hub while it's open, people who join the hub later too,
+                to join with one press. No inviting again. Portside remembers the switches.</p>
             </div>
           </div>
 
@@ -561,7 +557,7 @@
               <!-- Room dropdown menu -->
               <div class="dc-dropdown hide" id="voip-guild-menu" role="menu">
                 <button type="button" class="dc-dd-item accent" data-guild-act="invite">Invite People / Room Code</button>
-                <button type="button" class="dc-dd-item hide" id="voip-dd-hub" data-guild-act="hub">Invite Hub</button>
+                <button type="button" class="dc-dd-item hide" id="voip-dd-hub" data-guild-act="hub">Show in Hub: Off</button>
                 <div class="dc-dd-sep" id="voip-dd-host-sep"></div>
                 <button type="button" class="dc-dd-item" data-guild-act="add-tc">Create Text Channel</button>
                 <button type="button" class="dc-dd-item" data-guild-act="add-vc">Create Voice Channel</button>
@@ -1339,7 +1335,9 @@
           <button type="button" class="dc-btn primary" data-copy="voip-room-code" data-code="1">Copy Code</button>
         </div>
         <div class="dc-inv-actions">
-          <button type="button" class="dc-btn hide" id="voip-invite-hub" title="Send this room to everyone in your hub">Invite Hub</button>
+          <label class="dc-hub-toggle hide" id="voip-invite-hub" title="While it's on, everyone in your hub sees this room, people who join the hub later too, and can join with one press">
+            <input type="checkbox" class="switch" id="voip-show-hub"> <span>Show in hub</span>
+          </label>
           <span class="dc-hint">One code connects both the TailCat TCP tunnel and the TailCat UDP media tunnel.</span>
         </div>
       </div>

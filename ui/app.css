@@ -3094,3 +3094,8 @@ select.input { padding: 7px 9px; }
 .theme-swatch-auto .swatch-l i { right: -10px; }
 .theme-swatch-auto .swatch-d i { left: -10px; }
 .theme-swatch-auto .swatch-d u { left: 10px; }
+
+/* "Show in hub": a switch on each thing you have open, and in the room. */
+.hub-show { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink-soft); margin-right: 8px; white-space: nowrap; }
+.hub-show-desc { margin-top: 10px; }
+.dc-hub-toggle { display: inline-flex; align-items: center; gap: 8px; font-size: 13px; color: var(--dc-ink); cursor: pointer; }

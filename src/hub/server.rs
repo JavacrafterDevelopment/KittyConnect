@@ -33,7 +33,7 @@ pub struct Meta {
     pub expires: Option<u64>,
 }
 
-/// Something one person has open, shown to everyone ("Open to hub").
+/// Something one person has open, shown to everyone ("Show in hub").
 pub(super) struct Offer {
     pub(super) from: u64,
     pub(super) oid: String,
@@ -452,7 +452,7 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     st.broadcast(&st.book_msg());
                 }
             }
-            // "Open to hub": something we have open, or not any more.
+            // "Show in hub": something we have open, or not any more.
             "offer" | "withdraw" => {
                 let mut st = state.lock().unwrap();
                 let oid: String = clean(msg["oid"].as_str().unwrap_or_default(), 64);

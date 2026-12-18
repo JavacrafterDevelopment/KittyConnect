@@ -331,7 +331,7 @@ document.querySelectorAll('[data-paste]').forEach((b) => {
    the app itself; the page only says which thing and to whom. */
 const HUB_OFF = {
   st: 'off', mode: 'off', error: '', notice: '', name: '', id: '', kind: 'temporary', expiresIn: null, savedHere: false,
-  canSave: false, making: null, code: null, me: 0, members: [], invites: [], offers: [], openToHub: false, sent: '',
+  canSave: false, making: null, code: null, me: 0, members: [], invites: [], offers: [], showInHub: [], sent: '',
   reconnecting: false, link: { path: 'unknown' }, log: [], saved: [], prompt: null,
 };
 const HUB_PILL = { starting: ['busy', 'Connecting'], live: ['ok', 'Connected'] };
@@ -462,7 +462,7 @@ $('hub-leave').addEventListener('click', () => {
     && !confirm('Delete your hub? Everyone in it is disconnected, and its code stops working.')) return;
   post({ cmd: 'hub.leave' });
 });
-$('hub-open-to-hub').addEventListener('change', (e) => post({ cmd: 'hub.openToHub', on: e.target.checked }));
+$('voip-show-hub').addEventListener('change', (e) => post({ cmd: 'hub.show', kind: 'voip', on: e.target.checked }));
 
 /* ------------------------------------------------------------- delete */
 
@@ -539,11 +539,13 @@ function hubInvitablesHtml(h, items) {
   }
   const picked = others.filter((m) => hubPicked.has(m.id)).length;
   const label = picked ? `Invite ${picked}` : 'Invite everyone';
+  const shown = new Set(h.showInHub || []);
   return items.map((i) => `
     <div class="invitable">
       <span class="kind kind-${i.kind}">${esc(KIND_LABEL[i.kind] || i.kind)}</span>
       <span class="invitable-title">${esc(i.title)}</span>
       <span class="grow"></span>
+      <label class="hub-show" title="Everyone in the hub sees it while it's open, people who join later too"><input type="checkbox" class="switch" data-hub-show="${esc(i.kind)}"${shown.has(i.kind) ? ' checked' : ''}> Show in hub</label>
       <button class="btn small primary" data-hub-invite="${esc(i.what)}"${others.length ? '' : ' disabled title="Nobody else is in the hub yet"'}>${label}</button>
     </div>`).join('');
 }
@@ -720,7 +722,6 @@ function renderHub(h, items) {
     setHtml($('hub-picks'), hubPicksHtml(h), true);
     setHtml($('hub-invitables'), hubInvitablesHtml(h, items), true);
     $('hub-sent').textContent = h.sent;
-    $('hub-open-to-hub').checked = h.openToHub;
   }
   if (!on) hubPicked.clear();
   const offers = on ? h.offers : [];
@@ -789,6 +790,8 @@ $('hub-share').addEventListener('click', (e) => {
   post({ cmd: 'hub.invite', what: inv.dataset.hubInvite, to });
 });
 $('hub-share').addEventListener('change', (e) => {
+  const sw = e.target.closest('[data-hub-show]');
+  if (sw) { post({ cmd: 'hub.show', kind: sw.dataset.hubShow, on: sw.checked }); return; }
   const pick = e.target.closest('[data-hub-pick]');
   if (!pick) return;
   const id = Number(pick.dataset.hubPick);
@@ -2049,7 +2052,7 @@ $('voip-guild-menu').addEventListener('click', (e) => {
   const act = b.dataset.guildAct;
   closeAllVoipPopovers();
   if (act === 'invite' || act === 'info') openInviteModal();
-  else if (act === 'hub') post({ cmd: 'hub.invite', what: 'voip', to: [] });
+  else if (act === 'hub') post({ cmd: 'hub.show', kind: 'voip', on: !(hubState.showInHub || []).includes('voip') });
   else if (act === 'add-tc') openTcModal({ action: 'add' });
   else if (act === 'add-vc') openVcModal({ action: 'add' });
   else if (act === 'rename') openRenameModal();
@@ -3637,7 +3640,7 @@ function openMenu(m, x, y) {
     parts.push(`
       <div class="ctx-sec">
         <div class="ctx-label"><span>User volume</span><span id="ctx-vol-val">${Math.round(s.vol * 100)}%</span></div>
-        <input type="range" class="ctx-range" id="ctx-vol" min="0" max="200" step="5" value="${Math.round(s.vol * 100)}">
+        <input type="range" class="ctx-range" id="ctx-vol" min="0" max="400" step="5" value="${Math.round(s.vol * 100)}">
       </div>
       <label class="ctx-item"><input type="checkbox" id="ctx-mute" ${s.muted ? 'checked' : ''}> Mute for me</label>`);
   } else {
@@ -4011,10 +4014,13 @@ window.onHost = (msg) => {
       show($('mounts-badge'), mountsLive);
       const hub = msg.hub || HUB_OFF;
       show($('hub-badge'), hub.st === 'live' || hub.invites.length > 0);
-      // In a room and a hub: one press sends the room to everyone in it.
+      // In a room and a hub: "Show in hub" keeps the room listed for everyone in it.
       const canHubInvite = hub.st === 'live' && msg.voip.st === 'live' && msg.voip.code;
+      const voipShown = (hub.showInHub || []).includes('voip');
       hide($('voip-invite-hub'), !canHubInvite);
       hide($('voip-dd-hub'), !canHubInvite);
+      $('voip-show-hub').checked = voipShown;
+      $('voip-dd-hub').textContent = `Show in Hub: ${voipShown ? 'On' : 'Off'}`;
       document.documentElement.classList.toggle('live', filesLive || portsLive || voipLiveNow || mountsLive || hub.st === 'live');
       break;
     }
@@ -4457,7 +4463,7 @@ if (window.ipc) {
     hostError: '', joinError: '',
     hub: {
       st: 'live', mode: 'host', error: '', notice: '', name: 'Minecraft Hub', code: `kitty:hub:24818:${addr}`, me: 1,
-      id: 'a1', kind: 'saved', expiresIn: 6 * 86400 + 5 * 3600, savedHere: true, canSave: false, making: null, openToHub: true,
+      id: 'a1', kind: 'saved', expiresIn: 6 * 86400 + 5 * 3600, savedHere: true, canSave: false, making: null, showInHub: ['voip'],
       offers: [{ from: 2, oid: 'host:3', kind: 'game', code: '', name: 'Priya', title: 'Minecraft: Java Edition · port 25565' }],
       saved: [
         { id: 'a1', name: 'Minecraft Hub', expiresIn: 6 * 86400 + 5 * 3600, people: 3, here: true, scan: null, updatedAgo: 7200 },

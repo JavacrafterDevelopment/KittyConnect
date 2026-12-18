@@ -1699,7 +1699,8 @@ impl App {
                     self.set_status(text, kind);
                 }
             }
-            "hub.openToHub" => self.hub.set_open(msg["on"] == true),
+            "hub.openToHub" => self.hub.set_show("all", msg["on"] == true),
+            "hub.show" => self.hub.set_show(&s("kind"), msg["on"] == true),
             "hub.acceptOffer" => {
                 if let Some(a) = self.hub.accept_offer(msg["from"].as_u64().unwrap_or(0), &s("oid")) {
                     let (page, view) = self.join_invite(&a);
