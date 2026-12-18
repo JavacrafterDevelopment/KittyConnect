@@ -1092,12 +1092,20 @@ mod tests {
     /// A member's UDP socket, registered with the room.
     fn udp_member(port: u16, welcome: &Value) -> UdpSocket {
         let u = udp_socket(SocketAddr::from((Ipv4Addr::LOCALHOST, port))).unwrap();
-        u.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
-        u.send(&media::register(welcome["you"].as_u64().unwrap() as u16, welcome["key"].as_str().unwrap())).unwrap();
+        // Like the real client, register again if no answer comes: a busy CI
+        // runner (Windows) now and then loses a loopback datagram.
+        u.set_read_timeout(Some(Duration::from_secs(1))).unwrap();
+        let reg = media::register(welcome["you"].as_u64().unwrap() as u16, welcome["key"].as_str().unwrap());
         let mut b = [0u8; 16];
-        let n = u.recv(&mut b).unwrap();
-        assert_eq!(&b[..n], &[media::REGISTERED]);
-        u
+        for _ in 0..6 {
+            u.send(&reg).unwrap();
+            if let Ok(n) = u.recv(&mut b) {
+                assert_eq!(&b[..n], &[media::REGISTERED]);
+                u.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+                return u;
+            }
+        }
+        panic!("the room never answered the UDP register");
     }
 
     /// One slow watcher among several: the room sends them fewer frames (the
