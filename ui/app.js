@@ -632,8 +632,7 @@ function savedTile(s, h) {
           <span class="meta">Friends join with this code. It's the same every time this hub is opened by you.</span>
         </div>
       </div>` : '')
-      + `<div class="peers"><div class="peers-head"><span class="field-label">In the hub</span><span class="meta">${h.members.length || ''}</span></div>${hubMembersHtml(h)}</div>`
-      + (h.savedHere ? savedRoomsHtml(s, h) : '');
+      + `<div class="peers"><div class="peers-head"><span class="field-label">In the hub</span><span class="meta">${h.members.length || ''}</span></div>${hubMembersHtml(h)}</div>`;
   } else {
     head = `
       <span class="sess-title">${esc(s.name)}</span>
@@ -671,78 +670,177 @@ function savedHtml(h) {
   return h.saved.map((s) => savedTile(s, h)).join('');
 }
 
-/* ------------------------------------------------- saved room history */
+/* ------------------------------------------------------------ saved rooms */
 
-// How long a hub's saved rooms keep their history (seconds).
-const KEEP_CHOICES = [[0, 'Off'], [86400, '1 day'], [604800, '7 days'], [2592000, '30 days'], [7862400, 'Until the hub expires']];
-function keepText(secs) {
-  const c = KEEP_CHOICES.find(([v]) => v === secs);
-  return c ? c[1].toLowerCase() : `${Math.round(secs / 86400)} days`;
-}
 let histState = null;
+/* The password box: 'new' (make a saved room in a hub), 'unlock' / 'create' /
+   'reset' (this PC's copy of the saved room we're in), 'open' / 'fresh'
+   (open a saved room again from the list). */
 let histMode = null;
+let histOpenId = null;
+let histHub = null;
+let histWasBusy = false;
+/* Saved rooms we've already asked about since joining (so Cancel sticks). */
+const histAsked = new Set();
 
-/* The saved rooms of the saved hub we're in, and its history setting. */
-function savedRoomsHtml(s, h) {
-  const hs = histState || {};
-  const keepSel = `
-    <label class="hist-keep meta">Keep room history
-      <select class="input small" data-hub-keep="1" title="For everyone in this hub. Shortening it deletes older history for everyone.">
-        ${KEEP_CHOICES.map(([v, t]) => `<option value="${v}"${v === s.keep ? ' selected' : ''}>${t}</option>`).join('')}
-      </select>
-    </label>`;
-  let rooms;
-  if (!hs.exists) {
-    rooms = `<p class="meta">Set a history password to save rooms to this hub and keep what's said in them, encrypted on this PC.
-      <button class="btn small" data-hist-open="create">Set password</button></p>`;
-  } else if (!hs.unlocked) {
-    rooms = `<p class="meta">Your saved rooms are locked. <button class="btn small" data-hist-open="unlock">Unlock</button></p>`;
-  } else {
-    const list = (hs.rooms || []).filter((r) => r.hub === s.id);
-    const inRoom = voipState && voipState.st !== 'off' && voipState.st !== 'ended' && voipState.hist && voipState.hist.room;
-    rooms = list.length ? list.map((r) => {
-      const off = (h.offers || []).find((o) => o.room === r.id);
-      const here = inRoom && voipState.hist.room.id === r.id;
-      const state = here ? 'You\'re in it' : off ? `Open now: ${esc(off.name)} has it` : 'Nobody has it open';
-      return `
-        <div class="person hist-room">
-          <span class="avatar hist-av">#</span>
-          <span class="person-name">${esc(r.name)}</span>
-          <span class="meta">${state}</span>
-          <span class="grow"></span>
-          ${here ? '' : `<button class="btn small primary" data-hist-room="${esc(r.id)}">${off ? 'Join' : 'Open'}</button>`}
-          <button class="btn small ghost" data-hist-remove="${esc(r.id)}" data-hist-name="${esc(r.name)}">Remove</button>
-        </div>`;
-    }).join('') : '<p class="meta">No saved rooms yet. In a room you host, press Save this room to keep it in this hub.</p>';
-    rooms += '<div class="row"><button class="btn small ghost" data-hist-lock="1">Lock saved history</button></div>';
-  }
-  const err = hs.error && !histMode ? `<p class="err">${esc(hs.error)}</p>` : '';
-  return `<div class="peers hist-rooms"><div class="peers-head"><span class="field-label">Saved rooms</span><span class="grow"></span>${keepSel}</div>${rooms}${err}</div>`;
-}
-
-/* Under a saved room's channel welcome: whether what's said here is kept. */
+/* A note in the room's chat: whether this saved room is kept on this PC. */
 function histNoteHtml(v, chObj) {
-  const hs = v.hist || {};
-  const r = hs.room;
-  const hubLive = hubState && hubState.kind === 'saved' && hubState.st === 'live' && hubState.savedHere;
-  if (!r) {
-    return v.isHost && hubLive && v.st === 'live'
-      ? `<p class="dc-e2e-note hist-note">💾 <button type="button" class="dc-link-btn" data-hist-save="1">Save this room to ${esc(hubState.name)}</button>
-          so everyone in the hub can open it again from the hub, and keep what's said here.</p>`
-      : '';
-  }
-  const where = r.hubName ? `Saved to ${esc(r.hubName)}.` : 'A saved room.';
+  const r = (v.hist || {}).room;
+  if (!r) return '';
+  const where = r.hubName ? `Saved room in ${esc(r.hubName)}.` : 'A saved room.';
   let text;
-  if (!r.inHub) text = `${where} You haven't saved its hub on this PC, so its history isn't kept here.`;
-  else if (!r.keep) text = `${where} Its hub keeps no history.`;
-  else if (!hs.exists) text = `${where} <button type="button" class="dc-link-btn" data-hist-open="create">Set a history password</button> to keep its messages, encrypted on this PC.`;
-  else if (!hs.unlocked) text = `${where} <button type="button" class="dc-link-btn" data-hist-open="unlock">Unlock your saved history</button> to keep its messages and catch up on what you missed.`;
+  if (!r.inHub) text = `${where} You haven't saved its hub on this PC, so it isn't kept here.`;
+  else if (!r.open) text = `${where} Not kept on this PC. <button type="button" class="dc-link-btn" data-hist-keep="1">Keep it</button>`;
   else if (chObj.ttl) text = `${where} Disappearing messages are on in this channel, so nothing here is saved.`;
-  else text = `${where} Messages here are kept for ${keepText(r.keep)}, encrypted on the PCs of hub members who keep it. Files, photos and videos aren't saved.`;
+  else text = `${where} Kept on this PC, encrypted with your password, for as long as the hub lasts${r.expiresIn != null ? ` (${timeLeft(r.expiresIn)})` : ''}. Files, photos and videos aren't saved.`;
   return `<p class="dc-e2e-note hist-note">💾 ${text}</p>`;
 }
 
-/* A saved message the room no longer has: read only, files as stand-ins. */
+/* The saved rooms on this PC, on the VOIP page: Open, or Remove. */
+function renderSavedRooms(hs) {
+  const rooms = (hs && hs.rooms) || [];
+  hide($('voip-saved'), !rooms.length);
+  setHtml($('voip-saved-list'), rooms.map((r) => `
+    <div class="person hist-room">
+      <span class="avatar hist-av">#</span>
+      <span class="grow"><span class="name">${esc(r.name)}</span>
+        <span class="meta">${esc(r.hubName)} · ${timeLeft(r.expiresIn)} left</span></span>
+      <button class="btn small primary" data-hist-room="${esc(r.id)}" data-hist-name="${esc(r.name)}">Open</button>
+      <button class="btn small ghost" data-hist-remove="${esc(r.id)}" data-hist-name="${esc(r.name)}">Remove</button>
+    </div>`).join(''));
+}
+
+const HIST_TEXT = {
+  new: ['Make a saved room', 'Pick the hub to save it to. It lasts as long as the hub does. Then set a password: your copy of the room is encrypted on this PC with it (AES-256, with Argon2id so guessing it is slow). Everyone who joins sets their own. Use at least 8 characters; it can\'t be recovered.', 'Create room'],
+  unlock: ['Unlock this saved room', 'You kept this room on this PC before. Type its password to keep it and catch up on what you missed.', 'Unlock'],
+  create: ['Keep this saved room?', 'Set a password to keep this room\'s messages on this PC, encrypted with it (AES-256, with Argon2id so guessing it is slow). It\'s only for your copy; nobody else needs it. Use at least 8 characters; it can\'t be recovered.', 'Keep it'],
+  reset: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted, and the people in the room send you theirs.', 'Set password'],
+  open: ['Open saved room', 'Type this room\'s password to open it.', 'Open'],
+  fresh: ['Forgot the password?', 'Set a new one. Your old copy on this PC is deleted and the room starts again; the others fill it in when they join.', 'Open'],
+};
+const HIST_NEW_PASS = new Set(['new', 'create', 'reset', 'fresh']);
+
+function openHist(mode, id, name) {
+  histMode = mode;
+  if (id !== undefined) histOpenId = id;
+  const [title, desc, ok] = HIST_TEXT[mode];
+  $('hist-title').textContent = name && (mode === 'open' || mode === 'fresh') ? `${title}: ${name}` : title;
+  $('hist-desc').textContent = desc;
+  const twice = HIST_NEW_PASS.has(mode);
+  hide($('hist-pass2'), !twice);
+  hide($('hist-forgot'), !(mode === 'unlock' || mode === 'open'));
+  $('hist-cancel').textContent = mode === 'create' ? 'Not now' : 'Cancel';
+  $('hist-ok').textContent = ok;
+  $('hist-ok').disabled = false;
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+  $('hist-err').textContent = '';
+  const hubs = (histState && histState.hubs) || [];
+  hide($('hist-hubs'), mode !== 'new');
+  if (mode === 'new') {
+    if (!hubs.some((h) => h.id === histHub)) histHub = hubs.length ? hubs[0].id : null;
+    setHtml($('hist-hubs'), hubs.length ? hubs.map((h) => `
+      <label class="hist-hub">
+        <input type="radio" name="hist-hub" value="${esc(h.id)}"${h.id === histHub ? ' checked' : ''}>
+        <span class="grow">${esc(h.name)}</span>
+        <span class="meta">${timeLeft(h.expiresIn)} left</span>
+      </label>`).join('') : '<p class="meta">You haven\'t saved a hub on this PC yet. Start or join one in the Hub tab and save it, then make a saved room in it.</p>');
+    $('hist-ok').disabled = !hubs.length;
+  }
+  post({ cmd: 'hist.dismiss' });
+  hide($('hist-modal'), false);
+  setTimeout(() => $('hist-pass').focus(), 0);
+}
+
+function closeHist() {
+  histMode = null;
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+  hide($('hist-modal'), true);
+}
+
+/* Follows the state: busy while Argon2id runs, the error, closing when
+   done; and asks about a saved room we've just joined. */
+function renderHistModal(hs) {
+  if (!hs) return;
+  const r = hs.room;
+  if (!r) histAsked.clear();
+  if (histMode) {
+    const busy = !!hs.busy;
+    if (histWasBusy && !busy && !hs.error) {
+      histWasBusy = false;
+      return closeHist();
+    }
+    histWasBusy = busy;
+    if (r && r.open && ['unlock', 'create', 'reset'].includes(histMode)) return closeHist();
+    $('hist-ok').disabled = busy || (histMode === 'new' && !(hs.hubs || []).length);
+    if (busy) $('hist-ok').textContent = hs.busy === 'create' ? 'Setting it…' : 'Unlocking…';
+    else $('hist-ok').textContent = HIST_TEXT[histMode][2];
+    if (hs.error) $('hist-err').textContent = hs.error;
+    return;
+  }
+  // Joined a saved room in one of our hubs: keep it? (Once per room.)
+  if (r && r.inHub && !r.open && !r.declined && !hs.busy && !histAsked.has(r.id)) {
+    histAsked.add(r.id);
+    openHist(r.saved ? 'unlock' : 'create');
+  }
+}
+
+$('hist-hubs').addEventListener('change', (e) => {
+  if (e.target.name === 'hist-hub') histHub = e.target.value;
+});
+$('hist-form').addEventListener('submit', (e) => {
+  e.preventDefault();
+  if (!histMode || (histState && histState.busy)) return;
+  const pass = $('hist-pass').value;
+  if (HIST_NEW_PASS.has(histMode)) {
+    if (pass.length < 8) { $('hist-err').textContent = 'Use at least 8 characters.'; return; }
+    if (pass !== $('hist-pass2').value) { $('hist-err').textContent = 'The two don\'t match.'; return; }
+  } else if (!pass) return;
+  switch (histMode) {
+    case 'new':
+      if (!histHub) return;
+      post({ cmd: 'voip.host', room: $('voip-room-name').value.trim() || 'Hangout', hub: histHub, password: pass });
+      break;
+    case 'unlock': post({ cmd: 'hist.unlock', password: pass }); break;
+    case 'create': case 'reset': post({ cmd: 'hist.create', password: pass }); break;
+    case 'open': post({ cmd: 'hist.open', id: histOpenId, password: pass }); break;
+    case 'fresh': post({ cmd: 'hist.open', id: histOpenId, password: pass, fresh: true }); break;
+  }
+  histWasBusy = true;
+  $('hist-ok').disabled = true;
+  $('hist-err').textContent = '';
+  $('hist-pass').value = '';
+  $('hist-pass2').value = '';
+});
+$('hist-cancel').addEventListener('click', () => {
+  if (['unlock', 'create', 'reset'].includes(histMode)) post({ cmd: 'hist.skip' });
+  closeHist();
+});
+$('hist-modal').addEventListener('click', (e) => { if (e.target === $('hist-modal')) $('hist-cancel').click(); });
+$('hist-forgot').addEventListener('click', () => {
+  openHist(histMode === 'open' ? 'fresh' : 'reset');
+});
+
+document.addEventListener('click', (e) => {
+  const t = e.target;
+  if (t.closest('[data-hist-keep]')) {
+    const r = histState && histState.room;
+    if (r) openHist(r.saved ? 'unlock' : 'create');
+    return;
+  }
+  const room = t.closest('[data-hist-room]');
+  if (room) {
+    const inOther = voipState && voipState.st !== 'off' && voipState.st !== 'ended';
+    if (inOther && !confirm('Leave the room you\'re in to open this one?')) return;
+    return openHist('open', room.dataset.histRoom, room.dataset.histName);
+  }
+  const rm = t.closest('[data-hist-remove]');
+  if (rm && confirm(`Remove ${rm.dataset.histName || 'this room'} from this PC? Your copy of its messages is deleted. Others keep theirs.`)) {
+    post({ cmd: 'hist.remove', id: rm.dataset.histRemove });
+  }
+});
+
 function histRowsHtml(v, hist) {
   let prev = null;
   return hist.map((m) => {
@@ -770,94 +868,6 @@ function histRowsHtml(v, hist) {
       </div>`;
   }).join('');
 }
-
-function openHist(mode) {
-  histMode = mode;
-  const create = mode === 'create';
-  $('hist-title').textContent = create ? 'Set a history password' : 'Unlock saved history';
-  $('hist-desc').textContent = create
-    ? `Saved rooms and their messages are encrypted on this PC with this password (AES-256, with Argon2id so guessing it is slow). Use at least 8 characters. There's no way to recover it: if you forget it, your saved history is deleted, and comes back from friends who kept it the next time you're in the room with them.`
-    : 'Your saved rooms and their messages are encrypted on this PC. Unlock them with your history password. They stay unlocked until you lock them or close Portside.';
-  hide($('hist-pass2'), !create);
-  hide($('hist-forgot'), create);
-  $('hist-ok').textContent = create ? 'Set password' : 'Unlock';
-  $('hist-pass').value = '';
-  $('hist-pass2').value = '';
-  $('hist-err').textContent = '';
-  post({ cmd: 'hist.dismiss' });
-  hide($('hist-modal'), false);
-  setTimeout(() => $('hist-pass').focus(), 0);
-}
-
-function closeHist() {
-  histMode = null;
-  $('hist-pass').value = '';
-  $('hist-pass2').value = '';
-  hide($('hist-modal'), true);
-}
-
-function renderHistModal(hs) {
-  if (!histMode || !hs) return;
-  if (hs.unlocked && !hs.busy) return closeHist();
-  const busy = !!hs.busy;
-  $('hist-ok').disabled = busy;
-  if (busy) $('hist-ok').textContent = hs.busy === 'create' ? 'Setting it…' : 'Unlocking…';
-  else $('hist-ok').textContent = histMode === 'create' ? 'Set password' : 'Unlock';
-  if (hs.error) $('hist-err').textContent = hs.error;
-}
-
-$('hist-form').addEventListener('submit', (e) => {
-  e.preventDefault();
-  const pass = $('hist-pass').value;
-  if (histMode === 'create') {
-    if (pass.length < 8) { $('hist-err').textContent = 'Use at least 8 characters.'; return; }
-    if (pass !== $('hist-pass2').value) { $('hist-err').textContent = 'The two don\'t match.'; return; }
-    post({ cmd: 'hist.create', password: pass });
-  } else {
-    if (!pass) return;
-    post({ cmd: 'hist.unlock', password: pass });
-  }
-  $('hist-err').textContent = '';
-  $('hist-pass').value = '';
-  $('hist-pass2').value = '';
-});
-$('hist-cancel').addEventListener('click', closeHist);
-$('hist-modal').addEventListener('click', (e) => { if (e.target === $('hist-modal')) closeHist(); });
-$('hist-forgot').addEventListener('click', () => {
-  if (!confirm('Forgot your history password? This deletes all saved room history and your saved rooms list on this PC. It can\'t be undone. Friends who kept a room\'s history give it back the next time you\'re in that room with them.')) return;
-  post({ cmd: 'hist.forgot' });
-  openHist('create');
-});
-
-// History buttons can be in the hub's tiles and the room's chat.
-document.addEventListener('click', (e) => {
-  const t = e.target;
-  const open = t.closest('[data-hist-open]');
-  if (open) return openHist(open.dataset.histOpen);
-  if (t.closest('[data-hist-save]')) return post({ cmd: 'hist.save' });
-  if (t.closest('[data-hist-lock]')) return post({ cmd: 'hist.lock' });
-  const room = t.closest('[data-hist-room]');
-  if (room) {
-    const inOther = voipState && voipState.st !== 'off' && voipState.st !== 'ended';
-    if (inOther && !confirm('Leave the room you\'re in to open this one?')) return;
-    return post({ cmd: 'hist.open', id: room.dataset.histRoom });
-  }
-  const rm = t.closest('[data-hist-remove]');
-  if (rm && confirm(`Remove ${rm.dataset.histName || 'this room'} from your saved rooms? Its history on this PC is deleted. Others keep theirs.`)) {
-    post({ cmd: 'hist.remove', id: rm.dataset.histRemove });
-  }
-});
-document.addEventListener('change', (e) => {
-  const sel = e.target.closest('[data-hub-keep]');
-  if (!sel) return;
-  const secs = Number(sel.value);
-  const was = (hubState.saved.find((s) => s.here) || {}).keep;
-  if (was != null && secs < was && !confirm(`Keep room history for ${keepText(secs)}? Older history is deleted for everyone in this hub the next time they're online. This can't be undone.`)) {
-    sel.value = String(was);
-    return;
-  }
-  post({ cmd: 'hub.keep', secs });
-});
 
 document.addEventListener('click', (e) => {
   if (tileMenu && !e.target.closest('.tile-more')) {
@@ -1540,7 +1550,21 @@ function renderPfCounts(hosts, joins) {
 /* ------------------------------------------------------------------- voip */
 
 // Rooms use the name picked when the app opened (the chip, top right).
+let voipKind = 'temporary';
+document.querySelectorAll('#voip-kind .seg-btn').forEach((b) => b.addEventListener('click', () => setVoipKind(b.dataset.kind)));
+function setVoipKind(kind) {
+  voipKind = kind;
+  document.querySelectorAll('#voip-kind .seg-btn').forEach((b) => {
+    b.classList.toggle('on', b.dataset.kind === kind);
+    b.setAttribute('aria-checked', String(b.dataset.kind === kind));
+  });
+  $('voip-kind-desc').textContent = kind === 'saved'
+    ? 'Saved to one of your hubs for as long as the hub lasts. Its messages are kept on each member\'s PC, encrypted with their own password, and anyone in the hub can open it again.'
+    : 'Nothing is kept: everything stays in memory and is gone when the room ends.';
+}
+setVoipKind('temporary');
 $('voip-host').addEventListener('click', () => {
+  if (voipKind === 'saved') return openHist('new');
   post({ cmd: 'voip.host', room: $('voip-room-name').value.trim() || 'Hangout' });
 });
 $('voip-join').addEventListener('click', () => {
@@ -4312,6 +4336,7 @@ window.onHost = (msg) => {
       lastInvitables = msg.invitables || [];
       histState = msg.voip && msg.voip.hist;
       renderHistModal(histState);
+      renderSavedRooms(histState);
       renderHub(msg.hub || HUB_OFF, lastInvitables);
       renderConnections(msg.connections || []);
       renderShare(msg.share);

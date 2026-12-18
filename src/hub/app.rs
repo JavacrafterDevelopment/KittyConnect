@@ -73,7 +73,6 @@ pub struct Hub {
     pub(super) book: Vec<Entry>,
     pub(super) gone: Vec<Gone>,
     /// The hub's history setting for its saved rooms, as it last said.
-    pub(super) keep: Option<hubstore::Keep>,
     /// What others have open in the hub.
     pub(super) offers: Vec<Value>,
     /// "Show in hub", by kind ("voip", "file", "port", "game", "mount"):
@@ -153,7 +152,6 @@ impl Default for Hub {
             saved_id: None,
             book: Vec::new(),
             gone: Vec::new(),
-            keep: None,
             offers: Vec::new(),
             show: load_show(),
             offered: Vec::new(),
@@ -232,7 +230,6 @@ impl Hub {
         self.expires = None;
         self.saved_id = None;
         self.book.clear();
-        self.keep = None;
         self.gone.clear();
         self.offers.clear();
         self.offered.clear();
@@ -327,7 +324,6 @@ impl Hub {
             gone: Vec::new(),
             updated: 0,
             v: hubstore::HUB_FORMAT,
-            keep: None,
         };
         self.make_key(saved, true, proxy, "create");
     }
@@ -354,7 +350,6 @@ impl Hub {
             gone: self.gone.clone(),
             updated: 0,
             v: hubstore::HUB_FORMAT,
-            keep: self.keep,
         };
         self.make_key(saved, false, proxy, "save");
     }
@@ -473,7 +468,7 @@ impl Hub {
         // Our key for signing saved room history goes in the address book.
         let sign = self.store.dir_of(&s.id).and_then(|d| crate::roomhist::Identity::load_or_make(&d).ok()).map(|i| i.public());
         c.send(json!({ "op": "address", "code": s.code, "v": s.v, "sign": sign }));
-        c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone, "keep": s.keep }));
+        c.send(json!({ "op": "merge", "book": s.book, "gone": hubstore::gone_codes(&s.gone), "goneAt": s.gone }));
     }
 
     /// Cancel on "It's already online": the looking stops, and the tile is
@@ -650,32 +645,14 @@ impl Hub {
         self.offered = want.into_iter().map(|(o, _, c, r)| (o, key(&c, &r))).collect();
     }
 
-    /// Sets how long this saved hub's rooms keep their history, for everyone.
-    pub fn set_keep(&mut self, secs: u64) -> Result<(), String> {
-        let Some(id) = self.saved_id.clone().filter(|_| self.is_live()) else {
-            return Err("Open or join the saved hub first, and save it here.".into());
-        };
-        let keep = hubstore::Keep { secs: crate::roomhist::clean_keep(secs), at: hubstore::now().max(self.keep.map_or(0, |k| k.at + 1)) };
-        self.keep = Some(keep);
-        if let Some(s) = self.saved.iter_mut().find(|s| s.id == id) {
-            s.keep = Some(keep);
-            let _ = self.store.store(s);
-        }
-        if let Some(c) = &self.conn {
-            c.send(json!({ "op": "merge", "book": [], "gone": [], "goneAt": [], "keep": keep }));
-        }
-        Ok(())
-    }
-
-    /// Our saved hubs' details for saved room history: id, name, history
-    /// setting, everyone's signing keys (with names), and the hub's folder.
+    /// Our saved hubs' details for saved room history: id, name, expiry, everyone's signing keys (with names), and the hub's folder.
     pub fn hist_hubs(&self) -> Vec<crate::voip::hist::HubCtx> {
         self.saved
             .iter()
             .map(|s| crate::voip::hist::HubCtx {
                 hub: s.id.clone(),
                 name: s.name.clone(),
-                keep: hubstore::keep_secs(s.keep),
+                expires: s.expires,
                 keys: s.book.iter().filter(|e| !e.sign.is_empty()).map(|e| (e.sign.clone(), e.name.clone())).collect(),
                 dir: self.store.dir_of(&s.id),
             })
@@ -886,8 +863,6 @@ impl Hub {
                 json!({
                     "id": s.id, "name": s.name, "expiresIn": s.expires.saturating_sub(now),
                     "people": s.book.len(),
-                    // How long its saved rooms keep their history (seconds; 0: off).
-                    "keep": hubstore::keep_secs(s.keep),
                     // When its address book last changed (another copy's had someone new).
                     "updatedAgo": (s.updated > 0).then(|| now.saturating_sub(s.updated)),
                     "here": self.is_on() && self.id == s.id,

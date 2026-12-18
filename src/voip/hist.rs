@@ -18,8 +18,10 @@
 //! - **Merging**: each side sends a fingerprint of each day of its copy;
 //!   for days that differ, each sends its records, sealed with the pair key
 //!   (the host passes them on without being able to read them). Every record
-//!   is checked again on arrival, and nothing older than the hub's history
-//!   setting is kept.
+//!   is checked again on arrival.
+//! - **Keeping a copy**: each member keeps their own copy, locked with their
+//!   own password for the room ([`crate::roomhist::Store`]); one who doesn't
+//!   (or hasn't unlocked it) still signs what they say, so others can keep it.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::PathBuf;
@@ -28,15 +30,15 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::crypt::Crypt;
-use crate::roomhist::{self, History, Identity, Rec, SavedRoom, Unlocked, Vault};
+use crate::roomhist::{self, History, Identity, Opened, Rec, SavedRoom, Store, Stub};
 
 /// A saved hub, as saved room history needs it.
 #[derive(Clone, Debug, Default)]
 pub struct HubCtx {
     pub hub: String,
     pub name: String,
-    /// How long its saved rooms keep their history (seconds; 0: off).
-    pub keep: u64,
+    /// When it expires (seconds since 1970): its saved rooms go with it.
+    pub expires: u64,
     /// Everyone's signing keys in its address book, with their names.
     pub keys: HashMap<String, String>,
     /// Its folder (our signing key for it lives there).
@@ -72,15 +74,23 @@ const VIEW: usize = 500;
 
 #[derive(Default)]
 pub struct Hist {
-    pub vault: Vault,
-    pub unlocked: Option<Unlocked>,
+    pub store: Store,
+    /// The saved room we're in, unlocked (its key is cleared from memory
+    /// when we leave it).
+    opened: Option<Opened>,
     /// "unlock" or "create" while Argon2id runs (on its own thread).
     pub busy: &'static str,
     pub error: String,
     pub notice: String,
+    /// The saved room we're in wasn't kept on this PC this time ("Not now").
+    declined: bool,
     hubs: HashMap<String, HubCtx>,
     ids: HashMap<String, Identity>,
     room: Option<RoomRef>,
+    /// The room we're in, as it would be saved (name and channels).
+    details: Option<SavedRoom>,
+    /// The saved rooms on this PC (read again when they change).
+    stubs: Vec<Stub>,
     /// The room's history, when it's saved here and unlocked.
     history: Option<History>,
     /// Members whose hello checked out: their hub key.
@@ -101,8 +111,8 @@ fn aad(from: u16, to: u16) -> Vec<u8> {
 
 impl Hist {
     #[cfg(test)]
-    pub fn with_vault(vault: Vault) -> Hist {
-        Hist { vault, ..Default::default() }
+    pub fn with_store(store: Store) -> Hist {
+        Hist { store, ..Default::default() }
     }
 
     fn ctx(&self) -> Option<&HubCtx> {
@@ -129,15 +139,17 @@ impl Hist {
         c.keys.contains_key(key) || self.room.as_ref().and_then(|r| self.ids.get(&r.hub)).is_some_and(|i| i.public() == key)
     }
 
-    /// The oldest a record may be (ms), while the hub keeps history.
+    /// The oldest a record may be (ms): a saved room lasts as long as its
+    /// hub, and a hub 13 weeks at most.
     fn cutoff(&self) -> Option<u64> {
-        let keep = self.ctx()?.keep;
-        (keep > 0).then(|| roomhist::now_ms().saturating_sub(keep * 1000))
+        self.ctx()?;
+        Some(roomhist::now_ms().saturating_sub(crate::hubstore::MAX_LIFE * 1000))
     }
 
-    /// In a saved room whose hub is saved here and keeps history.
+    /// In a saved room whose hub is saved here: our messages are signed so
+    /// the others can keep them, whether or not we keep them ourselves.
     pub fn keeping(&self) -> bool {
-        self.room.is_some() && self.cutoff().is_some()
+        self.room.is_some() && self.ctx().is_some()
     }
 
     pub fn room(&self) -> Option<&RoomRef> {
@@ -153,64 +165,90 @@ impl Hist {
         let now: HashSet<String> = self.hubs.keys().cloned().collect();
         if before != now || !self.hubs_known {
             self.hubs_known = true;
-            self.sweep();
+            let hubs: Vec<String> = now.into_iter().collect();
+            self.store.sweep(&hubs);
+            if self.opened.as_ref().is_some_and(|o| !hubs.contains(&o.room().hub)) {
+                self.opened = None;
+                self.history = None;
+            }
+            self.refresh_list();
         }
     }
 
-    fn sweep(&mut self) {
-        if !self.hubs_known {
-            return;
-        }
-        let hubs: Vec<String> = self.hubs.keys().cloned().collect();
-        let Some(u) = self.unlocked.as_mut() else { return };
-        if u.sweep(&hubs) > 0 && self.room.as_ref().is_some_and(|r| u.room(&r.id).is_none()) {
-            self.history = None;
-        }
+    /// Reads the saved rooms on this PC again.
+    pub fn refresh_list(&mut self) {
+        self.stubs = self.store.list();
     }
 
-    /// Unlocked (or a password was just set): old history goes, and the
-    /// room we're in, if saved, loads and merges.
-    pub fn on_unlocked(&mut self, u: Unlocked) {
-        self.unlocked = Some(u);
+    /// A saved room on this PC, as listed (before it's unlocked).
+    pub fn stub(&self, id: &str) -> Option<&Stub> {
+        self.stubs.iter().find(|s| s.id == id)
+    }
+
+    /// The saved room we're in, as it would be saved now: for keeping it on
+    /// this PC with a new password.
+    pub fn details(&self) -> Option<SavedRoom> {
+        self.details.clone()
+    }
+
+    /// A new saved room in one of our saved hubs, with us as its owner.
+    pub fn new_room(&mut self, hub: &str, name: &str) -> Result<SavedRoom, String> {
+        if !self.hubs.contains_key(hub) {
+            return Err("Pick one of your saved hubs.".into());
+        }
+        let owner = self.key_for(hub).ok_or("Couldn't make your key for that hub.")?;
+        SavedRoom { id: roomhist::new_uid(), hub: hub.into(), name: name.into(), owner, chans: Vec::new(), voice: Vec::new() }
+            .clean()
+            .ok_or_else(|| "That room can't be saved.".to_string())
+    }
+
+    /// A saved room was unlocked, or kept here with a new password: if it's
+    /// the room we're in (or about to be), its history loads and merges.
+    pub fn on_opened(&mut self, o: Opened) {
         self.busy = "";
         self.error.clear();
-        self.sweep();
-        // Each saved room keeps only what its hub allows now.
-        let rooms: Vec<SavedRoom> = self.unlocked.as_ref().map(|u| u.rooms().to_vec()).unwrap_or_default();
-        for r in rooms {
-            // (A room whose hub isn't known yet is left for the sweep.)
-            let Some(keep) = self.hubs.get(&r.hub).map(|h| h.keep) else { continue };
-            let Some(u) = self.unlocked.as_ref() else { break };
-            let mut h = u.load(&r.id);
-            let cut = roomhist::now_ms().saturating_sub(keep * 1000);
-            if h.purge(if keep == 0 { u64::MAX } else { cut }) || h.damaged {
-                let _ = u.compact(&r.id, &mut h);
-            }
-        }
+        self.declined = false;
         self.history = None;
+        self.opened = Some(o);
+        self.refresh_list();
         self.days_sent.clear();
         // Hello again: now we have something to merge.
         self.helloed.clear();
+        self.load_history();
     }
 
-    /// Locks: the key is cleared from memory.
-    pub fn lock(&mut self) {
-        self.unlocked = None;
+    /// The unlocked room, taken out to move to another copy of the same
+    /// room (its log written first).
+    pub fn take_opened(&mut self) -> Option<Opened> {
+        self.flush();
         self.history = None;
-        self.days_sent.clear();
+        self.opened.take()
     }
 
-    /// Forgot password: everything saved on this PC goes.
-    pub fn wipe(&mut self) -> Result<(), String> {
-        self.lock();
-        self.vault.wipe()
+    /// "Not now": the saved room we're in isn't kept on this PC this time.
+    pub fn decline(&mut self) {
+        self.declined = true;
     }
 
-    /// We left the room (or it closed).
+    /// Deletes a saved room from this PC, history and all.
+    pub fn remove(&mut self, id: &str) -> Result<(), String> {
+        if self.opened.as_ref().is_some_and(|o| o.room().id == id) {
+            self.opened = None;
+            self.history = None;
+        }
+        let r = self.store.delete(id);
+        self.refresh_list();
+        r
+    }
+
+    /// We left the room (or it closed): the room's key goes from memory.
     pub fn leave_room(&mut self) {
         self.flush();
         self.room = None;
+        self.details = None;
+        self.opened = None;
         self.history = None;
+        self.declined = false;
         self.claims.clear();
         self.helloed.clear();
         self.days_sent.clear();
@@ -218,25 +256,24 @@ impl Hist {
 
     /// Writes the room's log whole if it changed a lot.
     fn flush(&mut self) {
-        let (Some(u), Some(r), Some(h)) = (self.unlocked.as_ref(), self.room.as_ref(), self.history.as_mut()) else { return };
+        let (Some(o), Some(h)) = (self.opened.as_ref(), self.history.as_mut()) else { return };
         if h.dirty > 0 || h.damaged {
-            let _ = u.compact(&r.id, h);
+            let _ = o.compact(h);
         }
     }
 
     /// The room said whether it's saved, its name and channels (welcome or
-    /// member list). A saved room in one of our saved hubs is saved here
-    /// too (once unlocked), and its history loads.
+    /// member list). If it's unlocked here, its details are kept up to date
+    /// and its history loads.
     pub fn on_room(&mut self, saved: Option<RoomRef>, name: &str, text_channels: &[Value], voice: &[Value]) {
         if saved != self.room {
+            // A room we unlocked just before opening or joining it stays unlocked.
+            let keep = self.opened.take().filter(|o| saved.as_ref().is_some_and(|r| r.id == o.room().id));
             self.leave_room();
+            self.opened = keep;
             self.room = saved;
         }
         let Some(r) = self.room.clone() else { return };
-        if !self.hubs.contains_key(&r.hub) {
-            return;
-        }
-        let Some(u) = self.unlocked.as_mut() else { return };
         let chans: Vec<roomhist::Chan> = text_channels
             .iter()
             .filter_map(|c| {
@@ -250,14 +287,23 @@ impl Hist {
             })
             .collect();
         let voice: Vec<String> = voice.iter().filter_map(|v| v["name"].as_str().map(str::to_string)).collect();
-        let dir = u.room(&r.id).map_or_else(roomhist::new_uid, |s| s.dir.clone());
-        let room = SavedRoom { id: r.id.clone(), hub: r.hub.clone(), name: name.to_string(), owner: r.owner.clone(), dir, chans, voice };
-        if let Err(e) = u.put_room(room) {
+        self.details = Some(SavedRoom { id: r.id.clone(), hub: r.hub.clone(), name: name.to_string(), owner: r.owner.clone(), chans, voice });
+        if !self.hubs.contains_key(&r.hub) {
+            return;
+        }
+        self.load_history();
+    }
+
+    /// The unlocked room's details follow the room's, and its history loads.
+    fn load_history(&mut self) {
+        let (Some(r), Some(d)) = (self.room.as_ref(), self.details.clone()) else { return };
+        let Some(o) = self.opened.as_mut().filter(|o| o.room().id == r.id) else { return };
+        if let Err(e) = o.put_room(d) {
             self.error = e;
             return;
         }
         if self.history.is_none() {
-            let mut h = u.load(&r.id);
+            let mut h = o.load();
             if let Some(cut) = self.cutoff() {
                 h.purge(cut);
             }
@@ -368,13 +414,13 @@ impl Hist {
         }
     }
 
-    /// Adds checked records to our copy (within the hub's setting).
+    /// Adds checked records to our copy, if we keep one.
     fn keep_recs(&mut self, recs: Vec<Rec>) -> usize {
         let Some(cut) = self.cutoff() else { return 0 };
-        let (Some(u), Some(r), Some(h)) = (self.unlocked.as_ref(), self.room.as_ref(), self.history.as_mut()) else { return 0 };
+        let (Some(o), Some(h)) = (self.opened.as_ref(), self.history.as_mut()) else { return 0 };
         let recs: Vec<Rec> = recs.into_iter().filter(|x| x.t >= cut).collect();
         let changed = h.apply_all(recs);
-        if let Err(e) = u.append(&r.id, &changed) {
+        if let Err(e) = o.append(&changed) {
             self.error = e;
         }
         changed.len()
@@ -520,7 +566,7 @@ impl Hist {
         !owner.is_empty() && self.my_key().is_some_and(|k| k == owner)
     }
 
-    /// Our key for one saved hub (to save a room to it as its owner).
+    /// Our key for one saved hub (to make a room in it as its owner).
     pub fn key_for(&mut self, hub: &str) -> Option<String> {
         if let Some(i) = self.ids.get(hub) {
             return Some(i.public());
@@ -531,26 +577,16 @@ impl Hist {
         Some(k)
     }
 
-    /// A saved room, by id.
-    pub fn saved_room(&self, id: &str) -> Option<SavedRoom> {
-        self.unlocked.as_ref()?.room(id).cloned()
-    }
-
-    /// Removes a saved room from this PC, history and all.
-    pub fn remove(&mut self, id: &str) -> Result<(), String> {
-        if self.room.as_ref().is_some_and(|r| r.id == id) {
-            self.history = None;
-        }
-        self.unlocked.as_mut().ok_or("Unlock your history first.")?.remove_room(id)
-    }
-
-    /// For the page: whether history is set up and unlocked, the room we're
-    /// in, and the saved rooms (by hub).
+    /// For the page: the saved room we're in (whether it's kept here, or
+    /// the page should ask for its password), our saved hubs (to make a
+    /// saved room in), and the saved rooms on this PC.
     pub fn json(&self) -> Value {
         let ctx = self.ctx();
+        let now = crate::hubstore::now();
+        let hub_json = |h: &HubCtx| json!({ "id": h.hub, "name": h.name, "expiresIn": h.expires.saturating_sub(now) });
+        let mut hubs: Vec<&HubCtx> = self.hubs.values().collect();
+        hubs.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()).then(a.hub.cmp(&b.hub)));
         json!({
-            "exists": self.vault.exists(),
-            "unlocked": self.unlocked.is_some(),
             "busy": self.busy,
             "error": self.error,
             "notice": self.notice,
@@ -558,16 +594,20 @@ impl Hist {
                 "id": r.id,
                 "hub": r.hub,
                 "hubName": ctx.map(|c| c.name.clone()),
+                "expiresIn": ctx.map(|c| c.expires.saturating_sub(now)),
                 "inHub": ctx.is_some(),
-                "keep": ctx.map(|c| c.keep),
-                "keeping": self.keeping(),
-                "here": self.unlocked.as_ref().is_some_and(|u| u.room(&r.id).is_some()),
+                // A copy is on this PC (ask for its password), or not (ask
+                // for a new one).
+                "saved": self.stub(&r.id).is_some(),
+                "open": self.opened.as_ref().is_some_and(|o| o.room().id == r.id),
+                "declined": self.declined,
                 "count": self.history.as_ref().map_or(0, |h| h.len()),
             })),
-            "rooms": self.unlocked.as_ref().map(|u| u.rooms().iter().map(|r| json!({
-                "id": r.id, "hub": r.hub, "name": r.name,
-                "channels": r.chans.len(),
-            })).collect::<Vec<_>>()).unwrap_or_default(),
+            "hubs": hubs.iter().map(|h| hub_json(h)).collect::<Vec<_>>(),
+            "rooms": self.stubs.iter().filter_map(|s| {
+                let h = self.hubs.get(&s.hub)?;
+                Some(json!({ "id": s.id, "name": s.name, "hub": s.hub, "hubName": h.name, "expiresIn": h.expires.saturating_sub(now) }))
+            }).collect::<Vec<_>>(),
         })
     }
 }

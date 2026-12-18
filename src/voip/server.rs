@@ -296,14 +296,6 @@ pub struct Saved {
 }
 
 impl Saved {
-    /// From the host's message: real ids and a real key, or nothing.
-    fn from_msg(v: &Value) -> Option<Saved> {
-        let id = v["id"].as_str().filter(|s| crate::roomhist::is_uid(s))?;
-        let hub = v["hub"].as_str().filter(|s| crate::hubstore::is_id(s))?;
-        let owner = v["owner"].as_str().filter(|s| s.is_empty() || crate::roomhist::is_key(s)).unwrap_or("");
-        Some(Saved { id: id.into(), hub: hub.into(), owner: owner.into() })
-    }
-
     fn json(&self) -> Value {
         json!({ "id": self.id, "hub": self.hub, "owner": self.owner })
     }
@@ -527,15 +519,6 @@ fn restore(r: &mut Room, sr: &crate::roomhist::SavedRoom) {
             r.next_channel += 1;
             r.channels.push((id, name));
         }
-    }
-}
-
-/// Makes the room a saved one (the host saved it): every text channel gets a
-/// permanent id.
-fn make_saved(r: &mut Room, saved: Saved) {
-    r.saved = Some(saved);
-    for c in r.text_channels.iter_mut().filter(|c| c.uid.is_empty()) {
-        c.uid = crate::roomhist::new_uid();
     }
 }
 
@@ -1573,19 +1556,6 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             }
 
             // ------------------------------------------------- host controls
-            // The host saved the room to a hub: from now on members in that
-            // hub keep its history, and it can be opened again from the hub.
-            "room.save" => {
-                if !r.members[me].host || r.saved.is_some() {
-                    continue;
-                }
-                let Some(saved) = Saved::from_msg(&msg) else { continue };
-                make_saved(&mut r, saved);
-                let members = members_json(&r);
-                broadcast(&r, &members);
-                let host_name = r.members[me].name.clone();
-                system(&mut r, format!("{host_name} saved this room to their hub. Members of the hub can keep its history."));
-            }
             "room.rename" => {
                 if !r.members[me].host {
                     continue;
