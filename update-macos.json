@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.20.9",
-      "published": "2026-12-18T09:12:50Z",
-      "notes": "## What's Changed\n* 0.20.9: fix saved voice rooms, Mac crash on join, people list by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/24\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.8...v0.20.9",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.9",
+      "version": "0.21.0",
+      "published": "2026-12-18T10:43:18Z",
+      "notes": "## What's Changed\n* v0.21.0: Fix saved VOIP history, host handover, open discovery, and macOS confirm dialogs by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/25\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.9...v0.21.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.9/KittyConnect-macos.zip",
-        "size": 18282866,
-        "sha256": "938290239d6f89ca30900723f536f5634ceef10cd493500eb0d9d2637f3e951f"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.0/KittyConnect-macos.zip",
+        "size": 18313454,
+        "sha256": "569f7e5633fbeeb8180774465f1fbceb05e30bcbae5a258e17011f0a88a25e6c"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "791ef2d785e73816245c5d105f88f6a07c81baada6cd7483be6129c1b7cffb25"
+          "sha256": "57c94b58d6c5a4c9b2926804b5fab5161c9d5f3765ae7a2cef34d5b63d8feec1"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "4e90fa3c70c05485529ae362fa2d860e91faf37c3efe86e24f202e96e79a3892"
+          "sha256": "630a15a5966a286c005b429030afb37cbde2afed731b9ee5e679320b97c9d570"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11148608,
-          "sha256": "102d97c73cd5911a4fab0ca82441b85a9ccf57ddeec599f988bbaa9ac6f2bb8b"
+          "size": 11197840,
+          "sha256": "05a470e6e966f80b4d5013f17c49b29706e2dea395f5b7a2d9b41104961c5450"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "94a18619ff3296f125ed5408c3c26d435d5bf58d29bc99470ce8b6c5b90b24e0"
+          "sha256": "66cb361052b645e776bca927b4e9356f8690fd9217846ef3101e6d0d7a69ea56"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.20.9",
-      "published": "2026-12-18T09:12:50Z",
-      "notes": "## What's Changed\n* 0.20.9: fix saved voice rooms, Mac crash on join, people list by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/24\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.8...v0.20.9",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.20.9",
+      "version": "0.21.0",
+      "published": "2026-12-18T10:43:18Z",
+      "notes": "## What's Changed\n* v0.21.0: Fix saved VOIP history, host handover, open discovery, and macOS confirm dialogs by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/25\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.20.9...v0.21.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.20.9/KittyConnect-macos.zip",
-        "size": 18282866,
-        "sha256": "938290239d6f89ca30900723f536f5634ceef10cd493500eb0d9d2637f3e951f"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.0/KittyConnect-macos.zip",
+        "size": 18313454,
+        "sha256": "569f7e5633fbeeb8180774465f1fbceb05e30bcbae5a258e17011f0a88a25e6c"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "791ef2d785e73816245c5d105f88f6a07c81baada6cd7483be6129c1b7cffb25"
+          "sha256": "57c94b58d6c5a4c9b2926804b5fab5161c9d5f3765ae7a2cef34d5b63d8feec1"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "4e90fa3c70c05485529ae362fa2d860e91faf37c3efe86e24f202e96e79a3892"
+          "sha256": "630a15a5966a286c005b429030afb37cbde2afed731b9ee5e679320b97c9d570"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11148608,
-          "sha256": "102d97c73cd5911a4fab0ca82441b85a9ccf57ddeec599f988bbaa9ac6f2bb8b"
+          "size": 11197840,
+          "sha256": "05a470e6e966f80b4d5013f17c49b29706e2dea395f5b7a2d9b41104961c5450"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "94a18619ff3296f125ed5408c3c26d435d5bf58d29bc99470ce8b6c5b90b24e0"
+          "sha256": "66cb361052b645e776bca927b4e9356f8690fd9217846ef3101e6d0d7a69ea56"
         },
         {
           "path": "Start KittyConnect.command",
