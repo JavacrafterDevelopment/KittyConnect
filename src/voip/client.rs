@@ -178,6 +178,11 @@ impl Sealing {
             m["file"]["size"] = json!(size);
             self.files.lock().unwrap().insert(aid as u32, FileKey { key, name, size });
         }
+        // A saved room's record of it, signed by the sender (checked and
+        // kept by `voip::hist`, if we keep this room's history).
+        if p["h"].is_object() {
+            m["h"] = p["h"].clone();
+        }
         if let Some(o) = m.as_object_mut() {
             o.remove("enc");
             o.remove("locked");
@@ -1940,6 +1945,156 @@ mod tests {
         assert!(bo.said("after Cy left").is_some(), "Bo reads it");
         assert!(cy_crypt.open_text(ann.id, &chat_aad(Tgt::Channel(1), ann.id, 0), &sealed).is_none(), "Cy can't, even with the room's copy");
         drop(room);
+    }
+
+    /// Saved room history over a real room: a saved room opens with its
+    /// channels; members of its hub say hello sealed with their pair keys,
+    /// prove their hub keys, and merge their copies (sealed: the room only
+    /// passes on what it can't read); a live message is kept by everyone
+    /// keeping it; someone not in the hub's address book gets nothing; and
+    /// disappearing messages carry no record at all.
+    #[test]
+    fn saved_room_history_merges_between_hub_members() {
+        use super::super::hist::{Hist, HubCtx, RoomRef};
+        use crate::roomhist::{self, Identity, Rec, SavedRoom, Vault};
+
+        let base = std::env::temp_dir().join(format!("kc-hist-e2e-{}", roomhist::new_uid()));
+        let hub = "fedcba9876543210fedcba9876543210".to_string();
+        let general = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let dir = |who: &str| {
+            let d = base.join(who).join("hub");
+            std::fs::create_dir_all(&d).unwrap();
+            d
+        };
+        let (ann_dir, bo_dir, cy_dir, dee_dir) = (dir("ann"), dir("bo"), dir("cy"), dir("dee"));
+        let key = |d: &std::path::Path| Identity::load_or_make(d).unwrap().public();
+        let (ann_key, bo_key, cy_key, dee_key) = (key(&ann_dir), key(&bo_dir), key(&cy_dir), key(&dee_dir));
+        // The hub's address book: Ann, Bo and Dee (who isn't here today). Not Cy.
+        let book: HashMap<String, String> =
+            [(ann_key.clone(), "Ann".to_string()), (bo_key.clone(), "Bo".to_string()), (dee_key.clone(), "Dee".to_string())].into_iter().collect();
+        let room_id = roomhist::new_uid();
+        let saved = SavedRoom {
+            id: room_id.clone(),
+            hub: hub.clone(),
+            name: "Game night".into(),
+            owner: ann_key.clone(),
+            dir: roomhist::new_uid(),
+            chans: vec![roomhist::Chan { uid: general.clone(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            voice: vec!["Lounge".into()],
+        };
+        let hist_for = |who: &str, hub_dir: &std::path::Path, keys: &HashMap<String, String>| {
+            let mut h = Hist::with_vault(Vault::at(base.join(who).join("voip")));
+            let u = h.vault.create("correct horse battery").unwrap();
+            h.set_hubs(vec![HubCtx { hub: hub.clone(), name: "Friends".into(), keep: 604_800, keys: keys.clone(), dir: Some(hub_dir.to_path_buf()) }]);
+            h.on_unlocked(u);
+            h
+        };
+        let mut ann_h = hist_for("ann", &ann_dir, &book);
+        let mut bo_h = hist_for("bo", &bo_dir, &book);
+        let mut cy_book = book.clone();
+        cy_book.insert(cy_key.clone(), "Cy".into());
+        let mut cy_h = hist_for("cy", &cy_dir, &cy_book);
+        // Bo kept what Dee said last night, in this room.
+        let dee = Identity::load_or_make(&dee_dir).unwrap();
+        let last_night = roomhist::now_ms() - 20 * 3600 * 1000;
+        let dee_said = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Dee".into(), x: "see you all tomorrow".into(), ..Default::default() }
+            .signed(&room_id, &dee);
+        bo_h.unlocked.as_mut().unwrap().put_room(SavedRoom { dir: roomhist::new_uid(), ..saved.clone() }).unwrap();
+        bo_h.unlocked.as_ref().unwrap().append(&room_id, &[dee_said.clone()]).unwrap();
+        // And a forged one, "from Ann", signed by someone else: never accepted.
+        let forged = Rec { k: "m".into(), u: roomhist::new_uid(), c: general.clone(), t: last_night, n: "Ann".into(), a: ann_key.clone(), x: "forged".into(), ..Default::default() };
+        let forged = Rec { s: Identity::new_random().sign(b"x"), ..forged };
+
+        let room = RoomServer::start_saved(&saved).unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
+        let mut bo = Member::join(addr, "Bo", None);
+        let mut cy = Member::join(addr, "Cy", None);
+        assert_eq!(ann.welcome["saved"]["id"], room_id.as_str());
+        assert_eq!(ann.welcome["textChannels"][0]["uid"], general.as_str());
+        assert_eq!(ann.welcome["channels"][0]["name"], "Lounge");
+        for (h, m) in [(&mut ann_h, &ann), (&mut bo_h, &bo), (&mut cy_h, &cy)] {
+            let tcs = m.welcome["textChannels"].as_array().unwrap().clone();
+            let vcs = m.welcome["channels"].as_array().unwrap().clone();
+            h.on_room(RoomRef::from_json(&m.welcome["saved"]), "Game night", &tcs, &vcs);
+        }
+        assert!(ann_h.keeping() && bo_h.keeping());
+
+        // Pumps the room, and saved history's hellos and merging.
+        let ids = [ann.id, bo.id, cy.id];
+        let mut relayed: Vec<String> = Vec::new();
+        let mut round = |ms: &mut [(&mut Member, &mut Hist)], relayed: &mut Vec<String>| {
+            for _ in 0..6 {
+                for (m, h) in ms.iter_mut() {
+                    m.pump(50);
+                    let crypt = m.se.crypt.clone();
+                    for o in h.tick(&crypt, &ids) {
+                        m.send(o);
+                    }
+                    let incoming: Vec<Value> = m.seen.iter().filter(|v| v["t"] == "hist").cloned().collect();
+                    m.seen.retain(|v| v["t"] != "hist");
+                    for v in incoming {
+                        relayed.push(v["b"].as_str().unwrap().to_string());
+                        let (out, _) = h.on_hist(v["from"].as_u64().unwrap() as u16, v["b"].as_str().unwrap(), &crypt);
+                        for o in out {
+                            m.send(o);
+                        }
+                    }
+                }
+            }
+        };
+        round(&mut [(&mut ann, &mut ann_h), (&mut bo, &mut bo_h), (&mut cy, &mut cy_h)], &mut relayed);
+        let view = |h: &Hist| h.view(Some(&general), &std::collections::HashSet::new());
+        assert!(view(&ann_h).iter().any(|m| m["text"] == "see you all tomorrow" && m["name"] == "Dee"), "Ann got Dee's message from Bo's copy");
+        assert!(view(&cy_h).is_empty(), "Cy isn't in the hub's address book: nobody shares with Cy");
+        assert!(!relayed.is_empty() && relayed.iter().all(|b| !b.contains("tomorrow")), "the room only ever passes it on sealed");
+
+        // A forged record sent straight to Ann is dropped.
+        let crypt = bo.se.crypt.clone();
+        let plain = serde_json::to_vec(&json!({ "t": "recs", "r": [forged] })).unwrap();
+        let mut aad = b"portside-hist".to_vec();
+        aad.extend_from_slice(&bo.id.to_be_bytes());
+        aad.extend_from_slice(&ann.id.to_be_bytes());
+        let b = crypt.seal_dm(ann.id, &aad, &plain).unwrap();
+        let (_, changed) = ann_h.on_hist(bo.id, &b, &ann.se.crypt);
+        assert!(!changed);
+        assert!(!view(&ann_h).iter().any(|m| m["text"] == "forged"));
+
+        // Live: Ann's message carries its signed record; Bo keeps it.
+        let h = ann_h.sign_msg(&general, "Ann", "tonight at 8", "", None).unwrap();
+        let enc = ann.se.seal_chat(Tgt::Channel(1), &json!({ "text": "tonight at 8", "h": h })).unwrap();
+        ann.send(json!({ "t": "chat", "channel": 1, "enc": enc }));
+        round(&mut [(&mut ann, &mut ann_h), (&mut bo, &mut bo_h), (&mut cy, &mut cy_h)], &mut relayed);
+        let mut got = bo.said("tonight at 8").expect("Bo reads it").clone();
+        bo_h.on_chat(&mut got, Some(general.clone()));
+        assert!(got["uid"].is_string() && got.get("h").is_none());
+        assert!(view(&bo_h).iter().any(|m| m["text"] == "tonight at 8"));
+        let mut cys = cy.said("tonight at 8").expect("Cy reads it in the room").clone();
+        cy_h.on_chat(&mut cys, Some(general.clone()));
+        assert!(view(&cy_h).iter().any(|m| m["text"] == "tonight at 8"), "Cy can keep what Cy saw live (Ann is in Cy's book)");
+        // A record that doesn't match the message it came with isn't kept.
+        let h2 = ann_h.sign_msg(&general, "Ann", "the real text", "", None).unwrap();
+        let mut fake = json!({ "t": "chat", "channel": 1, "text": "something else", "h": h2 });
+        bo_h.on_chat(&mut fake, Some(general.clone()));
+        assert!(fake["uid"].is_null());
+
+        // Ann deletes her message: her signed delete reaches Bo.
+        let uid = got["uid"].as_str().unwrap().to_string();
+        let crypt = ann.se.crypt.clone();
+        for o in ann_h.local("d", &uid, false, &crypt) {
+            ann.send(o);
+        }
+        round(&mut [(&mut ann, &mut ann_h), (&mut bo, &mut bo_h), (&mut cy, &mut cy_h)], &mut relayed);
+        assert!(!view(&bo_h).iter().any(|m| m["text"] == "tonight at 8"), "gone from Bo's copy too");
+
+        // It's all on disk for next time, sealed: Bo locks, unlocks, and has it.
+        bo_h.leave_room();
+        bo_h.lock();
+        let u = bo_h.vault.unlock("correct horse battery").unwrap();
+        let h = u.load(&room_id);
+        assert!(h.has(&dee_said.u) && h.has(&uid));
+        drop(room);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     /// Disappearing messages: a channel's timer, set by the host, removes

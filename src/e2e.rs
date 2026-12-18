@@ -798,7 +798,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let (i2, z) = (id.clone(), zed.clone());
     d.on(move |a| {
         let s = a.friend.hub.saved.iter_mut().find(|s| s.id == i2).unwrap();
-        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now(), v: hubstore::HUB_FORMAT });
+        s.book.push(hubstore::Entry { name: "Zed".into(), code: z, at: hubstore::now(), v: hubstore::HUB_FORMAT, sign: String::new() });
         let s = s.clone();
         a.friend.hub.store.store(&s).unwrap();
     });

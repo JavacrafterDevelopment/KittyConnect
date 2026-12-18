@@ -16,6 +16,7 @@ pub mod aec;
 pub mod audio;
 pub mod client;
 pub mod crypt;
+pub mod hist;
 pub mod media;
 pub mod server;
 pub mod share_audio;
@@ -309,6 +310,9 @@ pub struct Voip {
     gains: HashMap<u16, f32>,
     /// Voice settings from the gear menu; kept for the whole run.
     audio: Arc<audio::Settings>,
+    /// Saved room history: the encrypted store, and the room we're in if
+    /// it's a saved one (see [`hist`]).
+    pub hist: hist::Hist,
 }
 
 impl Default for Voip {
@@ -379,6 +383,7 @@ impl Default for Voip {
             loads: HashMap::new(),
             gains: HashMap::new(),
             audio: Arc::default(),
+            hist: hist::Hist::default(),
         }
     }
 }
@@ -435,6 +440,7 @@ impl Voip {
     }
 
     fn reset(&mut self) {
+        self.hist.leave_room();
         self.stop_voice();
         self.conn = None;
         self.media_proc = None;
@@ -480,6 +486,10 @@ impl Voip {
     /// exposed via official TailCat (TCP); voice and screen sharing via
     /// `kc-voip --udp` (UDP).
     pub fn host(&mut self, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+        self.host_with(None, room, name, proxy);
+    }
+
+    fn host_with(&mut self, saved: Option<&crate::roomhist::SavedRoom>, room: &str, name: &str, proxy: &EventLoopProxy<UserEvent>) {
         self.reset();
         self.proxy = Some(proxy.clone());
         self.error.clear();
@@ -490,7 +500,11 @@ impl Voip {
             Ok(n) => n,
             Err(e) => return self.error = e,
         };
-        let srv = match server::RoomServer::start(room) {
+        let started = match saved {
+            Some(s) => server::RoomServer::start_saved(s),
+            None => server::RoomServer::start(room),
+        };
+        let srv = match started {
             Ok(s) => s,
             Err(e) => return self.error = e,
         };
@@ -685,6 +699,27 @@ impl Voip {
         });
     }
 
+    /// In a saved room: the signed record that goes sealed with a new
+    /// message, so members keeping its history can save it. Never for DMs or
+    /// channels with disappearing messages on.
+    fn hist_record(&mut self, to: client::Tgt, text: &str, file: &str, reply_to: Option<u64>) -> Option<Value> {
+        let client::Tgt::Channel(ch) = to else { return None };
+        let tc = self.text_channels.iter().find(|c| c["id"].as_u64() == Some(ch as u64))?;
+        if tc["ttl"].as_u64().unwrap_or(0) > 0 {
+            return None;
+        }
+        let chan = hist::Hist::chan_uid(&self.text_channels, ch)?;
+        // What it replies to, by its permanent id; a file's name never goes in.
+        let reply = reply_to.and_then(|rid| self.chat.iter().find(|m| m["id"].as_u64() == Some(rid))).and_then(|o| {
+            let uid = o["uid"].as_str()?.to_string();
+            let t = o["text"].as_str().unwrap_or("");
+            let quote = if !t.is_empty() { server::clean(t, 120) } else if !o["file"].is_null() { "Attachment".into() } else { "Message".into() };
+            Some((uid, o["name"].as_str().unwrap_or("").to_string(), quote))
+        });
+        let name = self.my_name.clone();
+        self.hist.sign_msg(&chan, &name, text, file, reply)
+    }
+
     /// Sends a message, sealed end to end, to a text channel or a DM.
     pub fn chat(&mut self, to: client::Tgt, text: &str, reply_to: Option<u64>) {
         let text = server::clean(text, 2000);
@@ -693,6 +728,9 @@ impl Voip {
         }
         let mut payload = json!({ "text": text });
         self.reply_payload(&mut payload, reply_to);
+        if let Some(h) = self.hist_record(to, &text, "", reply_to) {
+            payload["h"] = h;
+        }
         let Some(c) = &self.conn else { return };
         let Some(enc) = c.sealing.seal_chat(to, &payload) else {
             self.room_notice = "Still setting up encryption with them. Try again in a moment.".into();
@@ -706,7 +744,7 @@ impl Voip {
         c.send(msg);
     }
 
-    pub fn edit_chat(&self, to: client::Tgt, id: u64, text: &str) {
+    pub fn edit_chat(&mut self, to: client::Tgt, id: u64, text: &str) {
         if let Some(c) = &self.conn {
             let text = server::clean(text, 2000);
             // Keep what it was replying to (it's sealed with the text).
@@ -714,6 +752,10 @@ impl Voip {
             if let Some(orig) = self.chat.iter().find(|m| m["id"].as_u64() == Some(id)) {
                 payload["replyAuthor"] = orig["replyAuthor"].clone();
                 payload["replyText"] = orig["replyText"].clone();
+                // A saved message: the edit is signed for everyone's history.
+                if let Some(h) = orig["uid"].as_str().map(str::to_string).and_then(|u| self.hist.sign_edit(&u, &text)) {
+                    payload["h"] = h;
+                }
             }
             if let Some(enc) = c.sealing.seal_chat(to, &payload) {
                 let mut msg = json!({ "t": "chat.edit", "id": id, "enc": enc });
@@ -723,11 +765,22 @@ impl Voip {
         }
     }
 
-    pub fn delete_chat(&self, to: client::Tgt, id: u64) {
-        if let Some(c) = &self.conn {
-            let mut msg = json!({ "t": "chat.delete", "id": id });
-            to.put(&mut msg);
-            c.send(msg);
+    pub fn delete_chat(&mut self, to: client::Tgt, id: u64) {
+        let Some(c) = &self.conn else { return };
+        let mut msg = json!({ "t": "chat.delete", "id": id });
+        to.put(&mut msg);
+        c.send(msg);
+        // A saved message: our signed delete keeps it gone from everyone's
+        // history (ours, or anyone's if we own the room).
+        let orig = self.chat.iter().find(|m| m["id"].as_u64() == Some(id));
+        let (uid, mine) = (orig.and_then(|m| m["uid"].as_str()).map(str::to_string), orig.is_some_and(|m| m["from"] == self.me));
+        if let Some(uid) = uid {
+            if mine || self.hist.am_owner() {
+                let crypt = c.sealing.crypt.clone();
+                for m in self.hist.local("d", &uid, false, &crypt) {
+                    c.send(m);
+                }
+            }
         }
     }
 
@@ -742,11 +795,69 @@ impl Voip {
         }
     }
 
-    pub fn pin_chat(&self, to: client::Tgt, id: u64, pin: bool) {
-        if let Some(c) = &self.conn {
-            let mut msg = json!({ "t": "chat.pin", "id": id, "pin": pin });
-            to.put(&mut msg);
-            c.send(msg);
+    pub fn pin_chat(&mut self, to: client::Tgt, id: u64, pin: bool) {
+        let Some(c) = &self.conn else { return };
+        let mut msg = json!({ "t": "chat.pin", "id": id, "pin": pin });
+        to.put(&mut msg);
+        c.send(msg);
+        if let Some(uid) = self.chat.iter().find(|m| m["id"].as_u64() == Some(id)).and_then(|m| m["uid"].as_str()).map(str::to_string) {
+            let crypt = c.sealing.crypt.clone();
+            for m in self.hist.local("p", &uid, pin, &crypt) {
+                c.send(m);
+            }
+        }
+    }
+
+    /// Saves the room we host to a saved hub: from then on members of that
+    /// hub keep its history, and can open it again from the hub.
+    pub fn save_room(&mut self, hub: &str) -> Result<(), String> {
+        let c = self.conn.as_ref().filter(|_| self.is_host && self.is_live()).ok_or("Only the room's host can save it.")?;
+        if self.hist.room().is_some() {
+            return Err("This room is saved already.".into());
+        }
+        let owner = self.hist.key_for(hub).ok_or("Save the hub on this PC first.")?;
+        c.send(json!({ "t": "room.save", "id": crate::roomhist::new_uid(), "hub": hub, "owner": owner }));
+        Ok(())
+    }
+
+    /// Opens a saved room again on this PC, and joins it.
+    pub fn host_saved(&mut self, room: &crate::roomhist::SavedRoom, name: &str, proxy: &EventLoopProxy<UserEvent>) {
+        self.host_with(Some(room), &room.name, name, proxy);
+    }
+
+    /// The active text channel's saved messages the room no longer has.
+    fn history_view(&self) -> Vec<Value> {
+        let chan = hist::Hist::chan_uid(&self.text_channels, self.active_channel());
+        let live: std::collections::HashSet<String> = self.chat.iter().filter_map(|m| m["uid"].as_str().map(str::to_string)).collect();
+        self.hist.view(chan.as_deref(), &live)
+    }
+
+    /// The room we're in, if it's a saved one: its id and hub.
+    pub fn saved_room(&self) -> Option<(String, String)> {
+        self.hist.room().map(|r| (r.id.clone(), r.hub.clone()))
+    }
+
+    /// After unlocking: the room we're in, if saved, is saved here too and
+    /// its history loads.
+    pub fn refresh_hist(&mut self) {
+        let r = self.hist.room().cloned();
+        let (room, tcs, vcs) = (self.room.clone(), self.text_channels.clone(), self.channels.clone());
+        self.hist.on_room(r, &room, &tcs, &vcs);
+    }
+
+    /// The room says whether it's saved, and its channels: saved history follows.
+    fn hist_room(&mut self, saved: &Value) {
+        let r = hist::RoomRef::from_json(saved);
+        let (room, tcs, vcs) = (self.room.clone(), self.text_channels.clone(), self.channels.clone());
+        self.hist.on_room(r, &room, &tcs, &vcs);
+    }
+
+    /// A chat message (opened): its saved record is checked and kept.
+    fn hist_chat(&mut self, m: &mut Value) {
+        let chan = m["channel"].as_u64().and_then(|ch| hist::Hist::chan_uid(&self.text_channels, ch as u16));
+        self.hist.on_chat(m, chan);
+        if let Some(o) = m.as_object_mut() {
+            o.remove("h");
         }
     }
 
@@ -1270,24 +1381,27 @@ impl Voip {
         reply_to: Option<u64>,
         proxy: &EventLoopProxy<UserEvent>,
     ) {
-        let mut first = json!({ "text": server::clean(&text, 2000) });
+        let text = server::clean(&text, 2000);
+        let mut first = json!({ "text": text });
         self.reply_payload(&mut first, reply_to);
-        let Some(c) = &self.conn else { return };
+        if self.conn.is_none() {
+            return;
+        }
         for (i, p) in paths.into_iter().enumerate() {
             let tid = self.next_tid;
             self.next_tid += 1;
             let name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-            self.uploads.push(UploadState { tid, name, sent: 0, size: 0, error: None, done: false });
             // The typed message and reply target go with the first file.
-            c.upload(
-                tid,
-                p,
-                to,
-                if i == 0 { first.clone() } else { json!({ "text": "" }) },
-                if i == 0 { reply_to } else { None },
-                self.gen,
-                proxy.clone(),
-            );
+            let mut payload = if i == 0 { first.clone() } else { json!({ "text": "" }) };
+            // In a saved room, history keeps it as just its kind of file.
+            let kind = crate::roomhist::file_kind(&name);
+            let said = if i == 0 { text.clone() } else { String::new() };
+            if let Some(h) = self.hist_record(to, &said, kind, if i == 0 { reply_to } else { None }) {
+                payload["h"] = h;
+            }
+            self.uploads.push(UploadState { tid, name, sent: 0, size: 0, error: None, done: false });
+            let Some(c) = &self.conn else { return };
+            c.upload(tid, p, to, payload, if i == 0 { reply_to } else { None }, self.gen, proxy.clone());
         }
     }
 
@@ -1443,6 +1557,14 @@ impl Voip {
                 for m in self.chat.clone() {
                     self.maybe_preview(&m);
                 }
+                // A saved room: its history loads, and what's in the room's
+                // copy from before we came is kept too.
+                self.hist_room(&w["saved"]);
+                let mut chat = std::mem::take(&mut self.chat);
+                for m in chat.iter_mut() {
+                    self.hist_chat(m);
+                }
+                self.chat = chat;
                 if self.mode == Mode::Joined {
                     // First check right away, then every 30 seconds.
                     self.link.next_ping = Some(Instant::now());
@@ -1471,6 +1593,7 @@ impl Voip {
                         if let Some(tcs) = m["textChannels"].as_array() {
                             self.text_channels = tcs.clone();
                         }
+                        self.hist_room(&m["saved"]);
                         self.select_target(self.active);
                         // DM timers of people who left.
                         let here: Vec<u64> = self.members.iter().filter_map(|x| x["id"].as_u64()).collect();
@@ -1500,6 +1623,8 @@ impl Voip {
                         self.follow_share_sound();
                     }
                     "chat" => {
+                        let mut m = m;
+                        self.hist_chat(&mut m);
                         self.maybe_preview(&m);
                         if self.chat.len() >= CHAT_KEEP {
                             self.chat.pop_front();
@@ -1509,6 +1634,10 @@ impl Voip {
                     "chat.edit" => {
                         // An edit that hasn't opened yet comes again once it does.
                         let mid = m["id"].as_u64();
+                        if m["locked"] != true {
+                            let uid = self.chat.iter().find(|c| c["id"].as_u64() == mid).and_then(|c| c["uid"].as_str()).map(str::to_string);
+                            self.hist.on_edit(&m, uid.as_deref());
+                        }
                         if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid).filter(|_| m["locked"] != true) {
                             msg["text"] = m["text"].clone();
                             msg["edited"] = json!(true);
@@ -1518,6 +1647,7 @@ impl Voip {
                     // sender's key came after it), opened now.
                     "chat.unlock" => {
                         let mut opened = m["msg"].clone();
+                        self.hist_chat(&mut opened);
                         let mid = opened["id"].as_u64();
                         if let Some(msg) = self.chat.iter_mut().find(|c| c["id"].as_u64() == mid) {
                             // Keep what changed since (reactions, pins).
@@ -1537,7 +1667,20 @@ impl Voip {
                     }
                     "chat.delete" => {
                         let mid = m["id"].as_u64();
+                        if let Some(uid) = self.chat.iter().find(|c| c["id"].as_u64() == mid).and_then(|c| c["uid"].as_str()).map(str::to_string) {
+                            self.hist.forget(&uid);
+                        }
                         self.chat.retain(|c| c["id"].as_u64() != mid);
+                    }
+                    // Saved room history from another member, sealed between us.
+                    "hist" => {
+                        let from = m["from"].as_u64().unwrap_or(0) as u16;
+                        let Some(c) = &self.conn else { return None };
+                        let crypt = c.sealing.crypt.clone();
+                        let (out, _) = self.hist.on_hist(from, m["b"].as_str().unwrap_or(""), &crypt);
+                        for o in out {
+                            c.send(o);
+                        }
                     }
                     "chat.react" => {
                         let mid = m["id"].as_u64();
@@ -1788,6 +1931,14 @@ impl Voip {
         let before = self.chat.len();
         self.chat.retain(|m| m["expires"].as_u64().is_none_or(|e| e > now_s));
         let purged = self.chat.len() != before;
+        // Saved room history: hellos to members of the hub, and merging.
+        if let (Some(c), true) = (&self.conn, self.is_live()) {
+            let members: Vec<u16> = self.members.iter().filter_map(|m| m["id"].as_u64()).map(|i| i as u16).collect();
+            let crypt = c.sealing.crypt.clone();
+            for o in self.hist.tick(&crypt, &members) {
+                c.send(o);
+            }
+        }
         if self.mode != Mode::Joined || !self.is_live() {
             return purged;
         }
@@ -1897,6 +2048,10 @@ impl Voip {
             "channel": self.channel,
             "channels": self.channels,
             "textChannels": self.text_channels,
+            // Saved room history: the active channel's saved messages (the
+            // ones the room no longer has), and how history is set up.
+            "history": self.history_view(),
+            "hist": self.hist.json(),
             "activeTextChannel": self.active_channel(),
             "activeDm": match self.active { client::Tgt::Dm(d) => json!(d), _ => Value::Null },
             "dmTimers": self.dm_timers.iter().map(|(id, t)| (id.to_string(), json!(t))).collect::<serde_json::Map<_, _>>(),

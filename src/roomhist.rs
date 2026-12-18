@@ -1,0 +1,1290 @@
+//! Saved voice room history: what was said in a saved room, kept on this PC
+//! encrypted, and merged with the copies other members kept.
+//!
+//! Nothing here is ever written to disk in plain text, not even for a moment:
+//!
+//! - **The history key**: 32 random bytes, made once. It encrypts everything
+//!   below. It's kept in `voip/vault.json` only locked with a key made from
+//!   the history password by **Argon2id** (memory-hard, so guessing passwords
+//!   on a GPU is slow and expensive). Changing the password re-locks just
+//!   that key. There is no recovery key: forgetting the password means
+//!   deleting the history ([`Vault::wipe`]) and getting it back from friends.
+//! - **Sealing**: **AES-256-GCM** with a fresh random 96-bit nonce for every
+//!   piece, bound (as associated data) to what it is and which room it's
+//!   for, with a key of its own per room (HKDF-SHA256 from the history key).
+//!   Any change to a sealed piece, even one bit, makes it refuse to open.
+//! - **On disk**, in the data folder: `voip/vault.json` (the Argon2id
+//!   settings, its salt, and the locked history key), `voip/index.bin` (the
+//!   saved rooms: names, hubs, channels; sealed), and one folder per saved
+//!   room with a random name, `voip/rooms/<random>/log.bin`: every message,
+//!   edit, pin and delete, each sealed on its own and padded to a multiple of
+//!   [`PAD`] bytes, added to the end.
+//!
+//! What's saved is only what members could read anyway, in a saved room's
+//! text channels: never DMs, never disappearing messages (they aren't even
+//! signed for saving), and never files. A file, photo or video is saved as
+//! just its kind, and shows as "Old file no longer available".
+//!
+//! **Merging**: every saved message has a permanent random id and is signed
+//! (Ed25519) by whoever wrote it, with their key for the hub the room belongs
+//! to (its public half is in the hub's address book). Records are merged one
+//! by one, like the address book: a message is kept once by its id, the
+//! newest edit by its author wins, the newest pin wins, and a delete (by the
+//! author, or by the room's owner) always wins, so an old copy can never
+//! bring a message back. Records anyone could have forged (a signature that
+//! doesn't match, or a key that isn't in the address book) are dropped by the
+//! caller before they get here; [`Rec::verify`] checks the signature.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::path::{Path, PathBuf};
+
+use aes_gcm::aead::{Aead, KeyInit, Payload};
+use aes_gcm::{Aes256Gcm, Nonce};
+use base64::Engine as _;
+use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
+use hkdf::Hkdf;
+use rand_core::{OsRng, RngCore};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
+
+/// Argon2id settings for new vaults: 256 MiB of memory, 3 passes, one lane.
+/// About a second on a recent PC; every password guess costs the same.
+pub const KDF_MEM_KIB: u32 = 256 * 1024;
+pub const KDF_PASSES: u32 = 3;
+pub const KDF_LANES: u32 = 1;
+/// The weakest settings a vault file may ask for: a changed file can't make
+/// guessing cheap.
+const KDF_MIN_MEM_KIB: u32 = 19 * 1024;
+const KDF_MAX_MEM_KIB: u32 = 4 * 1024 * 1024;
+/// The shortest history password.
+pub const MIN_PASSWORD: usize = 8;
+/// Records are padded to a multiple of this many bytes before sealing, so
+/// the log doesn't give away how long each message is.
+pub const PAD: usize = 128;
+/// The most messages one saved room keeps (the oldest go first).
+pub const MAX_MESSAGES: usize = 20_000;
+/// How long a hub may keep its rooms' history: off, a day, a week, 30 days,
+/// or until the hub expires (a hub lasts 13 weeks at most).
+pub const KEEP_CHOICES: [u64; 5] = [0, 86_400, 604_800, 2_592_000, crate::hubstore::MAX_LIFE];
+/// A new saved hub keeps its rooms' history this long.
+pub const DEFAULT_KEEP: u64 = 2_592_000;
+/// Limits on what a record may hold (as the room allows).
+const MAX_TEXT: usize = 2000;
+const MAX_NAME: usize = 32;
+const MAX_QUOTE: usize = 120;
+const MAX_ROOM_NAME: usize = 40;
+const MAX_CHANNELS: usize = 12;
+const NONCE: usize = 12;
+const TAG: usize = 16;
+
+fn b64(b: &[u8]) -> String {
+    base64::engine::general_purpose::STANDARD.encode(b)
+}
+
+fn unb64(s: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD.decode(s).ok()
+}
+
+/// 32 lowercase hex digits: a room's, channel's or message's permanent id.
+pub fn is_uid(s: &str) -> bool {
+    s.len() == 32 && s.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// A new permanent id (16 random bytes, hex).
+pub fn new_uid() -> String {
+    crate::peers::secret()[..32].to_string()
+}
+
+pub fn now_ms() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as u64).unwrap_or(0)
+}
+
+/// One of [`KEEP_CHOICES`] (or the nearest shorter one).
+pub fn clean_keep(secs: u64) -> u64 {
+    KEEP_CHOICES.iter().copied().filter(|k| *k <= secs).max().unwrap_or(0)
+}
+
+// ------------------------------------------------------------------ sealing
+
+/// Seals with AES-256-GCM and a fresh random nonce: [nonce 12][ciphertext][tag 16].
+fn seal(key: &[u8; 32], aad: &[u8], plain: &[u8]) -> Vec<u8> {
+    let mut nonce = [0u8; NONCE];
+    OsRng.fill_bytes(&mut nonce);
+    let c = Aes256Gcm::new(key.into());
+    let ct = c.encrypt(Nonce::from_slice(&nonce), Payload { msg: plain, aad }).expect("AES-GCM sealing can't fail for these sizes");
+    let mut out = Vec::with_capacity(NONCE + ct.len());
+    out.extend_from_slice(&nonce);
+    out.extend_from_slice(&ct);
+    out
+}
+
+/// Opens what [`seal`] made. None if the key, the associated data or a single
+/// bit of it is wrong.
+fn open(key: &[u8; 32], aad: &[u8], sealed: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if sealed.len() < NONCE + TAG {
+        return None;
+    }
+    let c = Aes256Gcm::new(key.into());
+    c.decrypt(Nonce::from_slice(&sealed[..NONCE]), Payload { msg: &sealed[NONCE..], aad }).ok().map(Zeroizing::new)
+}
+
+/// A key of its own for one use of the history key (HKDF-SHA256).
+fn subkey(master: &[u8; 32], label: &str, id: &str) -> Zeroizing<[u8; 32]> {
+    let mut info = Vec::with_capacity(label.len() + id.len() + 1);
+    info.extend_from_slice(label.as_bytes());
+    info.push(0);
+    info.extend_from_slice(id.as_bytes());
+    let mut out = Zeroizing::new([0u8; 32]);
+    Hkdf::<Sha256>::new(Some(b"portside-history-v1"), master).expand(&info, out.as_mut()).expect("32 bytes is a valid length");
+    out
+}
+
+/// The key that locks the history key, from the password (Argon2id).
+fn password_key(password: &str, salt: &[u8], mem_kib: u32, passes: u32, lanes: u32) -> Result<Zeroizing<[u8; 32]>, String> {
+    let params = argon2::Params::new(mem_kib, passes, lanes, Some(32)).map_err(|e| e.to_string())?;
+    let a = argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, params);
+    let mut out = Zeroizing::new([0u8; 32]);
+    a.hash_password_into(password.as_bytes(), salt, out.as_mut()).map_err(|e| e.to_string())?;
+    Ok(out)
+}
+
+/// Writes a file whole or not at all (a `.part` file renamed over it).
+fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    if let Some(d) = path.parent() {
+        std::fs::create_dir_all(d).map_err(|e| format!("Couldn't save the history: {e}"))?;
+    }
+    let tmp = path.with_extension("part");
+    std::fs::write(&tmp, bytes).map_err(|e| format!("Couldn't save the history: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("Couldn't save the history: {e}"))
+}
+
+// -------------------------------------------------------------------- vault
+
+#[derive(Serialize, Deserialize)]
+struct VaultFile {
+    v: u32,
+    kdf: String,
+    m: u32,
+    t: u32,
+    p: u32,
+    salt: String,
+    /// The history key, sealed with the password's key.
+    key: String,
+}
+
+const VAULT_AAD: &[u8] = b"portside-history-vault-v1";
+
+/// The history folder (`voip/` in the data folder), locked.
+#[derive(Clone, Debug)]
+pub struct Vault {
+    root: PathBuf,
+    /// Argon2id memory for new vaults (tests use less).
+    mem_kib: u32,
+}
+
+impl Default for Vault {
+    fn default() -> Vault {
+        Vault { root: crate::portable::data_dir().join("voip"), mem_kib: KDF_MEM_KIB }
+    }
+}
+
+impl Vault {
+    /// Somewhere else, with cheaper Argon2id (tests).
+    #[cfg(test)]
+    pub fn at(root: PathBuf) -> Vault {
+        Vault { root, mem_kib: KDF_MIN_MEM_KIB }
+    }
+
+    fn file(&self) -> PathBuf {
+        self.root.join("vault.json")
+    }
+
+    /// True once a history password has been set on this PC.
+    pub fn exists(&self) -> bool {
+        self.file().is_file()
+    }
+
+    /// Sets the history password (the first time, or after a wipe) and unlocks.
+    pub fn create(&self, password: &str) -> Result<Unlocked, String> {
+        if password.chars().count() < MIN_PASSWORD {
+            return Err(format!("Use at least {MIN_PASSWORD} characters."));
+        }
+        if self.exists() {
+            return Err("A history password is already set. Unlock it, or use Forgot password.".into());
+        }
+        let mut key = Zeroizing::new([0u8; 32]);
+        OsRng.fill_bytes(key.as_mut());
+        self.lock_key(&key, password, self.mem_kib)?;
+        let u = Unlocked { root: self.root.clone(), key, rooms: Vec::new(), mem_kib: self.mem_kib };
+        u.save_index()?;
+        Ok(u)
+    }
+
+    /// Writes the vault file: the history key sealed with the password's key.
+    fn lock_key(&self, key: &[u8; 32], password: &str, mem_kib: u32) -> Result<(), String> {
+        let mut salt = [0u8; 16];
+        OsRng.fill_bytes(&mut salt);
+        let pk = password_key(password, &salt, mem_kib, KDF_PASSES, KDF_LANES)?;
+        let file = VaultFile {
+            v: 1,
+            kdf: "argon2id".into(),
+            m: mem_kib,
+            t: KDF_PASSES,
+            p: KDF_LANES,
+            salt: b64(&salt),
+            key: b64(&seal(&pk, VAULT_AAD, key)),
+        };
+        write_atomic(&self.file(), &serde_json::to_vec_pretty(&file).map_err(|e| e.to_string())?)
+    }
+
+    /// Unlocks with the password. Takes about a second (on purpose).
+    pub fn unlock(&self, password: &str) -> Result<Unlocked, String> {
+        let bytes = std::fs::read(self.file()).map_err(|_| "No history password is set yet.".to_string())?;
+        let f: VaultFile = serde_json::from_slice(&bytes).map_err(|_| "The history's key file is damaged.".to_string())?;
+        if f.v != 1 || f.kdf != "argon2id" || !(KDF_MIN_MEM_KIB..=KDF_MAX_MEM_KIB).contains(&f.m) || !(1..=10).contains(&f.t) || !(1..=8).contains(&f.p) {
+            return Err("The history's key file is damaged.".into());
+        }
+        let salt = unb64(&f.salt).filter(|s| s.len() >= 16).ok_or("The history's key file is damaged.")?;
+        let pk = password_key(password, &salt, f.m, f.t, f.p)?;
+        let plain = unb64(&f.key).and_then(|k| open(&pk, VAULT_AAD, &k)).ok_or("That's not the history password.")?;
+        let key: [u8; 32] = plain.as_slice().try_into().map_err(|_| "The history's key file is damaged.".to_string())?;
+        let mut u = Unlocked { root: self.root.clone(), key: Zeroizing::new(key), rooms: Vec::new(), mem_kib: self.mem_kib };
+        u.load_index()?;
+        Ok(u)
+    }
+
+    /// Forgot password: deletes all saved history on this PC, and the key file.
+    pub fn wipe(&self) -> Result<(), String> {
+        match std::fs::remove_dir_all(&self.root) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(format!("Couldn't delete the history: {e}")),
+        }
+    }
+}
+
+// ------------------------------------------------------------- saved rooms
+
+/// One of a saved room's text channels.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Chan {
+    pub uid: String,
+    pub name: String,
+    #[serde(default)]
+    pub topic: String,
+    /// Its disappearing timer (seconds; 0: off).
+    #[serde(default)]
+    pub ttl: u64,
+}
+
+/// A saved room: everything needed to open it again, and to find its history.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SavedRoom {
+    pub id: String,
+    /// The saved hub it belongs to (its retention, its address book).
+    pub hub: String,
+    pub name: String,
+    /// The signing key (base64) of whoever saved it first: they can delete
+    /// anyone's message for everyone, like a host.
+    #[serde(default)]
+    pub owner: String,
+    /// Its folder under `voip/rooms/` (random, so it says nothing).
+    pub dir: String,
+    #[serde(default)]
+    pub chans: Vec<Chan>,
+    /// Voice channel names, General first.
+    #[serde(default)]
+    pub voice: Vec<String>,
+}
+
+impl SavedRoom {
+    /// Checks a room's details as they come from the room or the page.
+    pub fn clean(mut self) -> Option<SavedRoom> {
+        if !is_uid(&self.id) || !crate::hubstore::is_id(&self.hub) || !is_uid(&self.dir) {
+            return None;
+        }
+        self.name = crate::voip::server::clean(&self.name, MAX_ROOM_NAME);
+        if self.name.is_empty() {
+            self.name = "Hangout".into();
+        }
+        if !self.owner.is_empty() && !is_key(&self.owner) {
+            self.owner.clear();
+        }
+        let mut seen = BTreeSet::new();
+        self.chans.retain(|c| is_uid(&c.uid) && seen.insert(c.uid.clone()));
+        self.chans.truncate(MAX_CHANNELS);
+        for c in &mut self.chans {
+            c.name = crate::voip::server::clean_text_channel(&c.name);
+            if c.name.is_empty() {
+                c.name = "channel".into();
+            }
+            c.topic = crate::voip::server::clean(&c.topic, 200);
+            c.ttl = if crate::voip::server::TIMERS.contains(&c.ttl) { c.ttl } else { 0 };
+        }
+        self.voice = self.voice.iter().map(|v| crate::voip::server::clean(v, 32)).filter(|v| !v.is_empty()).take(8).collect();
+        Some(self)
+    }
+}
+
+/// True if `s` is a base64 Ed25519 public key.
+pub fn is_key(s: &str) -> bool {
+    s.len() == 44 && unb64(s).is_some_and(|b| b.len() == 32 && VerifyingKey::from_bytes(b.as_slice().try_into().unwrap()).is_ok())
+}
+
+const INDEX_AAD: &[u8] = b"portside-history-index-v1";
+
+/// The history, unlocked: its key (cleared from memory when dropped) and the
+/// saved rooms.
+pub struct Unlocked {
+    root: PathBuf,
+    key: Zeroizing<[u8; 32]>,
+    rooms: Vec<SavedRoom>,
+    mem_kib: u32,
+}
+
+impl std::fmt::Debug for Unlocked {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Unlocked").field("rooms", &self.rooms.len()).finish_non_exhaustive()
+    }
+}
+
+impl Unlocked {
+    fn index_file(&self) -> PathBuf {
+        self.root.join("index.bin")
+    }
+
+    fn load_index(&mut self) -> Result<(), String> {
+        let Ok(bytes) = std::fs::read(self.index_file()) else {
+            self.rooms.clear();
+            return Ok(());
+        };
+        let k = subkey(&self.key, "index", "");
+        let plain = open(&k, INDEX_AAD, &bytes).ok_or("The saved rooms list is damaged.")?;
+        let list: Vec<SavedRoom> = serde_json::from_slice(&plain).map_err(|_| "The saved rooms list is damaged.".to_string())?;
+        self.rooms = list.into_iter().filter_map(SavedRoom::clean).collect();
+        Ok(())
+    }
+
+    fn save_index(&self) -> Result<(), String> {
+        let k = subkey(&self.key, "index", "");
+        let plain = Zeroizing::new(pad(serde_json::to_vec(&self.rooms).map_err(|e| e.to_string())?));
+        write_atomic(&self.index_file(), &seal(&k, INDEX_AAD, &plain))
+    }
+
+    pub fn rooms(&self) -> &[SavedRoom] {
+        &self.rooms
+    }
+
+    pub fn room(&self, id: &str) -> Option<&SavedRoom> {
+        self.rooms.iter().find(|r| r.id == id)
+    }
+
+    /// Saves a room, or updates its name and channels.
+    pub fn put_room(&mut self, room: SavedRoom) -> Result<(), String> {
+        let room = room.clean().ok_or("That room can't be saved.")?;
+        match self.rooms.iter_mut().find(|r| r.id == room.id) {
+            Some(r) if *r == room => return Ok(()),
+            Some(r) => {
+                // The folder and owner it was saved with stay.
+                let (dir, owner) = (r.dir.clone(), if r.owner.is_empty() { room.owner.clone() } else { r.owner.clone() });
+                *r = SavedRoom { dir, owner, ..room };
+            }
+            None => self.rooms.push(room),
+        }
+        self.save_index()
+    }
+
+    /// Deletes a saved room and its history.
+    pub fn remove_room(&mut self, id: &str) -> Result<(), String> {
+        let Some(pos) = self.rooms.iter().position(|r| r.id == id) else { return Ok(()) };
+        let r = self.rooms.remove(pos);
+        let _ = std::fs::remove_dir_all(self.root.join("rooms").join(&r.dir));
+        self.save_index()
+    }
+
+    /// Deletes the saved rooms of hubs that are gone (expired or deleted),
+    /// history and all. Returns how many went.
+    pub fn sweep(&mut self, hubs: &[String]) -> usize {
+        let gone: Vec<String> = self.rooms.iter().filter(|r| !hubs.contains(&r.hub)).map(|r| r.id.clone()).collect();
+        for id in &gone {
+            let _ = self.remove_room(id);
+        }
+        // Folders nothing points at (a crash between steps).
+        if let Ok(entries) = std::fs::read_dir(self.root.join("rooms")) {
+            for e in entries.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if !self.rooms.iter().any(|r| r.dir == name) {
+                    let _ = std::fs::remove_dir_all(e.path());
+                }
+            }
+        }
+        gone.len()
+    }
+
+    fn log_file(&self, room: &SavedRoom) -> PathBuf {
+        self.root.join("rooms").join(&room.dir).join("log.bin")
+    }
+
+    /// A saved room's history, read back from its log.
+    pub fn load(&self, id: &str) -> History {
+        let mut h = History::default();
+        let Some(room) = self.room(id) else { return h };
+        h.owner = room.owner.clone();
+        let Ok(bytes) = std::fs::read(self.log_file(room)) else { return h };
+        let k = subkey(&self.key, "room", &room.id);
+        let aad = log_aad(&room.id);
+        let mut at = 0;
+        let mut recs = Vec::new();
+        while at + 4 <= bytes.len() {
+            let n = u32::from_be_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]) as usize;
+            let Some(sealed) = bytes.get(at + 4..at + 4 + n) else { break };
+            // A piece that doesn't open (cut short by a crash, or changed):
+            // stop there; the next compaction writes only what opened.
+            let Some(plain) = open(&k, &aad, sealed) else {
+                h.damaged = true;
+                break;
+            };
+            if let Ok(r) = serde_json::from_slice::<Rec>(&plain) {
+                recs.push(r);
+            }
+            at += 4 + n;
+        }
+        if at < bytes.len() {
+            h.damaged = true;
+        }
+        // Everything on disk was checked when it came in (and is sealed).
+        h.apply_all(recs);
+        h.dirty = 0;
+        h
+    }
+
+    /// Adds records to a saved room's log.
+    pub fn append(&self, id: &str, recs: &[Rec]) -> Result<(), String> {
+        if recs.is_empty() {
+            return Ok(());
+        }
+        let room = self.room(id).ok_or("That room isn't saved.")?;
+        let path = self.log_file(room);
+        if let Some(d) = path.parent() {
+            std::fs::create_dir_all(d).map_err(|e| format!("Couldn't save the history: {e}"))?;
+        }
+        let bytes = self.frames(room, recs)?;
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(&path).map_err(|e| format!("Couldn't save the history: {e}"))?;
+        f.write_all(&bytes).map_err(|e| format!("Couldn't save the history: {e}"))
+    }
+
+    /// Writes a saved room's log again with only what it holds now (after
+    /// edits, deletes, expiry or damage).
+    pub fn compact(&self, id: &str, h: &mut History) -> Result<(), String> {
+        let room = self.room(id).ok_or("That room isn't saved.")?;
+        let bytes = self.frames(room, &h.records())?;
+        write_atomic(&self.log_file(room), &bytes)?;
+        h.dirty = 0;
+        h.damaged = false;
+        Ok(())
+    }
+
+    fn frames(&self, room: &SavedRoom, recs: &[Rec]) -> Result<Vec<u8>, String> {
+        let k = subkey(&self.key, "room", &room.id);
+        let aad = log_aad(&room.id);
+        let mut out = Vec::new();
+        for r in recs {
+            let plain = Zeroizing::new(pad(serde_json::to_vec(r).map_err(|e| e.to_string())?));
+            let sealed = seal(&k, &aad, &plain);
+            out.extend_from_slice(&(sealed.len() as u32).to_be_bytes());
+            out.extend_from_slice(&sealed);
+        }
+        Ok(out)
+    }
+
+    /// Sets a new history password (the history itself stays as it is).
+    pub fn change_password(&self, password: &str) -> Result<(), String> {
+        if password.chars().count() < MIN_PASSWORD {
+            return Err(format!("Use at least {MIN_PASSWORD} characters."));
+        }
+        Vault { root: self.root.clone(), mem_kib: self.mem_kib }.lock_key(&self.key, password, self.mem_kib)
+    }
+}
+
+fn log_aad(room: &str) -> Vec<u8> {
+    let mut a = b"portside-history-log-v1".to_vec();
+    a.extend_from_slice(room.as_bytes());
+    a
+}
+
+/// Pads JSON with spaces (which JSON ignores) to a multiple of [`PAD`].
+fn pad(mut v: Vec<u8>) -> Vec<u8> {
+    let n = v.len().div_ceil(PAD).max(1) * PAD;
+    v.resize(n, b' ');
+    v
+}
+
+// ----------------------------------------------------------------- identity
+
+/// Our signing key for one saved hub: in `hubs/<id>/sign.private.json`,
+/// next to TailCat's own key for it (and deleted with it). Its public half
+/// goes in the hub's address book.
+pub struct Identity {
+    key: SigningKey,
+}
+
+impl Identity {
+    /// Ours for the hub whose folder is `dir`, made the first time.
+    pub fn load_or_make(dir: &Path) -> Result<Identity, String> {
+        let path = dir.join("sign.private.json");
+        if let Some(sk) = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|v| v["secret"].as_str().and_then(unb64))
+            .and_then(|b| <[u8; 32]>::try_from(b.as_slice()).ok())
+        {
+            let sk = Zeroizing::new(sk);
+            return Ok(Identity { key: SigningKey::from_bytes(&sk) });
+        }
+        if !dir.is_dir() {
+            return Err("That hub isn't saved.".into());
+        }
+        let key = SigningKey::generate(&mut OsRng);
+        let secret = Zeroizing::new(b64(key.as_bytes()));
+        write_atomic(&path, json!({ "secret": *secret, "public": b64(key.verifying_key().as_bytes()) }).to_string().as_bytes())?;
+        Ok(Identity { key })
+    }
+
+    #[cfg(test)]
+    pub fn new_random() -> Identity {
+        Identity { key: SigningKey::generate(&mut OsRng) }
+    }
+
+    /// The public half (base64), as it goes in the address book.
+    pub fn public(&self) -> String {
+        b64(self.key.verifying_key().as_bytes())
+    }
+
+    pub fn sign(&self, bytes: &[u8]) -> String {
+        b64(&self.key.sign(bytes).to_bytes())
+    }
+}
+
+/// Checks a signature (base64) by a public key (base64).
+pub fn verify(key: &str, bytes: &[u8], sig: &str) -> bool {
+    let (Some(k), Some(s)) = (unb64(key), unb64(sig)) else { return false };
+    let (Ok(k), Ok(s)) = (<[u8; 32]>::try_from(k.as_slice()), <[u8; 64]>::try_from(s.as_slice())) else { return false };
+    let Ok(vk) = VerifyingKey::from_bytes(&k) else { return false };
+    vk.verify_strict(bytes, &Signature::from_bytes(&s)).is_ok()
+}
+
+/// What a member signs to show, inside one room and pair key, that the hub
+/// key in the address book is theirs (see `voip::hist`).
+pub fn hello_bytes(room: &str, safety: &str, key: &str) -> Vec<u8> {
+    canon(b"portside-history-hello-v1", &[room, safety, key])
+}
+
+fn canon(domain: &[u8], parts: &[&str]) -> Vec<u8> {
+    let mut b = domain.to_vec();
+    for p in parts {
+        b.extend_from_slice(&(p.len() as u32).to_be_bytes());
+        b.extend_from_slice(p.as_bytes());
+    }
+    b
+}
+
+// ------------------------------------------------------------------ records
+
+/// One saved change to a room's history: a message ("m"), an edit ("e"), a
+/// pin or unpin ("p"), or a delete ("d"). Signed by `a`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Rec {
+    pub k: String,
+    /// The message's permanent id.
+    pub u: String,
+    /// Its text channel's permanent id ("m" only).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub c: String,
+    /// When (milliseconds since 1970): sent, edited, pinned or deleted.
+    pub t: u64,
+    /// Who signed it (base64 public key).
+    pub a: String,
+    /// Their name when they sent it ("m").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub n: String,
+    /// The text ("m", "e").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub x: String,
+    /// A file it had, by kind only: "photo", "video" or "file" ("m").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub f: String,
+    /// The message it replies to, and the quote shown ("m").
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub r: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub ra: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub rt: String,
+    /// Pinned or not ("p").
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub p: bool,
+    /// The signature over all of the above and the room's id.
+    pub s: String,
+}
+
+/// The kind of file a message had, from its (real) name.
+pub fn file_kind(name: &str) -> &'static str {
+    if crate::voip::server::is_image(name) {
+        "photo"
+    } else if crate::voip::server::is_video(name) {
+        "video"
+    } else {
+        "file"
+    }
+}
+
+/// What a saved file shows as.
+pub fn stand_in(kind: &str) -> &'static str {
+    match kind {
+        "photo" => "Old photo no longer available",
+        "video" => "Old video no longer available",
+        _ => "Old file no longer available",
+    }
+}
+
+impl Rec {
+    fn bytes(&self, room: &str) -> Vec<u8> {
+        let t = self.t.to_string();
+        let p = if self.p { "1" } else { "0" };
+        canon(b"portside-history-rec-v1", &[room, &self.k, &self.u, &self.c, &t, &self.a, &self.n, &self.x, &self.f, &self.r, &self.ra, &self.rt, p])
+    }
+
+    /// Signs it as `me`, for `room`.
+    pub fn signed(mut self, room: &str, me: &Identity) -> Rec {
+        self.a = me.public();
+        self.s = me.sign(&self.bytes(room));
+        self
+    }
+
+    /// True if it's well formed and its signature is `a`'s, for `room`.
+    pub fn verify(&self, room: &str) -> bool {
+        self.well_formed() && verify(&self.a, &self.bytes(room), &self.s)
+    }
+
+    fn well_formed(&self) -> bool {
+        let short = |s: &str, max: usize| s.chars().count() <= max && !s.chars().any(|c| c.is_control() && c != '\n');
+        let kind_ok = match self.k.as_str() {
+            "m" => is_uid(&self.c) && ["", "photo", "video", "file"].contains(&self.f.as_str()) && (self.r.is_empty() || is_uid(&self.r)),
+            "e" => self.c.is_empty() && self.f.is_empty() && self.r.is_empty(),
+            "p" | "d" => self.c.is_empty() && self.x.is_empty() && self.f.is_empty() && self.r.is_empty(),
+            _ => false,
+        };
+        kind_ok
+            && is_uid(&self.u)
+            && self.t > 0
+            && self.a.len() == 44
+            && self.s.len() == 88
+            && short(&self.n, MAX_NAME)
+            && short(&self.x, MAX_TEXT)
+            && short(&self.ra, MAX_NAME)
+            && short(&self.rt, MAX_QUOTE)
+            && (self.k == "p" || !self.p)
+    }
+
+    /// Which day it falls on, for comparing copies.
+    fn day(&self) -> u64 {
+        self.t / 86_400_000
+    }
+
+    /// Its fingerprint, for comparing copies (two records are the same only
+    /// if their signatures are).
+    fn hash(&self) -> [u8; 32] {
+        Sha256::digest(self.s.as_bytes()).into()
+    }
+
+    fn order(&self) -> u8 {
+        match self.k.as_str() {
+            "m" => 0,
+            "e" => 1,
+            "p" => 2,
+            _ => 3,
+        }
+    }
+}
+
+/// Newest wins; a tie goes to the larger signature, so every copy picks the same.
+fn newer(a: &Rec, b: &Rec) -> bool {
+    (a.t, &a.s) > (b.t, &b.s)
+}
+
+#[derive(Clone, Debug)]
+struct Msg {
+    m: Rec,
+    e: Option<Rec>,
+    p: Option<Rec>,
+}
+
+/// A saved room's history in memory, as merged from every copy.
+#[derive(Default, Debug)]
+pub struct History {
+    msgs: HashMap<String, Msg>,
+    dels: HashMap<String, Rec>,
+    /// Edits and pins for messages not here yet (from another day's records).
+    orphans: Vec<Rec>,
+    /// The room's owner (they can delete anyone's message).
+    pub owner: String,
+    /// Records added or superseded since the log was last written whole.
+    pub dirty: usize,
+    /// Part of the log wouldn't open: write it again from what did.
+    pub damaged: bool,
+}
+
+const MAX_ORPHANS: usize = 2000;
+
+impl History {
+    pub fn len(&self) -> usize {
+        self.msgs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.msgs.is_empty()
+    }
+
+    /// Applies records (already checked: signed, by someone in the address
+    /// book), messages first. Returns the ones that changed anything, to add
+    /// to the log.
+    pub fn apply_all(&mut self, mut recs: Vec<Rec>) -> Vec<Rec> {
+        recs.sort_by_key(|r| (r.order(), r.t));
+        let mut out = Vec::new();
+        for r in recs {
+            if self.apply(r.clone()) {
+                out.push(r);
+            }
+        }
+        out
+    }
+
+    /// Applies one record. True if it changed anything.
+    pub fn apply(&mut self, r: Rec) -> bool {
+        match r.k.as_str() {
+            "m" => {
+                if self.msgs.contains_key(&r.u) {
+                    return false;
+                }
+                if let Some(d) = self.dels.get(&r.u) {
+                    // Deleted already, by someone allowed to: it stays gone.
+                    if d.a == r.a || (!self.owner.is_empty() && d.a == self.owner) {
+                        self.orphans.retain(|o| o.u != r.u);
+                        return false;
+                    }
+                    // A delete by someone who wasn't allowed to: dropped.
+                    self.dels.remove(&r.u);
+                    self.dirty += 1;
+                }
+                let u = r.u.clone();
+                self.msgs.insert(u.clone(), Msg { m: r, e: None, p: None });
+                // Edits and pins that came first.
+                let waiting: Vec<Rec> = {
+                    let (w, rest): (Vec<Rec>, Vec<Rec>) = std::mem::take(&mut self.orphans).into_iter().partition(|o| o.u == u);
+                    self.orphans = rest;
+                    w
+                };
+                for o in waiting {
+                    self.apply(o);
+                }
+                self.trim();
+                true
+            }
+            "e" | "p" => {
+                let Some(msg) = self.msgs.get_mut(&r.u) else {
+                    // (Kept even if a delete came: it may turn out not to be the author's.)
+                    if self.orphans.len() < MAX_ORPHANS && !self.orphans.contains(&r) {
+                        self.orphans.push(r);
+                    }
+                    return false;
+                };
+                // Only the author edits; anyone in the hub can pin.
+                if r.k == "e" && r.a != msg.m.a {
+                    return false;
+                }
+                let slot = if r.k == "e" { &mut msg.e } else { &mut msg.p };
+                if slot.as_ref().is_some_and(|old| !newer(&r, old)) {
+                    return false;
+                }
+                if slot.is_some() {
+                    self.dirty += 1;
+                }
+                *slot = Some(r);
+                true
+            }
+            "d" => {
+                if let Some(msg) = self.msgs.get(&r.u) {
+                    if r.a != msg.m.a && (self.owner.is_empty() || r.a != self.owner) {
+                        return false;
+                    }
+                    self.msgs.remove(&r.u);
+                    self.dirty += 1;
+                }
+                match self.dels.get(&r.u) {
+                    Some(old) if !newer(&r, old) => false,
+                    _ => {
+                        self.dels.insert(r.u.clone(), r);
+                        true
+                    }
+                }
+            }
+            _ => false,
+        }
+    }
+
+    /// Forgets a message without a signed delete (the room said it was
+    /// deleted, by someone not keeping history). Another copy may bring it back.
+    pub fn forget(&mut self, uid: &str) -> bool {
+        let gone = self.msgs.remove(uid).is_some();
+        if gone {
+            self.dirty += 1;
+        }
+        gone
+    }
+
+    /// Keeps the newest [`MAX_MESSAGES`].
+    fn trim(&mut self) {
+        if self.msgs.len() <= MAX_MESSAGES {
+            return;
+        }
+        let mut times: Vec<(u64, String)> = self.msgs.values().map(|m| (m.m.t, m.m.u.clone())).collect();
+        times.sort();
+        for (_, u) in times.iter().take(self.msgs.len() - MAX_MESSAGES) {
+            self.msgs.remove(u);
+            self.dirty += 1;
+        }
+    }
+
+    /// Drops everything older than `cutoff` (ms). True if anything went.
+    pub fn purge(&mut self, cutoff: u64) -> bool {
+        let before = (self.msgs.len(), self.dels.len(), self.orphans.len());
+        self.msgs.retain(|_, m| m.m.t >= cutoff);
+        self.dels.retain(|_, d| d.t >= cutoff);
+        self.orphans.retain(|o| o.t >= cutoff);
+        let after = (self.msgs.len(), self.dels.len(), self.orphans.len());
+        if after != before {
+            self.dirty += 1;
+        }
+        after != before
+    }
+
+    /// Everything it holds, as records.
+    pub fn records(&self) -> Vec<Rec> {
+        let mut out: Vec<Rec> = Vec::with_capacity(self.msgs.len() + self.dels.len());
+        for m in self.msgs.values() {
+            out.push(m.m.clone());
+            out.extend(m.e.iter().cloned());
+            out.extend(m.p.iter().cloned());
+        }
+        out.extend(self.dels.values().cloned());
+        out.sort_by(|a, b| (a.order(), a.t, &a.s).cmp(&(b.order(), b.t, &b.s)));
+        out
+    }
+
+    /// A fingerprint of each day's records: two copies with the same
+    /// fingerprint for a day hold the same records for it.
+    pub fn days(&self) -> BTreeMap<u64, String> {
+        let mut by_day: BTreeMap<u64, Vec<[u8; 32]>> = BTreeMap::new();
+        for r in self.records() {
+            by_day.entry(r.day()).or_default().push(r.hash());
+        }
+        by_day
+            .into_iter()
+            .map(|(d, mut hs)| {
+                hs.sort();
+                let mut h = Sha256::new();
+                for x in hs {
+                    h.update(x);
+                }
+                (d, h.finalize()[..16].iter().map(|b| format!("{b:02x}")).collect())
+            })
+            .collect()
+    }
+
+    /// The records of the days whose fingerprints differ from `theirs`
+    /// (including days they don't have).
+    pub fn differing(&self, theirs: &BTreeMap<u64, String>) -> Vec<Rec> {
+        let mine = self.days();
+        let days: BTreeSet<u64> = mine.iter().filter(|(d, h)| theirs.get(d) != Some(h)).map(|(d, _)| *d).collect();
+        self.records().into_iter().filter(|r| days.contains(&r.day())).collect()
+    }
+
+    /// The permanent ids it holds (and the ones deleted), so the room's
+    /// copy of a message isn't shown twice.
+    pub fn has(&self, uid: &str) -> bool {
+        self.msgs.contains_key(uid) || self.dels.contains_key(uid)
+    }
+
+    /// One text channel's saved messages, oldest first, as the page shows them.
+    pub fn view(&self, chan: &str, limit: usize) -> Vec<Value> {
+        let mut list: Vec<&Msg> = self.msgs.values().filter(|m| m.m.c == chan).collect();
+        list.sort_by(|a, b| (a.m.t, &a.m.u).cmp(&(b.m.t, &b.m.u)));
+        let skip = list.len().saturating_sub(limit);
+        list.into_iter()
+            .skip(skip)
+            .map(|m| {
+                let text = m.e.as_ref().map_or(&m.m.x, |e| &e.x);
+                let mut v = json!({
+                    "hist": true, "uid": m.m.u, "ts": m.m.t / 1000, "name": m.m.n, "author": m.m.a,
+                    "text": text, "edited": m.e.is_some(),
+                    "pinned": m.p.as_ref().is_some_and(|p| p.p),
+                });
+                if !m.m.f.is_empty() {
+                    v["gone"] = json!(m.m.f);
+                    v["goneText"] = json!(stand_in(&m.m.f));
+                }
+                if !m.m.r.is_empty() {
+                    v["replyUid"] = json!(m.m.r);
+                    v["replyAuthor"] = json!(m.m.ra);
+                    v["replyText"] = json!(m.m.rt);
+                }
+                v
+            })
+            .collect()
+    }
+
+    /// A message it holds: its author and channel.
+    pub fn author_of(&self, uid: &str) -> Option<&str> {
+        self.msgs.get(uid).map(|m| m.m.a.as_str())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("kc-roomhist-{name}-{}", new_uid()));
+        let _ = std::fs::remove_dir_all(&d);
+        d
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    /// AES-256-GCM as the library does it, against the published test
+    /// vector (NIST's GCM spec, test case 16: a 256-bit key, 96-bit IV,
+    /// associated data), so we know it's the real AES-256-GCM.
+    #[test]
+    fn aes_256_gcm_matches_the_nist_vector() {
+        let key: [u8; 32] = hex("feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308").try_into().unwrap();
+        let iv = hex("cafebabefacedbaddecaf888");
+        let pt = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let want_ct = hex("522dc1f099567d07f47f37a32a84427d643a8cdcbfe5c0c97598a2bd2555d1aa8cb08e48590dbb3da7b08b1056828838c5f61e6393ba7a0abcc9f662");
+        let want_tag = hex("76fc6ece0f4e1768cddf8853bb2d551b");
+        let c = Aes256Gcm::new((&key).into());
+        let out = c.encrypt(Nonce::from_slice(&iv), Payload { msg: &pt, aad: &aad }).unwrap();
+        assert_eq!(&out[..pt.len()], &want_ct[..]);
+        assert_eq!(&out[pt.len()..], &want_tag[..]);
+        // And our wrapper opens exactly that.
+        let mut sealed = iv.clone();
+        sealed.extend_from_slice(&out);
+        assert_eq!(open(&key, &aad, &sealed).unwrap().as_slice(), &pt[..]);
+    }
+
+    /// Argon2id as the library does it, against RFC 9106's test vector
+    /// (section 5.3: Argon2id with a secret and associated data). Our own
+    /// call uses neither, so the plain form is checked against the reference
+    /// output too.
+    #[test]
+    fn argon2id_matches_the_rfc_9106_vector() {
+        let secret = [3u8; 8];
+        let params_ad = argon2::ParamsBuilder::new().m_cost(32).t_cost(3).p_cost(4).output_len(32).data(argon2::AssociatedData::new(&[4u8; 12]).unwrap()).build().unwrap();
+        let a_ad = argon2::Argon2::new_with_secret(&secret, argon2::Algorithm::Argon2id, argon2::Version::V0x13, params_ad).unwrap();
+        let mut out = [0u8; 32];
+        a_ad.hash_password_into(&[1u8; 32], &[2u8; 16], &mut out).unwrap();
+        assert_eq!(out.to_vec(), hex("0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"));
+        // Our wrapper is plain Argon2id v1.3 with a 32-byte output.
+        let ours = password_key("password", b"somesaltsomesalt", 32, 3, 4).unwrap();
+        let mut theirs = [0u8; 32];
+        argon2::Argon2::new(argon2::Algorithm::Argon2id, argon2::Version::V0x13, argon2::Params::new(32, 3, 4, Some(32)).unwrap())
+            .hash_password_into(b"password", b"somesaltsomesalt", &mut theirs)
+            .unwrap();
+        assert_eq!(*ours, theirs);
+    }
+
+    /// Ed25519 as the library does it, against RFC 8032's test 1 (empty message).
+    #[test]
+    fn ed25519_matches_the_rfc_8032_vector() {
+        let sk: [u8; 32] = hex("9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60").try_into().unwrap();
+        let key = SigningKey::from_bytes(&sk);
+        assert_eq!(key.verifying_key().as_bytes().to_vec(), hex("d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a"));
+        let sig = key.sign(b"");
+        assert_eq!(
+            sig.to_bytes().to_vec(),
+            hex("e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b")
+        );
+        let id = Identity { key };
+        assert!(verify(&id.public(), b"hi", &id.sign(b"hi")));
+        assert!(!verify(&id.public(), b"ho", &id.sign(b"hi")));
+    }
+
+    fn room_id() -> String {
+        "0123456789abcdef0123456789abcdef".into()
+    }
+
+    fn hub_id() -> String {
+        "fedcba9876543210fedcba9876543210".into()
+    }
+
+    fn saved_room(owner: &str) -> SavedRoom {
+        SavedRoom {
+            id: room_id(),
+            hub: hub_id(),
+            name: "Kit's room".into(),
+            owner: owner.into(),
+            dir: new_uid(),
+            chans: vec![Chan { uid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), name: "general".into(), topic: String::new(), ttl: 0 }],
+            voice: vec!["General".into()],
+        }
+    }
+
+    fn msg(me: &Identity, u: &str, t: u64, text: &str) -> Rec {
+        Rec { k: "m".into(), u: u.into(), c: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(), t, n: "Kit".into(), x: text.into(), ..Default::default() }
+            .signed(&room_id(), me)
+    }
+
+    fn uid(n: u8) -> String {
+        format!("{n:02x}").repeat(16)
+    }
+
+    /// Everything written to disk is sealed: no message text, room name,
+    /// channel name or person's name can be found in any file, and the
+    /// password unlocks it again while a wrong one doesn't.
+    #[test]
+    fn nothing_readable_is_ever_written_to_disk() {
+        let root = tmp("plain");
+        let v = Vault::at(root.clone());
+        assert!(v.create("short").is_err(), "too short");
+        let mut u = v.create("correct horse battery").unwrap();
+        let me = Identity::new_random();
+        u.put_room(saved_room(&me.public())).unwrap();
+        let secret_text = "the treasure is under the oak tree";
+        let recs = vec![msg(&me, &uid(1), 1_000_000, secret_text), msg(&me, &uid(2), 1_000_500, "second message")];
+        u.append(&room_id(), &recs).unwrap();
+        let mut h = u.load(&room_id());
+        assert_eq!(h.len(), 2);
+        u.compact(&room_id(), &mut h).unwrap();
+        drop(u);
+
+        fn walk(d: &Path, out: &mut Vec<PathBuf>) {
+            for e in std::fs::read_dir(d).unwrap().flatten() {
+                if e.path().is_dir() {
+                    walk(&e.path(), out);
+                } else {
+                    out.push(e.path());
+                }
+            }
+        }
+        let mut files = Vec::new();
+        walk(&root, &mut files);
+        assert!(files.len() >= 3, "vault, index and a log: {files:?}");
+        for f in &files {
+            let bytes = std::fs::read(f).unwrap();
+            for needle in ["treasure", "oak tree", "second message", "Kit's room", "general", "Kit", "General", &room_id(), &hub_id()] {
+                assert!(!bytes.windows(needle.len()).any(|w| w == needle.as_bytes()), "{needle:?} is readable in {f:?}");
+            }
+        }
+        // Folder names say nothing either.
+        for f in &files {
+            let rel = f.strip_prefix(&root).unwrap().to_string_lossy().to_string();
+            assert!(!rel.contains(&room_id()) && !rel.contains(&hub_id()), "{rel}");
+        }
+        // Each record is padded: the log's size is a whole number of padded pieces.
+        let log = files.iter().find(|f| f.ends_with("log.bin")).unwrap();
+        let len = std::fs::read(log).unwrap().len();
+        assert_eq!((len - 2 * (4 + NONCE + TAG)) % PAD, 0);
+
+        assert_eq!(v.unlock("wrong password").unwrap_err(), "That's not the history password.");
+        let u = v.unlock("correct horse battery").unwrap();
+        assert_eq!(u.rooms().len(), 1);
+        assert_eq!(u.load(&room_id()).view("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", 10)[0]["text"], secret_text);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A changed byte anywhere makes a piece refuse to open; the rest of
+    /// the log before it still reads, and the room's history is marked for
+    /// writing again.
+    #[test]
+    fn tampering_is_caught() {
+        let root = tmp("tamper");
+        let v = Vault::at(root.clone());
+        let mut u = v.create("correct horse battery").unwrap();
+        let me = Identity::new_random();
+        let room = saved_room(&me.public());
+        u.put_room(room.clone()).unwrap();
+        u.append(&room_id(), &[msg(&me, &uid(1), 1_000_000, "one"), msg(&me, &uid(2), 2_000_000, "two")]).unwrap();
+        let log = root.join("rooms").join(&room.dir).join("log.bin");
+        let mut bytes = std::fs::read(&log).unwrap();
+        let first = u32::from_be_bytes(bytes[..4].try_into().unwrap()) as usize;
+        let second = 4 + first + 4 + 20;
+        bytes[second] ^= 1;
+        std::fs::write(&log, &bytes).unwrap();
+        let h = u.load(&room_id());
+        assert_eq!(h.len(), 1);
+        assert!(h.damaged);
+        // The key file: a changed key can't be opened with the password.
+        let vf = root.join("vault.json");
+        let mut j: Value = serde_json::from_slice(&std::fs::read(&vf).unwrap()).unwrap();
+        let mut k = unb64(j["key"].as_str().unwrap()).unwrap();
+        k[20] ^= 1;
+        j["key"] = json!(b64(&k));
+        std::fs::write(&vf, j.to_string()).unwrap();
+        assert!(v.unlock("correct horse battery").is_err());
+        // A file asking for cheap Argon2id is refused.
+        j["m"] = json!(8);
+        std::fs::write(&vf, j.to_string()).unwrap();
+        assert_eq!(v.unlock("correct horse battery").unwrap_err(), "The history's key file is damaged.");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Forgot password: everything goes, and a new password starts fresh.
+    #[test]
+    fn forgetting_the_password_deletes_the_history() {
+        let root = tmp("forgot");
+        let v = Vault::at(root.clone());
+        let mut u = v.create("correct horse battery").unwrap();
+        u.put_room(saved_room("")).unwrap();
+        drop(u);
+        v.wipe().unwrap();
+        assert!(!v.exists());
+        assert!(!root.exists());
+        let u = v.create("a brand new password").unwrap();
+        assert!(u.rooms().is_empty());
+        // Changing the password keeps the history.
+        let mut u = u;
+        u.put_room(saved_room("")).unwrap();
+        u.change_password("another new password").unwrap();
+        assert!(v.unlock("a brand new password").is_err());
+        assert_eq!(v.unlock("another new password").unwrap().rooms().len(), 1);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Copies merge to the same history whatever order records come in: a
+    /// message once, the author's newest edit, the newest pin, and a delete
+    /// that an old copy can't undo.
+    #[test]
+    fn copies_merge_the_same_in_any_order() {
+        let (kit, bo, owner) = (Identity::new_random(), Identity::new_random(), Identity::new_random());
+        let room = room_id();
+        let m1 = msg(&kit, &uid(1), 1_000, "hello");
+        let m2 = msg(&bo, &uid(2), 2_000, "hi kit");
+        let m3 = msg(&bo, &uid(3), 3_000, "oops");
+        let e1 = Rec { k: "e".into(), u: uid(1), t: 5_000, x: "hello!".into(), ..Default::default() }.signed(&room, &kit);
+        let e1_old = Rec { k: "e".into(), u: uid(1), t: 4_000, x: "hello?".into(), ..Default::default() }.signed(&room, &kit);
+        let e1_forged = Rec { k: "e".into(), u: uid(1), t: 9_000, x: "I'm Kit, really".into(), ..Default::default() }.signed(&room, &bo);
+        let p2 = Rec { k: "p".into(), u: uid(2), t: 6_000, p: true, ..Default::default() }.signed(&room, &kit);
+        let d3 = Rec { k: "d".into(), u: uid(3), t: 7_000, ..Default::default() }.signed(&room, &bo);
+        let d2_forged = Rec { k: "d".into(), u: uid(2), t: 8_000, ..Default::default() }.signed(&room, &kit);
+        let d1_owner = Rec { k: "d".into(), u: uid(1), t: 10_000, ..Default::default() }.signed(&room, &owner);
+        for r in [&m1, &m2, &m3, &e1, &e1_old, &e1_forged, &p2, &d3, &d2_forged, &d1_owner] {
+            assert!(r.verify(&room), "{r:?}");
+            assert!(!r.verify("ffffffffffffffffffffffffffffffff"), "bound to its room");
+        }
+        let all = vec![m1.clone(), m2.clone(), m3.clone(), e1.clone(), e1_old.clone(), e1_forged.clone(), p2.clone(), d3.clone(), d2_forged.clone()];
+        let mut a = History { owner: owner.public(), ..Default::default() };
+        a.apply_all(all.clone());
+        // One at a time, backwards (edits and deletes before their messages).
+        let mut b = History { owner: owner.public(), ..Default::default() };
+        for r in all.iter().rev() {
+            b.apply(r.clone());
+        }
+        let kinds = |h: &History| h.records().iter().map(|r| format!("{}{}", r.k, &r.u[..2])).collect::<Vec<_>>();
+        assert_eq!(kinds(&a), kinds(&b));
+        assert_eq!(a.records(), b.records());
+        assert_eq!(a.days(), b.days());
+        let view = a.view(&m1.c, 100);
+        assert_eq!(view.len(), 2, "m3 deleted by its author; m2's forged delete ignored");
+        assert_eq!(view[0]["text"], "hello!", "the author's newest edit, not a forgery");
+        assert_eq!(view[1]["pinned"], true);
+        // An old copy that still has m3 can't bring it back.
+        assert!(!a.apply(m3.clone()));
+        // The room's owner can delete anyone's message.
+        assert!(a.apply(d1_owner.clone()));
+        assert_eq!(a.view(&m1.c, 100).len(), 1);
+        assert!(!a.apply(m1.clone()));
+
+        // Comparing copies: only the days that differ travel.
+        let mut c = History { owner: owner.public(), ..Default::default() };
+        c.apply(m1.clone());
+        let need = a.differing(&c.days());
+        assert!(need.contains(&d1_owner));
+        let changed = c.apply_all(need);
+        assert!(!changed.is_empty());
+        assert_eq!(c.view(&m1.c, 100), a.view(&m1.c, 100));
+        assert!(a.differing(&c.days()).is_empty() || a.days() == c.days());
+    }
+
+    #[test]
+    fn retention_drops_old_records_and_records_are_checked() {
+        let kit = Identity::new_random();
+        let mut h = History::default();
+        h.apply(msg(&kit, &uid(1), 1_000, "old"));
+        h.apply(msg(&kit, &uid(2), 90_000_000, "new"));
+        assert!(h.purge(50_000_000));
+        assert_eq!(h.len(), 1);
+        assert!(!h.purge(50_000_000));
+
+        let room = room_id();
+        let good = msg(&kit, &uid(3), 1_000, "fine");
+        let mut changed = good.clone();
+        changed.x = "changed".into();
+        assert!(!changed.verify(&room), "a changed text breaks the signature");
+        let mut long = Rec { k: "m".into(), u: uid(4), c: uid(9), t: 5, x: "x".repeat(MAX_TEXT + 1), ..Default::default() };
+        long = long.signed(&room, &kit);
+        assert!(!long.verify(&room), "too long");
+        let mut bad_kind = good.clone();
+        bad_kind.f = "exe".into();
+        assert!(!bad_kind.verify(&room));
+        assert_eq!(clean_keep(100_000), 86_400);
+        assert_eq!(clean_keep(u64::MAX), crate::hubstore::MAX_LIFE);
+        assert_eq!(stand_in(file_kind("cat.PNG")), "Old photo no longer available");
+        assert_eq!(stand_in(file_kind("clip.mp4")), "Old video no longer available");
+        assert_eq!(stand_in(file_kind("notes.txt")), "Old file no longer available");
+    }
+
+    #[test]
+    fn saved_rooms_and_hubs() {
+        let root = tmp("rooms");
+        let v = Vault::at(root.clone());
+        let mut u = v.create("correct horse battery").unwrap();
+        let mut r = saved_room("");
+        u.put_room(r.clone()).unwrap();
+        // Updating keeps its folder.
+        let dir = r.dir.clone();
+        r.dir = new_uid();
+        r.name = "Renamed".into();
+        u.put_room(r.clone()).unwrap();
+        assert_eq!(u.room(&room_id()).unwrap().dir, dir);
+        assert_eq!(u.room(&room_id()).unwrap().name, "Renamed");
+        u.append(&room_id(), &[msg(&Identity::new_random(), &uid(1), 5, "x")]).unwrap();
+        assert!(root.join("rooms").join(&dir).is_dir());
+        // A bad room isn't saved.
+        assert!(u.put_room(SavedRoom { id: "../x".into(), ..r.clone() }).is_err());
+        // Its hub went: the room and its history go too.
+        assert_eq!(u.sweep(&[hub_id()]), 0);
+        assert_eq!(u.sweep(&[]), 1);
+        assert!(u.rooms().is_empty());
+        assert!(!root.join("rooms").join(&dir).exists());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn identities_are_kept_with_the_hub() {
+        let dir = tmp("ident");
+        assert!(Identity::load_or_make(&dir).is_err(), "only for a saved hub");
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = Identity::load_or_make(&dir).unwrap();
+        let b = Identity::load_or_make(&dir).unwrap();
+        assert_eq!(a.public(), b.public());
+        assert!(is_key(&a.public()));
+        let h = hello_bytes(&room_id(), "12345 67890", &a.public());
+        assert!(verify(&a.public(), &h, &a.sign(&h)));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+}

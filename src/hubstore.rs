@@ -88,6 +88,56 @@ pub struct Entry {
     /// The format the code was made in ([`HUB_FORMAT`]; 0 if it didn't say).
     #[serde(default)]
     pub v: u32,
+    /// Their key for signing saved room history in this hub (base64
+    /// Ed25519, 0.20.7 on; empty before), so everyone can check that a
+    /// merged message really is theirs (see [`crate::roomhist`]).
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sign: String,
+}
+
+/// How long the hub's saved rooms keep their history, and when that was
+/// set: everyone's copies agree on the newest setting.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Keep {
+    pub secs: u64,
+    pub at: u64,
+}
+
+impl Keep {
+    /// From a message: one of the choices on offer, and a time no more than
+    /// a day ahead.
+    pub fn from_msg(v: &serde_json::Value) -> Option<Keep> {
+        let secs = v["secs"].as_u64()?;
+        Some(Keep { secs: crate::roomhist::clean_keep(secs), at: when(v["at"].as_u64().unwrap_or(0)) })
+    }
+}
+
+/// Merges another copy's history setting into ours: newest wins, and a tie
+/// goes to the shorter time. True if ours changed.
+pub fn merge_keep(ours: &mut Option<Keep>, theirs: Option<Keep>) -> bool {
+    let Some(t) = theirs else { return false };
+    let t = Keep { secs: crate::roomhist::clean_keep(t.secs), at: when(t.at) };
+    match ours {
+        Some(o) if (o.at, std::cmp::Reverse(o.secs)) >= (t.at, std::cmp::Reverse(t.secs)) => false,
+        _ => {
+            *ours = Some(t);
+            true
+        }
+    }
+}
+
+/// How long a hub's saved rooms keep their history (its setting, or the default).
+pub fn keep_secs(keep: Option<Keep>) -> u64 {
+    keep.map_or(crate::roomhist::DEFAULT_KEEP, |k| k.secs)
+}
+
+/// A signing key from a message: a real Ed25519 key, or nothing.
+pub fn clean_sign(s: &str) -> String {
+    if crate::roomhist::is_key(s) {
+        s.to_string()
+    } else {
+        String::new()
+    }
 }
 
 /// A code deleted from the hub, and when.
@@ -134,6 +184,9 @@ pub struct Saved {
     /// The format it was saved in ([`HUB_FORMAT`]; 0 if it didn't say).
     #[serde(default)]
     pub v: u32,
+    /// How long its saved rooms keep their history (None: the default).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keep: Option<Keep>,
 }
 
 pub fn now() -> u64 {
@@ -185,6 +238,12 @@ impl Store {
 
     fn dir(&self, id: &str) -> Option<PathBuf> {
         is_id(id).then(|| self.root.join(id))
+    }
+
+    /// A saved hub's folder, if it's saved here (our signing key for its
+    /// saved rooms' history lives there too).
+    pub fn dir_of(&self, id: &str) -> Option<PathBuf> {
+        self.dir(id).filter(|d| d.is_dir())
     }
 
     /// Where TailCat keeps our key for this hub.
@@ -256,7 +315,7 @@ pub fn entry(name: &str, code_text: &str, at: u64, v: u32) -> Option<Entry> {
     if name.is_empty() {
         name = "Someone".into();
     }
-    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v })
+    Some(Entry { name, code: clean_code(code_text)?, at: when(at), v, sign: String::new() })
 }
 
 /// A format number from a message (`"v"`): 0 if it doesn't say.
@@ -333,7 +392,9 @@ fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry],
         if outdated(e.v, keep_from) {
             continue;
         }
-        let Some(e) = entry(&e.name, &e.code, e.at, e.v) else { continue };
+        let sign = clean_sign(&e.sign);
+        let Some(mut e) = entry(&e.name, &e.code, e.at, e.v) else { continue };
+        e.sign = sign;
         if let Some(g) = gone.iter().find(|g| g.code == e.code) {
             if g.at >= e.at {
                 continue;
@@ -347,6 +408,10 @@ fn merge_keeping(book: &mut Vec<Entry>, gone: &mut Vec<Gone>, entries: &[Entry],
             let v = b.v.max(e.v);
             if e.at > b.at {
                 *b = e;
+            } else if e.at == b.at && b.sign.is_empty() && !e.sign.is_empty() {
+                // The same entry from a copy that knows their signing key
+                // (an older app passing it on leaves it out).
+                b.sign = e.sign;
             }
             b.v = v;
         } else if book.len() < MAX_BOOK {
@@ -442,7 +507,7 @@ mod tests {
     }
 
     fn e(name: &str, code: &str, at: u64) -> Entry {
-        Entry { name: name.into(), code: code.into(), at, v: 0 }
+        Entry { name: name.into(), code: code.into(), at, v: 0, sign: String::new() }
     }
 
     fn g(code: &str, at: u64) -> Gone {
@@ -536,6 +601,7 @@ mod tests {
             gone: vec![g(&old(4), 40)],
             updated: 5,
             v: 0,
+            keep: None,
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "the key").unwrap();
@@ -570,6 +636,7 @@ mod tests {
             gone: Vec::new(),
             updated: 0,
             v: HUB_FORMAT,
+            keep: None,
         };
         let key = st.prepare(&s.id).unwrap();
         std::fs::write(&key, "{}").unwrap();
@@ -613,7 +680,7 @@ mod tests {
         let root = std::env::temp_dir().join(format!("kc-hubs-{}", new_id()));
         let st = Store::at(root.clone());
         let save = |v: u32, book: Vec<Entry>| {
-            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, &addr_a()), book, gone: Vec::new(), updated: 0, v };
+            let s = Saved { id: new_id(), name: format!("v{v}"), expires: now() + 3600, port: 21000, code: code::hub(21001, &addr_a()), book, gone: Vec::new(), updated: 0, v, keep: None };
             std::fs::write(st.prepare(&s.id).unwrap(), "{}").unwrap();
             st.store(&s).unwrap();
             s

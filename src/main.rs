@@ -25,6 +25,7 @@ mod mount;
 mod overlay;
 mod peers;
 mod portable;
+mod roomhist;
 mod share;
 mod tailcat;
 mod voip;
@@ -110,6 +111,8 @@ pub enum UserEvent {
     HubScan(u64, String, u64, hubstore::Entry, Result<hub::Peeked, String>),
     /// The game API: a program on this PC connected, said something, or left.
     Api(api::ApiEvent),
+    /// Saved room history was unlocked (or its password set), or wasn't.
+    Hist(Result<roomhist::Unlocked, String>),
 }
 
 pub enum Xfer {
@@ -796,6 +799,10 @@ fn main() {
                 if let Some((text, kind)) = app.hub.on_event(gen, ev) {
                     app.set_status(text, kind);
                 }
+                true
+            }
+            Event::UserEvent(UserEvent::Hist(r)) => {
+                app.on_hist(r);
                 true
             }
             Event::UserEvent(UserEvent::HubKey(_, saved, result, open_after)) => {
@@ -1544,6 +1551,23 @@ impl App {
                 self.voip.leave();
                 self.set_status("Left the room", "idle");
             }
+            // Saved room history.
+            "hist.create" => self.hist_unlock(s("password"), true),
+            "hist.unlock" => self.hist_unlock(s("password"), false),
+            "hist.lock" => self.voip.hist.lock(),
+            "hist.forgot" => self.hist_forgot(),
+            "hist.save" => self.hist_save(),
+            "hist.open" => {
+                if self.hist_open(&s("id")) {
+                    send(webview, json!({ "type": "goto", "page": "voip", "view": "" }));
+                }
+            }
+            "hist.remove" => self.hist_remove(&s("id")),
+            "hist.dismiss" => {
+                self.voip.hist.error.clear();
+                self.voip.hist.notice.clear();
+            }
+            "hub.keep" => self.hub_keep(msg["secs"].as_u64().unwrap_or(0)),
             // Each of these goes to a text channel ("channel") or a DM ("dm").
             "voip.chat" => self.voip.chat(voip::client::Tgt::of(msg), &s("text"), msg["replyTo"].as_u64()),
             "voip.edit" => self.voip.edit_chat(voip::client::Tgt::of(msg), msg["id"].as_u64().unwrap_or(0), &s("text")),

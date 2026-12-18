@@ -3,6 +3,7 @@
 
 mod events;
 mod game_api;
+mod history;
 mod hub_tab;
 mod mounts;
 mod ports;
