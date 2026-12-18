@@ -68,6 +68,8 @@ pub struct Conn {
     offers: Arc<Offers>,
     /// The room keeps big files on their senders' PCs (newer hosts say so in their welcome).
     room_offers: Arc<AtomicBool>,
+    /// The room keeps only photos and videos with the host (from 0.20.5).
+    room_media: Arc<AtomicBool>,
     alive: Arc<AtomicBool>,
     keepalive_stop: Arc<(Mutex<bool>, Condvar)>,
 }
@@ -138,6 +140,7 @@ impl Conn {
     ) {
         let tx = self.files_tx();
         let (offers, room_offers) = (self.offers.clone(), self.room_offers.load(Ordering::Relaxed));
+        let room_media = self.room_media.load(Ordering::Relaxed);
         std::thread::spawn(move || {
             let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
             let fail = |e: String| emit(&proxy, gen, VoipEvent::Upload { tid, name: name.clone(), sent: 0, size: 0, error: Some(e) });
@@ -146,15 +149,23 @@ impl Conn {
                 Err(e) => return fail(format!("Couldn't open {name}: {e}")),
             };
             let size = f.metadata().map(|m| m.len()).unwrap_or(0);
-            if size > super::server::MAX_ATTACHMENT {
+            // What the host keeps: photos and videos up to the limit, or on an
+            // older host (0.20.4 and before) any file up to 100 MB.
+            const OLD_LIMIT: u64 = 100 * 1024 * 1024;
+            let to_host = if room_media {
+                super::server::is_media(&name) && size <= super::server::MAX_ATTACHMENT
+            } else {
+                size <= OLD_LIMIT
+            };
+            if !to_host {
                 if !room_offers {
                     return fail(format!(
                         "{name} is too big. This room's host has an older Portside, which takes files up to {} MB.",
-                        super::server::MAX_ATTACHMENT / 1024 / 1024
+                        OLD_LIMIT / 1024 / 1024
                     ));
                 }
-                // Too big for the host's memory: only its name and size are
-                // posted, and it's sent from here when someone downloads it.
+                // Not kept by the host: only its name and size are posted,
+                // and it's sent from here when someone downloads it.
                 drop(f);
                 offers.files.lock().unwrap().insert(tid, (path.clone(), size));
                 let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": name, "size": size, "channel": channel, "text": text });
@@ -381,7 +392,7 @@ impl Reader {
                         let inc = self.incoming.remove(&aid).unwrap();
                         inc.sink.discard();
                         self.emit(VoipEvent::Fetched { aid, result: Err("Couldn't write the file.".into()), preview: inc.preview });
-                    } else if !inc.preview && inc.last.elapsed() > Duration::from_millis(200) {
+                    } else if inc.last.elapsed() > Duration::from_millis(200) {
                         inc.last = Instant::now();
                         let (got, size) = (inc.got, inc.size);
                         self.emit(VoipEvent::Fetching { aid, got, size });
@@ -398,8 +409,8 @@ impl Reader {
                         let size = v["size"].as_u64().unwrap_or(0);
                         let new = |sink| Incoming { sink, size, got: 0, preview: to.preview, last: Instant::now() };
                         if to.preview {
-                            if size > super::PREVIEW_MAX {
-                                self.emit(VoipEvent::Fetched { aid, result: Err("Too big to preview.".into()), preview: true });
+                            if size > super::server::MAX_ATTACHMENT {
+                                self.emit(VoipEvent::Fetched { aid, result: Err("Too big to show in chat.".into()), preview: true });
                                 return true;
                             }
                             self.incoming.insert(aid, new(Sink::Memory(Vec::with_capacity(size as usize))));
@@ -499,7 +510,8 @@ pub fn connect(
     let sides: Arc<Sides> = Arc::default();
     let offers: Arc<Offers> = Arc::default();
     let room_offers = Arc::new(AtomicBool::new(false));
-    let (of, ro, main_tx) = (offers.clone(), room_offers.clone(), tx.clone());
+    let room_media = Arc::new(AtomicBool::new(false));
+    let (of, ro, rm, main_tx) = (offers.clone(), room_offers.clone(), room_media.clone(), tx.clone());
     let link: Arc<media::Link> = Arc::default();
     let shared_sound: Arc<super::share_audio::ShareAudio> = Arc::default();
     let media: Arc<Mutex<Option<media::Sender>>> = Arc::default();
@@ -549,6 +561,7 @@ pub fn connect(
             return;
         };
         ro.store(welcome["offers"] == true, Ordering::Relaxed);
+        rm.store(welcome["mediaOnly"] == true, Ordering::Relaxed);
         let Ok(w) = stream.try_clone() else { return };
         wire::writer(w, rx);
 
@@ -621,7 +634,7 @@ pub fn connect(
             let _ = tx.try_send(Out::Close);
         }
     });
-    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, offers, room_offers, alive, keepalive_stop }
+    Conn { tx, mixer, fetches, media, media_started, link, shared_sound, sides, offers, room_offers, room_media, alive, keepalive_stop }
 }
 
 /// Our member id and key, if the room speaks our split TCP/UDP protocol.
@@ -1073,6 +1086,12 @@ mod tests {
         assert!(open_side(addr, ben_id, wc["key"].as_str().unwrap(), "files").is_none(), "someone else's key is refused");
         assert!(open_side(addr, ben_id, wb["key"].as_str().unwrap(), "video").is_none(), "video has no TCP connection");
         let payload: Vec<u8> = (0..100_000u32).map(|i| (i % 251) as u8).collect();
+        // Only photos and videos go to the host; anything else is refused there
+        // (a newer app offers it from the sender's PC instead).
+        ben_files.write_all_frame(&json!({ "t": "attach.begin", "tid": 9, "name": "notes.zip", "size": 10 })).unwrap();
+        let refused = next_json(&mut ben_files, "attach.err");
+        assert_eq!(refused["tid"], 9);
+        assert!(refused["error"].as_str().unwrap().contains("photos and videos"));
         ben_files.write_all_frame(&json!({ "t": "attach.begin", "tid": 1, "name": "pic.png", "size": payload.len() })).unwrap();
         for chunk in payload.chunks(wire::FILE_CHUNK) {
             send_raw(&mut ben_files, wire::binary(wire::FILE, &1u32.to_be_bytes(), chunk));
@@ -1222,9 +1241,10 @@ mod tests {
     fn big_files_stay_with_their_sender() {
         let room = RoomServer::start("Test").unwrap();
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
-        let (mut ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
+        let (ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
         let (mut bo, wb) = try_join(addr, &hello("Bo", None)).unwrap();
         assert_eq!(wa["offers"], true);
+        assert_eq!(wa["mediaOnly"], true);
         let ann_id = wa["you"].as_u64().unwrap();
         let bo_id = wb["you"].as_u64().unwrap();
         let mut ann_files = open_side(addr, ann_id, wa["key"].as_str().unwrap(), "files").unwrap();

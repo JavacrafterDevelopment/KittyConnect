@@ -1891,6 +1891,11 @@ code {
   max-width: min(440px, 100%);
   max-height: 320px;
 }
+.dc-app .att-video {
+  border-color: var(--dc-border-hi);
+  max-width: min(520px, 100%);
+  max-height: 360px;
+}
 
 .dc-uploads { padding: 0 16px 8px; }
 .dc-uploads .upload {
@@ -2528,6 +2533,16 @@ select.input { padding: 7px 9px; }
   background: var(--card);
 }
 .att .btn { flex: 0 0 auto; }
+.att .btn + .btn { margin-left: 6px; }
+.att-video {
+  display: block;
+  margin-top: 6px;
+  max-width: min(480px, 100%);
+  max-height: 340px;
+  border-radius: 10px;
+  border: 1px solid var(--rule);
+  background: #000;
+}
 .file-meta.bad { color: var(--danger); }
 .att-img {
   display: block;

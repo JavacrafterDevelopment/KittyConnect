@@ -608,7 +608,10 @@ fn main() {
     let html = std::sync::Arc::new(page_html(&initial_theme, sys_theme));
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut webview_builder = WebViewBuilder::new_with_web_context(&mut web_context)
-        .with_custom_protocol("kc".into(), move |_id, req| serve_page(&html, req.uri().path()))
+        .with_custom_protocol("kc".into(), move |_id, req| {
+            let range = req.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
+            serve_page(&html, req.uri().path(), range.as_deref())
+        })
         .with_url("kc://localhost/")
         .with_background_color(theme_bg(resolved_init))
         .with_devtools(cfg!(debug_assertions))
@@ -1027,9 +1030,10 @@ fn page_html(theme: &str, sys_theme: Option<&str>) -> String {
         .replace("/*{{JS}}*/", APP_JS)
 }
 
-/// Answers the page's own requests: the app itself, and inline image previews
-/// of room attachments (already fetched through the tunnel into memory).
-fn serve_page(html: &str, path: &str) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
+/// Answers the page's own requests: the app itself, and the photos and videos
+/// shown in room chat (already fetched through the tunnel into memory).
+/// Videos are played in byte ranges, which macOS's player insists on.
+fn serve_page(html: &str, path: &str, range: Option<&str>) -> wry::http::Response<std::borrow::Cow<'static, [u8]>> {
     use wry::http::Response;
     let reply = |status: u16, mime: &str, body: Vec<u8>| {
         Response::builder()
@@ -1047,19 +1051,77 @@ fn serve_page(html: &str, path: &str) -> wry::http::Response<std::borrow::Cow<'s
     if let ["att", gen, aid] = parts[..] {
         if let (Ok(gen), Ok(aid)) = (gen.parse::<u64>(), aid.parse::<u32>()) {
             if let Some(bytes) = voip::preview(gen, aid) {
-                let mime = match bytes.get(..12) {
-                    Some([0x89, b'P', b'N', b'G', ..]) => "image/png",
-                    Some([0xFF, 0xD8, ..]) => "image/jpeg",
-                    Some([b'G', b'I', b'F', ..]) => "image/gif",
-                    Some([b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P']) => "image/webp",
-                    Some([b'B', b'M', ..]) => "image/bmp",
-                    _ => "application/octet-stream",
+                let mime = media_type(&bytes);
+                let total = bytes.len();
+                let Some((start, end)) = range.and_then(|r| byte_range(r, total)) else {
+                    if range.is_some() {
+                        return Response::builder()
+                            .status(416)
+                            .header("Content-Range", format!("bytes */{total}"))
+                            .body(std::borrow::Cow::Owned(Vec::new()))
+                            .unwrap();
+                    }
+                    return Response::builder()
+                        .status(200)
+                        .header("Content-Type", mime)
+                        .header("Accept-Ranges", "bytes")
+                        .header("Cache-Control", "no-store")
+                        .body(std::borrow::Cow::Owned(bytes.to_vec()))
+                        .unwrap();
                 };
-                return reply(200, mime, bytes.to_vec());
+                return Response::builder()
+                    .status(206)
+                    .header("Content-Type", mime)
+                    .header("Accept-Ranges", "bytes")
+                    .header("Content-Range", format!("bytes {start}-{end}/{total}"))
+                    .header("Cache-Control", "no-store")
+                    .body(std::borrow::Cow::Owned(bytes[start..=end].to_vec()))
+                    .unwrap();
             }
         }
     }
     reply(404, "text/plain", b"not found".to_vec())
+}
+
+/// What a photo or video in chat is, from its first bytes.
+fn media_type(bytes: &[u8]) -> &'static str {
+    match bytes.get(..12) {
+        Some([0x89, b'P', b'N', b'G', ..]) => "image/png",
+        Some([0xFF, 0xD8, ..]) => "image/jpeg",
+        Some([b'G', b'I', b'F', ..]) => "image/gif",
+        Some([b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P']) => "image/webp",
+        Some([b'B', b'M', ..]) => "image/bmp",
+        Some([0, 0, 1, 0, ..]) => "image/x-icon",
+        Some([_, _, _, _, b'f', b't', b'y', b'p', b'a', b'v', b'i', b'f' | b's']) => "image/avif",
+        Some([_, _, _, _, b'f', b't', b'y', b'p', b'q', b't', b' ', b' ']) => "video/quicktime",
+        Some([_, _, _, _, b'f', b't', b'y', b'p', ..]) => "video/mp4",
+        Some([0x1A, 0x45, 0xDF, 0xA3, ..]) => "video/webm",
+        Some([b'O', b'g', b'g', b'S', ..]) => "video/ogg",
+        _ => "application/octet-stream",
+    }
+}
+
+/// The part of a `total`-byte file a `Range: bytes=...` header asks for, as
+/// first and last byte. Open-ended asks get at most 8 MB, so playing a big
+/// video copies it a piece at a time rather than whole.
+fn byte_range(header: &str, total: usize) -> Option<(usize, usize)> {
+    const MOST: usize = 8 * 1024 * 1024;
+    let spec = header.trim().strip_prefix("bytes=")?;
+    // One range only; players don't ask for more.
+    let (a, b) = spec.split(',').next()?.trim().split_once('-')?;
+    if total == 0 {
+        return None;
+    }
+    let (start, end) = if a.is_empty() {
+        // The last n bytes.
+        let n: usize = b.parse().ok()?;
+        (total.saturating_sub(n), total - 1)
+    } else {
+        let start: usize = a.parse().ok()?;
+        let end = if b.is_empty() { (start + MOST - 1).min(total - 1) } else { b.parse::<usize>().ok()?.min(total - 1) };
+        (start, end)
+    };
+    (start <= end && start < total).then_some((start, end))
 }
 
 fn send(webview: &WebView, msg: Value) {
@@ -1566,6 +1628,7 @@ impl App {
                 }
             }
             "voip.download" => self.voip.download(msg["aid"].as_u64().unwrap_or(0) as u32, self.recv.inbox.clone()),
+            "voip.load" => self.voip.load(msg["aid"].as_u64().unwrap_or(0) as u32),
             "voip.reveal" => {
                 if let Some(path) = self.voip.download_path(msg["aid"].as_u64().unwrap_or(0) as u32) {
                     reveal_in_shell(&path);
@@ -1914,6 +1977,23 @@ fn missing_webview2(detail: &str) {
 
 #[cfg(test)]
 mod tests {
+    use super::{byte_range, media_type};
+
+    #[test]
+    fn videos_play_in_byte_ranges() {
+        assert_eq!(byte_range("bytes=0-99", 1000), Some((0, 99)));
+        assert_eq!(byte_range("bytes=900-", 1000), Some((900, 999)));
+        assert_eq!(byte_range("bytes=0-", 20 << 20), Some((0, (8 << 20) - 1)), "open-ended asks get a piece");
+        assert_eq!(byte_range("bytes=-100", 1000), Some((900, 999)));
+        assert_eq!(byte_range("bytes=0-5000", 1000), Some((0, 999)));
+        assert_eq!(byte_range("bytes=1000-", 1000), None);
+        assert_eq!(byte_range("items=0-1", 1000), None);
+        assert_eq!(media_type(b"\0\0\0\x18ftypmp42\0\0"), "video/mp4");
+        assert_eq!(media_type(b"\0\0\0\x14ftypqt  \0\0"), "video/quicktime");
+        assert_eq!(media_type(b"\0\0\0\x1cftypavif\0\0"), "image/avif");
+        assert_eq!(media_type(&[0x1A, 0x45, 0xDF, 0xA3, 0, 0, 0, 0, 0, 0, 0, 0]), "video/webm");
+    }
+
     use super::*;
 
     fn joining(since: Duration, beacon: Option<u16>) -> PortJoin {

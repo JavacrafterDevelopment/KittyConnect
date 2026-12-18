@@ -167,8 +167,9 @@ fn share_thumbs(id: &str, control: &crate::capture::Control, tx: &std::sync::mps
         }
     }
 }
-/// Images up to this size are fetched as soon as they're posted, to show inline.
-const PREVIEW_MAX: u64 = 8 * 1024 * 1024;
+/// Photos up to this size are fetched into memory as soon as they're posted,
+/// to show inline. Bigger photos, and videos, are fetched when clicked.
+const PREVIEW_MAX: u64 = 25 * 1024 * 1024;
 
 /// Inline image previews, by room generation and attachment id. Kept in
 /// memory only, never written to disk, and dropped when the room closes.
@@ -290,6 +291,9 @@ pub struct Voip {
     uploads: Vec<UploadState>,
     downloads: HashMap<u32, DownloadState>,
     previews: HashMap<u32, bool>,
+    /// Photos and videos being fetched into memory because they were clicked
+    /// (to show or play in chat).
+    loads: HashMap<u32, DownloadState>,
     gains: HashMap<u16, f32>,
     /// Voice settings from the gear menu; kept for the whole run.
     audio: Arc<audio::Settings>,
@@ -358,6 +362,7 @@ impl Default for Voip {
             uploads: Vec::new(),
             downloads: HashMap::new(),
             previews: HashMap::new(),
+            loads: HashMap::new(),
             gains: HashMap::new(),
             audio: Arc::default(),
         }
@@ -443,6 +448,7 @@ impl Voip {
         self.uploads.clear();
         self.downloads.clear();
         self.previews.clear();
+        self.loads.clear();
         self.gains.clear();
         self.gen += 1;
     }
@@ -1209,11 +1215,26 @@ impl Voip {
 
     pub fn download(&mut self, aid: u32, dir: std::path::PathBuf) {
         let Some(c) = &self.conn else { return };
-        if self.downloads.get(&aid).is_some_and(|d| d.st == "downloading") {
+        // One fetch of a file at a time.
+        if self.downloads.get(&aid).is_some_and(|d| d.st == "downloading") || self.loads.get(&aid).is_some_and(|d| d.st == "downloading") {
             return;
         }
         self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
         c.fetch(aid, client::Fetch { dir, preview: false });
+    }
+
+    /// Fetches a photo or video into memory (never to disk) to show or play
+    /// it in chat.
+    pub fn load(&mut self, aid: u32) {
+        let Some(c) = &self.conn else { return };
+        if self.previews.get(&aid) == Some(&true)
+            || self.loads.get(&aid).is_some_and(|d| d.st == "downloading")
+            || self.downloads.get(&aid).is_some_and(|d| d.st == "downloading")
+        {
+            return;
+        }
+        self.loads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
+        c.fetch(aid, client::Fetch { dir: std::path::PathBuf::new(), preview: true });
     }
 
     pub fn download_path(&self, aid: u32) -> Option<std::path::PathBuf> {
@@ -1558,7 +1579,8 @@ impl Voip {
                 None
             }
             VoipEvent::Fetching { aid, got, size } => {
-                if let Some(d) = self.downloads.get_mut(&aid) {
+                let load = self.loads.get_mut(&aid).filter(|d| d.st == "downloading");
+                if let Some(d) = load.or_else(|| self.downloads.get_mut(&aid)) {
                     d.got = got;
                     d.size = size;
                 }
@@ -1566,6 +1588,15 @@ impl Voip {
             }
             VoipEvent::Fetched { aid, result, preview } => {
                 if preview {
+                    if let Some(d) = self.loads.get_mut(&aid) {
+                        match &result {
+                            Ok(_) => d.st = "done",
+                            Err(e) => {
+                                d.st = "error";
+                                d.error = e.clone();
+                            }
+                        }
+                    }
                     self.previews.insert(aid, result.is_ok());
                 } else if let Some(d) = self.downloads.get_mut(&aid) {
                     match result {
@@ -1755,6 +1786,9 @@ impl Voip {
                 "tid": u.tid, "name": u.name, "sent": u.sent, "size": u.size, "error": u.error,
             })).collect::<Vec<_>>(),
             "downloads": self.downloads.iter().map(|(aid, d)| (aid.to_string(), json!({
+                "st": d.st, "got": d.got, "size": d.size, "error": d.error,
+            }))).collect::<serde_json::Map<_, _>>(),
+            "loads": self.loads.iter().map(|(aid, d)| (aid.to_string(), json!({
                 "st": d.st, "got": d.got, "size": d.size, "error": d.error,
             }))).collect::<serde_json::Map<_, _>>(),
             "previews": self.previews.iter().filter(|(_, ok)| **ok).map(|(aid, _)| *aid).collect::<Vec<_>>(),
