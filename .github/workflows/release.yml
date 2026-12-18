@@ -154,6 +154,11 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # cpal 0.16 crashed listing audio devices on macOS, only when optimised:
+      # run that in a release build too.
+      - name: Audio devices (release build)
+        run: cargo test --release --locked audio_devices_can_be_listed
+
       - name: Build (Apple Silicon and Intel, universal)
         run: |
           cargo build --release --locked --target aarch64-apple-darwin

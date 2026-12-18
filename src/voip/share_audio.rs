@@ -173,8 +173,8 @@ impl Player {
         let out = Out {
             sa,
             channels: config.channels().max(1) as usize,
-            left: Resampler::new(RATE, config.sample_rate().0),
-            right: Resampler::new(RATE, config.sample_rate().0),
+            left: Resampler::new(RATE, config.sample_rate()),
+            right: Resampler::new(RATE, config.sample_rate()),
             chunk: vec![0.0; 480 * 2],
             ready: VecDeque::new(),
         };
@@ -225,7 +225,7 @@ where
 {
     device
         .build_output_stream(
-            config,
+            config.clone(),
             move |data: &mut [T], _| {
                 let ch = out.channels;
                 for frame in data.chunks_mut(ch) {

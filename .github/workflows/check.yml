@@ -94,6 +94,11 @@ jobs:
       - name: Test
         run: cargo test --locked
 
+      # cpal 0.16 crashed listing audio devices on macOS, only when optimised:
+      # run that in a release build too.
+      - name: Audio devices (release build)
+        run: cargo test --release --locked audio_devices_can_be_listed
+
       # A shared folder mounted with macOS's own WebDAV file system (what
       # Finder uses), then read and written through it.
       - name: Mount test (macOS WebDAV)
