@@ -67,6 +67,8 @@ const VOICE_KEEP: usize = 4;
 /// Attachments are sealed in blocks of this much.
 pub const BLOCK: usize = 64 * 1024;
 const TAG: usize = 16;
+/// One whole block, sealed.
+pub const SEALED_BLOCK: u64 = (BLOCK + TAG) as u64;
 
 fn b64(b: &[u8]) -> String {
     base64::engine::general_purpose::STANDARD.encode(b)
@@ -553,6 +555,13 @@ impl FileOpener {
     /// For a file sealed into `sealed` bytes.
     pub fn new(key: [u8; 32], sealed: u64) -> FileOpener {
         FileOpener { key, idx: 0, buf: Vec::new(), left: sealed }
+    }
+
+    /// For the rest of a file sealed into `sealed` bytes, from block `block`
+    /// on (a download carrying on where it stopped). None if that's past the end.
+    pub fn starting_at(key: [u8; 32], sealed: u64, block: u64) -> Option<FileOpener> {
+        let skip = block.checked_mul(SEALED_BLOCK)?;
+        (skip < sealed).then_some(FileOpener { key, idx: block, buf: Vec::new(), left: sealed - skip })
     }
 
     /// Takes the next piece; returns what it opened (None if it was tampered with).

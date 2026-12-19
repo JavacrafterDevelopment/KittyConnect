@@ -230,8 +230,9 @@ struct Attachment {
 enum Held {
     /// In the host's memory.
     Memory(Arc<Vec<u8>>),
-    /// On the PC of member `owner`, who sent it as upload `tid`.
-    Sender { owner: u16, tid: u32 },
+    /// On the PC of member `owner`, who sent it as upload `tid`. `resume`:
+    /// their Portside can send it from part way (0.21.4+).
+    Sender { owner: u16, tid: u32, resume: bool },
 }
 
 /// A download of a file kept on its sender's PC, under way: the sender
@@ -1089,7 +1090,8 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                 send(reply, wire::json(&json!({ "t": "attach.err", "tid": tid, "error": error })));
                 return;
             }
-            post_attachment(r, me, msg, Held::Sender { owner: id, tid }, name, size);
+            let resume = msg["resume"] == true;
+            post_attachment(r, me, msg, Held::Sender { owner: id, tid, resume }, name, size);
             send(reply, wire::json(&json!({ "t": "attach.ok", "tid": tid })));
         }
         "attach.end" => {
@@ -1111,7 +1113,22 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                 return;
             };
             let (name, size) = (a.name.clone(), a.size);
-            let start = json!({ "t": "attach.start", "aid": aid, "name": name, "size": size });
+            // A download carrying on (0.21.4+): "from" is how many whole
+            // sealed blocks the member already has. Started over if the file
+            // can't be sent from part way (an older sender's Portside).
+            let can_resume = match &a.data {
+                Held::Memory(_) => true,
+                Held::Sender { resume, .. } => *resume,
+            };
+            let mut from = msg["from"].as_u64().unwrap_or(0);
+            let skip = from.checked_mul(super::crypt::SEALED_BLOCK).filter(|s| can_resume && *s < size).unwrap_or(0);
+            if skip == 0 {
+                from = 0;
+            }
+            let mut start = json!({ "t": "attach.start", "aid": aid, "name": name, "size": size });
+            if from > 0 {
+                start["from"] = json!(from);
+            }
             match &a.data {
                 Held::Memory(data) => {
                     let data = data.clone();
@@ -1121,7 +1138,7 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                         if out.send(Out::Frame(wire::json(&start))).is_err() {
                             return;
                         }
-                        for chunk in data.chunks(wire::FILE_CHUNK) {
+                        for chunk in data[skip as usize..].chunks(wire::FILE_CHUNK) {
                             if out.send(Out::Frame(wire::binary(wire::FILE, &aid.to_be_bytes(), chunk))).is_err() {
                                 return;
                             }
@@ -1129,7 +1146,7 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                         let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.done", "aid": aid }))));
                     });
                 }
-                &Held::Sender { owner, tid } => {
+                &Held::Sender { owner, tid, .. } => {
                     // Ask the sender's PC for it; the room passes it on.
                     let Some(sender) = r.members.iter().find(|m| m.id == owner).map(Member::files) else {
                         send(&out, wire::json(&json!({ "t": "attach.missing", "aid": aid, "error": "The sender left, so that file is gone." })));
@@ -1138,8 +1155,12 @@ fn attachment(r: &mut Room, me: usize, msg: &Value, uploads: &mut HashMap<u32, U
                     let rid = r.next_relay;
                     r.next_relay = r.next_relay.wrapping_add(1).max(1);
                     send(&out, wire::json(&start));
-                    r.relays.insert(rid, Relay { aid, owner, to: out, size, got: 0 });
-                    send(&sender, wire::json(&json!({ "t": "attach.pull", "tid": tid, "rid": rid })));
+                    r.relays.insert(rid, Relay { aid, owner, to: out, size: size - skip, got: 0 });
+                    let mut pull = json!({ "t": "attach.pull", "tid": tid, "rid": rid });
+                    if from > 0 {
+                        pull["from"] = json!(from);
+                    }
+                    send(&sender, wire::json(&pull));
                 }
             }
         }

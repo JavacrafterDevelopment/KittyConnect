@@ -927,6 +927,22 @@
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><circle cx="8" cy="8" r="3" stroke="currentColor" stroke-width="1.4"/><path d="M8 1.5v1.6M8 12.9v1.6M1.5 8h1.6M12.9 8h1.6M3.4 3.4l1.1 1.1M11.5 11.5l1.1 1.1M12.6 3.4l-1.1 1.1M4.5 11.5l-1.1 1.1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
                 Appearance
               </button>
+              <button class="set-tab" data-set="voice">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="5.5" y="1.5" width="5" height="8" rx="2.5" stroke="currentColor" stroke-width="1.4"/><path d="M3 7.5a5 5 0 0 0 10 0M8 12.5v2" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                Voice
+              </button>
+              <button class="set-tab" data-set="keybinds">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="4" width="13" height="8" rx="1.6" stroke="currentColor" stroke-width="1.4"/><path d="M4 7h1M7 7h2M11 7h1M5 9.5h6" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                Keybinds
+              </button>
+              <button class="set-tab" data-set="notifications">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M4 11V7a4 4 0 0 1 8 0v4l1.2 1.5H2.8z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M6.5 14h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                Notifications
+              </button>
+              <button class="set-tab" data-set="downloads">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2v8M4.8 7 8 10.2 11.2 7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/><path d="M2.5 12.5v1h11v-1" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
+                Downloads
+              </button>
               <button class="set-tab" data-set="overlay">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="10" rx="1.6" stroke="currentColor" stroke-width="1.4"/><rect x="3.5" y="4.5" width="4" height="3" rx=".6" fill="currentColor"/></svg>
                 Overlay
@@ -976,6 +992,260 @@
                       <span class="theme-card-name">Dark</span>
                       <span class="theme-card-desc">Comfortable dark palette across all tabs and VOIP</span>
                     </button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-voice">
+                <div class="card">
+                  <div class="card-head"><h3>Mic and speakers</h3></div>
+                  <p class="set-desc ov-lead">Yours only, remembered on this PC, and used at once, in a call or not.</p>
+                  <div class="ov-rows">
+                    <div class="share-opts">
+                      <label class="share-opt">
+                        <span class="field-label">Microphone</span>
+                        <select class="input" id="vs-in-dev"><option value="">System default</option></select>
+                      </label>
+                      <label class="share-opt">
+                        <span class="field-label">Speakers or headphones</span>
+                        <select class="input" id="vs-out-dev"><option value="">System default</option></select>
+                      </label>
+                    </div>
+                    <span class="err hide" id="vs-dev-note"></span>
+                    <span class="meta" id="voip-devices"></span>
+                    <div class="set-row">
+                      <span class="set-text">
+                        <span class="set-title">Mic test</span>
+                        <span class="set-desc" id="vs-test-desc">Hear yourself the way others hear you, after noise suppression and the voice gate. Use headphones, or your speakers will feed back.</span>
+                      </span>
+                      <button class="btn small" id="vs-test">Test</button>
+                    </div>
+                    <div class="sens">
+                      <div class="sens-meter" id="vs-meter-wrap">
+                        <span class="sens-level" id="vs-level"></span>
+                        <span class="sens-mark" id="vs-mark"></span>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head"><h3>Input mode</h3></div>
+                  <div class="ov-rows">
+                    <div class="seg" role="radiogroup" aria-label="Input mode">
+                      <button type="button" class="seg-btn" id="vs-mode-voice" role="radio">Voice activity</button>
+                      <button type="button" class="seg-btn" id="vs-mode-ptt" role="radio">Push to talk</button>
+                    </div>
+                    <div id="vs-voice-rows">
+                      <div class="set-row">
+                        <label class="set-text" for="vs-auto">
+                          <span class="set-title">Automatically determine input sensitivity</span>
+                          <span class="set-desc">Sends your voice when it hears speech, and not keyboard or fan noise.</span>
+                        </label>
+                        <input type="checkbox" id="vs-auto" class="switch" checked>
+                      </div>
+                      <div class="sens">
+                        <input type="range" class="ctx-range" id="vs-thresh" min="-100" max="0" step="1" value="-50">
+                        <span class="set-desc" id="vs-sens-desc"></span>
+                      </div>
+                    </div>
+                    <div id="vs-ptt-rows" class="hide">
+                      <div class="set-row">
+                        <span class="set-text">
+                          <span class="set-title">Push-to-talk key</span>
+                          <span class="set-desc" id="vs-ptt-key-desc">Hold it to talk, from any app.</span>
+                        </span>
+                        <span class="rc-keys-set">
+                          <span class="rc-keys" id="vs-ptt-key"></span>
+                          <button class="btn small" id="vs-ptt-set">Change</button>
+                        </span>
+                      </div>
+                      <div class="vs-row">
+                        <div class="ctx-label"><span class="set-title">Release delay</span><span id="vs-ptt-rel-val">150 ms</span></div>
+                        <input type="range" class="ctx-range" id="vs-ptt-rel" min="0" max="1000" step="10" value="150">
+                        <span class="set-desc">Keeps your mic open a moment after you let go, so your last word isn't cut off.</span>
+                      </div>
+                      <div class="set-row">
+                        <label class="set-text" for="vs-ptt-click">
+                          <span class="set-title">Push-to-talk click</span>
+                          <span class="set-desc">A soft tick when your mic opens and closes.</span>
+                        </label>
+                        <input type="checkbox" id="vs-ptt-click" class="switch">
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head"><h3>Voice processing</h3></div>
+                  <div class="ov-rows">
+                    <div class="vs-row">
+                      <div class="ctx-label"><span class="set-title">Input volume</span><span id="vs-in-val">100%</span></div>
+                      <input type="range" class="ctx-range" id="vs-in" min="0" max="400" step="5" value="100">
+                      <span class="set-desc">Turn this up if others say you're quiet or keep cutting out.</span>
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="vs-ns">
+                        <span class="set-title">Noise suppression</span>
+                        <span class="set-desc">Removes background noise like fans, typing and traffic.</span>
+                      </label>
+                      <input type="checkbox" id="vs-ns" class="switch" checked>
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="vs-ec">
+                        <span class="set-title">Echo cancelling</span>
+                        <span class="set-desc">Stops others hearing themselves when you use speakers instead of headphones.</span>
+                      </label>
+                      <input type="checkbox" id="vs-ec" class="switch" checked>
+                    </div>
+                    <div class="vs-row last">
+                      <div class="ctx-label"><span class="set-title">Output volume</span><span id="vs-out-val">100%</span></div>
+                      <input type="range" class="ctx-range" id="vs-out" min="0" max="200" step="5" value="100">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Auto-ducking</h3>
+                    <input type="checkbox" id="vs-duck" class="switch" aria-label="Auto-ducking">
+                  </div>
+                  <p class="set-desc ov-lead">When you watch someone's screen share, its sound gets quieter while anyone in the call is talking, then comes back up half a second after they stop.</p>
+                  <div class="ov-rows" id="vs-duck-rows">
+                    <div class="vs-row">
+                      <div class="ctx-label"><span class="set-title">Stream volume while someone talks</span><span id="vs-duck-to-val">30%</span></div>
+                      <input type="range" class="ctx-range" id="vs-duck-to" min="0" max="80" step="5" value="30">
+                    </div>
+                    <div class="set-row last">
+                      <label class="set-text" for="vs-duck-self">
+                        <span class="set-title">Also when I talk</span>
+                        <span class="set-desc">Lower streams for your own voice too.</span>
+                      </label>
+                      <input type="checkbox" id="vs-duck-self" class="switch">
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head"><h3>Sounds</h3></div>
+                  <div class="ov-rows">
+                    <div class="set-row">
+                      <label class="set-text" for="vs-sounds">
+                        <span class="set-title">Join and leave sounds</span>
+                        <span class="set-desc">A short chime when someone joins or leaves your voice channel, and a ring when someone calls you in.</span>
+                      </label>
+                      <input type="checkbox" id="vs-sounds" class="switch" checked>
+                    </div>
+                    <div class="set-row last">
+                      <label class="set-text" for="vs-mute-sounds">
+                        <span class="set-title">Mute and deafen sounds</span>
+                        <span class="set-desc">A sound when you mute, unmute, deafen or undeafen, by button or keybind, or when the host mutes you.</span>
+                      </label>
+                      <input type="checkbox" id="vs-mute-sounds" class="switch" checked>
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-keybinds">
+                <div class="card">
+                  <div class="card-head"><h3>Keybinds</h3></div>
+                  <p class="set-desc ov-lead">These work from any app, even with a game in front. Use one key or mouse button (middle, 4 or 5), with Ctrl, Shift, Alt or Win if you like.</p>
+                  <div class="ov-safe">
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5 2.5 3.6v4c0 3.3 2.3 5.9 5.5 6.9 3.2-1 5.5-3.6 5.5-6.9v-4z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m5.6 8 1.7 1.7 3.2-3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span><b>Only listening.</b> While a keybind is set, Portside watches for it. Every key still goes to the app in front, nothing is put into any game, and keys typed by remote control never count. Clear them all and nothing is watched.</span>
+                  </div>
+                  <p class="set-desc ov-unsupported hide" id="kb-status"></p>
+                  <div class="actions hide" id="kb-perm-row"><button class="btn small" id="kb-perm">Allow Input Monitoring</button><button class="btn small ghost" id="kb-retry">Check again</button></div>
+                  <span class="err hide" id="kb-err"></span>
+                  <div class="ov-rows" id="kb-rows"></div>
+                  <div class="set-row last">
+                    <span class="set-text">
+                      <span class="set-title">Open overlay</span>
+                      <span class="set-desc">Set in the Overlay tab.</span>
+                    </span>
+                    <button class="btn small ghost" id="kb-overlay">Overlay settings</button>
+                  </div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-notifications">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Desktop notifications</h3>
+                    <input type="checkbox" id="nt-on" class="switch" aria-label="Desktop notifications">
+                  </div>
+                  <p class="set-desc ov-lead">A notification when someone in your room pings you, while Portside is in the background or you're in another channel. Never for your own messages.</p>
+                  <div class="ov-rows" id="nt-rows">
+                    <div class="set-row">
+                      <label class="set-text" for="nt-mention">
+                        <span class="set-title">When someone @mentions me</span>
+                        <span class="set-desc">Your name, or a reply to one of your messages.</span>
+                      </label>
+                      <input type="checkbox" id="nt-mention" class="switch">
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="nt-everyone">
+                        <span class="set-title">@everyone and @here</span>
+                        <span class="set-desc">Messages for the whole room.</span>
+                      </label>
+                      <input type="checkbox" id="nt-everyone" class="switch">
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="nt-dm">
+                        <span class="set-title">Direct messages</span>
+                        <span class="set-desc">Every new DM, since it's always for you.</span>
+                      </label>
+                      <input type="checkbox" id="nt-dm" class="switch">
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="nt-text">
+                        <span class="set-title">Show message text</span>
+                        <span class="set-desc">Off: "Sam mentioned you in #general". On: the message too. Your computer keeps notifications in its notification centre, outside Portside's encryption.</span>
+                      </label>
+                      <input type="checkbox" id="nt-text" class="switch">
+                    </div>
+                    <div class="set-row last">
+                      <label class="set-text" for="nt-sound">
+                        <span class="set-title">Ping sound</span>
+                        <span class="set-desc">A short sound with each one.</span>
+                      </label>
+                      <input type="checkbox" id="nt-sound" class="switch">
+                    </div>
+                  </div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-downloads">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Resume after a drop</h3>
+                    <input type="checkbox" id="dl-resume" class="switch" aria-label="Resume downloads after a drop">
+                  </div>
+                  <p class="set-desc ov-lead">If your connection has a hiccup, a download keeps what it already has and carries on when the connection comes back, for File Share and for files in rooms. It all stays inside the same encrypted tunnel. Every finished File Share download is checked against the sharer's copy.</p>
+                  <div class="ov-rows">
+                    <div class="set-row">
+                      <span class="set-text">
+                        <span class="set-title">Keep trying for</span>
+                        <span class="set-desc">Then it stops and keeps the part, so Download carries on from there.</span>
+                      </span>
+                      <select class="input ov-select" id="dl-retry">
+                        <option value="1">1 minute</option>
+                        <option value="5">5 minutes</option>
+                        <option value="15">15 minutes</option>
+                        <option value="60">1 hour</option>
+                      </select>
+                    </div>
+                    <div class="set-row last">
+                      <span class="set-text">
+                        <span class="set-title">Save to</span>
+                        <span class="set-desc mono" id="dl-inbox"></span>
+                      </span>
+                      <span class="rc-keys-set">
+                        <button class="btn small" id="dl-pick">Change</button>
+                        <button class="btn small ghost" id="dl-open">Open</button>
+                      </span>
+                    </div>
                   </div>
                 </div>
               </div>
@@ -1375,91 +1645,6 @@
         <button class="btn ghost hide" id="ss-web" title="The web view's own screen picker: no sound, no window-only sharing">Use the basic picker</button>
         <button class="btn ghost" id="ss-cancel">Cancel</button>
         <button class="btn primary" id="ss-go">Go live</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- Voice settings, from the gear in the voice panel. Yours only. -->
-  <div class="modal hide" id="vs-modal" role="dialog" aria-labelledby="vs-title">
-    <div class="modal-card">
-      <div class="card-head">
-        <h3 id="vs-title">Voice settings</h3>
-        <button class="iconbtn" id="vs-close" title="Close">
-          <svg width="11" height="11" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>
-        </button>
-      </div>
-
-      <div class="vs-row">
-        <div class="share-opts">
-          <label class="share-opt">
-            <span class="field-label">Input device</span>
-            <select class="input" id="vs-in-dev"><option value="">System default</option></select>
-          </label>
-          <label class="share-opt">
-            <span class="field-label">Output device</span>
-            <select class="input" id="vs-out-dev"><option value="">System default</option></select>
-          </label>
-        </div>
-        <span class="meta" id="voip-devices"></span>
-      </div>
-
-      <div class="vs-row">
-        <div class="ctx-label"><span class="set-title">Input volume</span><span id="vs-in-val">100%</span></div>
-        <input type="range" class="ctx-range" id="vs-in" min="0" max="400" step="5" value="100">
-        <span class="set-desc">Turn this up if others say you're quiet or keep cutting out.</span>
-      </div>
-
-      <div class="vs-row">
-        <div class="set-row">
-          <label class="set-text" for="vs-auto">
-            <span class="set-title">Automatically determine input sensitivity</span>
-            <span class="set-desc">Sends your voice when it hears speech, and not keyboard or fan noise.</span>
-          </label>
-          <input type="checkbox" id="vs-auto" class="switch" checked>
-        </div>
-        <div class="sens">
-          <div class="sens-meter" id="vs-meter-wrap">
-            <span class="sens-level" id="vs-level"></span>
-            <span class="sens-mark" id="vs-mark"></span>
-          </div>
-          <input type="range" class="ctx-range" id="vs-thresh" min="-100" max="0" step="1" value="-50">
-          <span class="set-desc" id="vs-sens-desc"></span>
-        </div>
-      </div>
-
-      <div class="vs-row">
-        <div class="set-row">
-          <label class="set-text" for="vs-ns">
-            <span class="set-title">Noise suppression</span>
-            <span class="set-desc">Removes background noise like fans, typing and traffic.</span>
-          </label>
-          <input type="checkbox" id="vs-ns" class="switch" checked>
-        </div>
-      </div>
-
-      <div class="vs-row">
-        <div class="set-row">
-          <label class="set-text" for="vs-ec">
-            <span class="set-title">Echo cancelling</span>
-            <span class="set-desc">Stops others hearing themselves when you use speakers instead of headphones.</span>
-          </label>
-          <input type="checkbox" id="vs-ec" class="switch" checked>
-        </div>
-      </div>
-
-      <div class="vs-row">
-        <div class="set-row">
-          <label class="set-text" for="vs-sounds">
-            <span class="set-title">Join and leave sounds</span>
-            <span class="set-desc">A short chime when someone joins or leaves your voice channel, and a ring when someone calls you in.</span>
-          </label>
-          <input type="checkbox" id="vs-sounds" class="switch" checked>
-        </div>
-      </div>
-
-      <div class="vs-row last">
-        <div class="ctx-label"><span class="set-title">Output volume</span><span id="vs-out-val">100%</span></div>
-        <input type="range" class="ctx-range" id="vs-out" min="0" max="200" step="5" value="100">
       </div>
     </div>
   </div>

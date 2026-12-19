@@ -65,7 +65,7 @@ impl App {
         let Some(jobs) = &self.recv.jobs else { return };
         let mut n = 0;
         for id in ids {
-            let busy = self.recv.states.get(id).is_some_and(|s| s.st == "queued" || s.st == "downloading");
+            let busy = self.recv.states.get(id).is_some_and(|s| matches!(s.st, "queued" | "downloading" | "retrying" | "checking"));
             if busy {
                 continue;
             }

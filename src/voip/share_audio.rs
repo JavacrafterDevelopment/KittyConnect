@@ -4,7 +4,7 @@
 //! whether or not you're in voice, and goes quiet when you deafen.
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
@@ -43,13 +43,30 @@ pub struct ShareAudio {
     /// Each sharer's volume, 0..2 (1 when not set).
     gains: Mutex<HashMap<u16, f32>>,
     deaf: AtomicBool,
+    /// Auto-ducking: how loud every stream should be (1 = as set), as f32 bits.
+    duck_target: AtomicU32,
+    /// Where the ducking fade is now (only the audio callback moves it).
+    duck_now: Mutex<f32>,
 }
 
 impl Default for ShareAudio {
     fn default() -> Self {
-        ShareAudio { streams: Mutex::default(), gains: Mutex::default(), deaf: AtomicBool::new(false) }
+        ShareAudio {
+            streams: Mutex::default(),
+            gains: Mutex::default(),
+            deaf: AtomicBool::new(false),
+            duck_target: AtomicU32::new(1.0f32.to_bits()),
+            duck_now: Mutex::new(1.0),
+        }
     }
 }
+
+/// The ducking fade: down to the ducked level in about 150 ms, back up in
+/// about 400 ms, so it dips under a voice without pumping.
+const DUCK_DOWN_PER_FRAME: f32 = 1.0 / (0.15 * RATE as f32);
+const DUCK_UP_PER_FRAME: f32 = 1.0 / (0.4 * RATE as f32);
+/// How long after the last voice the stream comes back up.
+pub const DUCK_HOLD: std::time::Duration = std::time::Duration::from_millis(500);
 
 impl ShareAudio {
     pub fn set_gain(&self, from: u16, g: f32) {
@@ -58,6 +75,12 @@ impl ShareAudio {
 
     pub fn set_deaf(&self, deaf: bool) {
         self.deaf.store(deaf, Ordering::Relaxed);
+    }
+
+    /// Auto-ducking: how loud every stream should be now (1 = not ducked).
+    /// The change is faded in the mix.
+    pub fn set_duck(&self, target: f32) {
+        self.duck_target.store(target.clamp(0.0, 1.0).to_bits(), Ordering::Relaxed);
     }
 
     /// Forgets one sharer's sound (no longer watched).
@@ -119,8 +142,18 @@ impl ShareAudio {
                 }
             }
         }
-        for o in out.iter_mut() {
-            *o = o.clamp(-1.0, 1.0);
+        // Ducking, faded per stereo frame.
+        let target = f32::from_bits(self.duck_target.load(Ordering::Relaxed));
+        let mut now = self.duck_now.lock().unwrap();
+        for frame in out.chunks_mut(2) {
+            if *now > target {
+                *now = (*now - DUCK_DOWN_PER_FRAME).max(target);
+            } else if *now < target {
+                *now = (*now + DUCK_UP_PER_FRAME).min(target);
+            }
+            for o in frame {
+                *o = (*o * *now).clamp(-1.0, 1.0);
+            }
         }
     }
 }
@@ -167,8 +200,13 @@ pub struct Player {
 }
 
 impl Player {
-    pub fn start(sa: Arc<ShareAudio>) -> Result<Player, String> {
-        let device = cpal::default_host().default_output_device().ok_or("No speakers found.")?;
+    /// On the speakers picked in voice settings (`output`), or the default ones.
+    pub fn start(sa: Arc<ShareAudio>, output: Option<&str>) -> Result<Player, String> {
+        let host = cpal::default_host();
+        let picked = output.filter(|n| !n.is_empty()).and_then(|n| {
+            host.output_devices().ok()?.find(|d| super::audio::device_name(d).is_ok_and(|x| x.trim() == n))
+        });
+        let device = picked.or_else(|| host.default_output_device()).ok_or("No speakers found.")?;
         let config = device.default_output_config().map_err(|e| e.to_string())?;
         let out = Out {
             sa,

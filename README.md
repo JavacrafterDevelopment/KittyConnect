@@ -126,7 +126,10 @@ each thing.
   Everyone who connects is listed by name, each with **Direct** or **Relay**.
 - *Receive files*: paste the code, press **Connect**, then download what you want.
   Files go to your Downloads folder unless you pick another one (folders keep
-  their layout inside it).
+  their layout inside it). If the connection drops, a download keeps what it
+  has (`name.part`) and carries on from there when it comes back, still
+  through the same encrypted tunnel; once it's all there it's checked
+  against the sharer's SHA-256 (Settings → **Downloads**).
 
 **Port Forward** opens on two choices:
 
@@ -190,6 +193,22 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   noise suppression (RNNoise), and output volume. Voice is 48 kHz Opus at
   64 kbit/s (what Discord uses), with an 80 Hz high-pass and packet-loss
   concealment.
+- **Settings → Voice** remembers your mic and speakers (and goes back to them
+  when they're plugged in again), has a **mic test** that plays your voice
+  back after everything a call does to it, **Voice activity** or **Push to
+  talk** with a release delay, **auto-ducking** (a watched stream's sound
+  dips while anyone talks), and sounds for mute and deafen.
+- **Settings → Keybinds**: push to talk, toggle mute and toggle deafen from
+  any app, on any key or mouse button 3–5 (with modifiers). Portside only
+  listens for them (a low-level hook on Windows, a listen-only event tap on
+  macOS that asks for Input Monitoring), never blocks a key, ignores keys
+  typed by remote control, and watches nothing while no keybind is set.
+- **Settings → Notifications**: a desktop notification when someone
+  @mentions you, replies to you, pings @everyone or sends you a DM, while
+  Portside is in the background or you're in another channel. Rooms are
+  end-to-end encrypted, so your own Portside decides after opening the
+  message; by default the notification says who and where, not what (the OS
+  keeps notifications outside Portside's encryption).
 - When the host ends the room, everyone sees it closed.
 - **End-to-end encrypted**: everything said in a room (chat, files, photos,
   voice, screen video and sound, stream thumbnails and labels) is sealed by
@@ -384,7 +403,9 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   fetched into memory only. Every other file, and any photo or video over
   250 MB, stays on the sender's PC: chat shows only its name and size, and it's
   streamed through the room only when someone clicks **Download** (so the
-  sender has to stay in the room). Downloading to your Downloads folder is the
+  sender has to stay in the room). A download cut off by a dropped
+  connection keeps its part (`name.<id>.kcpart`) and carries on from the last
+  whole block, by itself once you're back in the room. Downloading to your Downloads folder is the
   only time a file is written to disk. Attachments live only as long as the
   room.
 - **Right-click someone** for their volume (0–400%) and **Mute for me**. These

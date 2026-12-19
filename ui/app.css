@@ -2990,7 +2990,7 @@ select.input { padding: 7px 9px; }
 .set-tab:hover { background: var(--card-hover); color: var(--ink); }
 .set-tab.on { background: var(--blue-wash); color: var(--blue); font-weight: 600; }
 .set-pane { display: none; }
-.set-pane.on { display: block; }
+.set-pane.on { display: flex; flex-direction: column; gap: 14px; }
 .ov-lead { margin: 0; font-size: 12.5px; color: var(--ink-soft); }
 .ov-lead b { font-weight: 600; }
 .ov-safe {
@@ -3253,3 +3253,13 @@ select.input { padding: 7px 9px; }
 .rc-keys { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 8px; border-radius: 8px; border: 1px dashed transparent; }
 .rc-keys.recording { border-color: var(--blue); background: var(--blue-wash); }
 .rc-keys-hint { font-size: 12px; color: var(--ink-faint); }
+
+/* Settings → Voice, Keybinds, Notifications, Downloads (0.21.4) */
+#set-voice .share-opts { margin-bottom: 4px; }
+#set-voice .sens { margin-top: 4px; }
+#vs-dev-note { display: block; margin-top: 6px; }
+#voip-devices { display: block; margin-top: 6px; }
+.kb-row .rc-keys:empty::before { content: 'Not set'; font-size: 12px; color: var(--ink-faint); }
+.kb-row.recording .rc-keys { border-color: var(--blue); background: var(--blue-wash); }
+#vs-test.on { background: var(--red, #d33); color: #fff; }
+.ptt-live #voip-me-avatar { box-shadow: 0 0 0 2px var(--green, #3cc47c); }

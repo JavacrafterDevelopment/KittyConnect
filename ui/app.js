@@ -258,7 +258,10 @@ document.querySelectorAll('.chip[data-page]').forEach((chip) => {
 });
 
 let curPage = 'hub';
+// Keybinds as the app last said (see Settings → Keybinds).
+let kb = { labels: {}, config: {}, global: false, supported: false };
 function page(name) {
+  if (name !== 'settings') stopMicTest();
   curPage = name;
   document.querySelectorAll('.chip[data-page]').forEach((c) => c.classList.toggle('on', c.dataset.page === name));
   document.querySelectorAll('.page').forEach((p) => p.classList.toggle('on', p.id === `page-${name}`));
@@ -1297,7 +1300,7 @@ function renderRecv(r) {
   const on = r.st === 'starting' || r.st === 'live';
   pill('recv-pill', 'recv', r.st);
   $('recv-card').classList.toggle('live', r.st === 'live');
-  const downloading = r.files.some((f) => f.st === 'downloading' || f.st === 'queued');
+  const downloading = r.files.some((f) => ['downloading', 'queued', 'retrying', 'checking'].includes(f.st));
   setHtml($('recv-link'), r.st === 'live'
     ? hostHtml(r.hostName, r.link, { label: 'From', who: 'the sharer' }, downloading ? '' : 'data-recv-retry')
     : '');
@@ -1308,6 +1311,7 @@ function renderRecv(r) {
   $('recv-error').textContent = r.error;
   show($('recv-error'), r.st === 'error' && r.error);
   $('recv-inbox').textContent = r.inbox;
+  $('dl-inbox').textContent = r.inbox;
   $('recv-inbox').title = `Open ${r.inbox}`;
 
   let html = '';
@@ -1323,6 +1327,11 @@ function renderRecv(r) {
         meta = `${size(f.done)} of ${size(f.total)} · ${pct(f.done, f.total)}%${f.speed ? ` · ${speed(f.speed)}` : ''}`; btn = '';
         bar = `<div class="bar-wrap"><div class="bar" style="width:${pct(f.done, f.total)}%"></div></div>`;
       }
+      if (f.st === 'retrying') {
+        meta = f.error || 'Connection dropped. Trying again…'; btn = '';
+        bar = `<div class="bar-wrap"><div class="bar" style="width:${pct(f.done, f.total)}%"></div></div>`;
+      }
+      if (f.st === 'checking') { meta = 'Checking it matches the sharer\'s copy…'; btn = ''; }
       if (f.st === 'done') { meta = `Saved · ${size(f.size)}`; cls = 'ok'; btn = `<button class="iconbtn" data-reveal="${f.id}" title="Show in folder">${ICON_FOLDER}</button>`; }
       if (f.st === 'error') { meta = f.error; cls = 'bad'; }
       return `
@@ -2264,7 +2273,10 @@ function renderMembersSidebar(v, speaking) {
 
 function renderDeviceSelects(v) {
   const fill = (sel, list, current) => {
-    const opts = ['<option value="">System default</option>', ...(list || []).map((n) => `<option value="${esc(n)}">${esc(n)}</option>`)].join('');
+    const names = (list || []).slice();
+    const missing = current && names.length && !names.includes(current);
+    const opts = ['<option value="">System default</option>', ...names.map((n) => `<option value="${esc(n)}">${esc(n)}</option>`),
+      ...(missing ? [`<option value="${esc(current)}">${esc(current)} (not connected)</option>`] : [])].join('');
     if (sel.dataset.opts !== opts) {
       sel.innerHTML = opts;
       sel.dataset.opts = opts;
@@ -2275,8 +2287,23 @@ function renderDeviceSelects(v) {
   fill($('vs-out-dev'), v.outputDevices, v.outputDevice);
 }
 
+/* Mute and deafen sounds: whatever changed it (a button, a keybind, the
+   overlay, the host), you hear it. */
+let lastMuteState = null;
+function muteSounds(v) {
+  const now = v.inVoice ? { muted: !!v.muted, deaf: !!v.deaf } : null;
+  if (now && lastMuteState && vs.muteSounds !== false) {
+    if (now.deaf !== lastMuteState.deaf) tones(now.deaf ? SOUND_DEAFEN : SOUND_UNDEAFEN, true);
+    else if (now.muted !== lastMuteState.muted) tones(now.muted ? SOUND_MUTE : SOUND_UNMUTE, true);
+  }
+  lastMuteState = now;
+}
+
 function renderVoip(v) {
   voipState = v;
+  renderVoiceState(v);
+  muteSounds(v);
+  mentionPings(v);
   const inRoom = v.st === 'starting' || v.st === 'live';
   $('page-voip').classList.toggle('in-room', inRoom);
   hide($('voip-lobby'), inRoom);
@@ -3017,8 +3044,7 @@ $('voip-dev-vol').addEventListener('input', () => {
 });
 $('voip-dev-open-vs').addEventListener('click', () => {
   hide($('voip-dev-pop'), true);
-  vsRender();
-  hide($('vs-modal'), false);
+  openVoiceSettings();
 });
 
 /* ---- Search Across Channels ---- */
@@ -3108,6 +3134,14 @@ function tones(notes, always) {
 const SOUND_JOIN = [[587, 0.12], [880, 0.18]];
 const SOUND_LEAVE = [[740, 0.12], [494, 0.2]];
 const SOUND_RING = [[659, 0.16], [880, 0.16], [659, 0.16], [880, 0.3]];
+// Mute and deafen (their own switch), push to talk's tick, and a ping.
+const SOUND_MUTE = [[660, 0.07], [440, 0.12]];
+const SOUND_UNMUTE = [[440, 0.07], [660, 0.12]];
+const SOUND_DEAFEN = [[523, 0.08], [311, 0.16]];
+const SOUND_UNDEAFEN = [[311, 0.08], [523, 0.16]];
+const SOUND_PTT_ON = [[880, 0.035]];
+const SOUND_PTT_OFF = [[660, 0.035]];
+const SOUND_PING = [[988, 0.08], [1319, 0.16]];
 // Someone asks to control your computer: played even with sounds off.
 const SOUND_REMOTE = [[523, 0.14], [784, 0.14], [1047, 0.26], [784, 0.14], [1047, 0.32]];
 
@@ -3181,7 +3215,11 @@ function voipLive(msg) {
 /* ------------------------------------------------------- voice settings */
 
 /* Yours only, remembered on this PC, and applied at once (in a call or not). */
-const VS_DEFAULT = { inputGain: 1, autoSensitivity: true, thresholdDb: -50, noiseSuppression: true, echoCancellation: true, outputGain: 1, sounds: true };
+const VS_DEFAULT = {
+  inputGain: 1, autoSensitivity: true, thresholdDb: -50, noiseSuppression: true, echoCancellation: true, outputGain: 1, sounds: true,
+  // 0.21.4: push to talk, auto-ducking, mute and deafen sounds.
+  pushToTalk: false, pttRelease: 150, pttClick: false, duck: true, duckTo: 0.3, duckSelf: false, muteSounds: true,
+};
 let vs = { ...VS_DEFAULT };
 try { vs = { ...VS_DEFAULT, ...JSON.parse(localStorage.getItem('kc-audio') || '{}') }; } catch (_) { /* defaults */ }
 
@@ -3201,6 +3239,28 @@ function vsRender() {
   $('vs-sens-desc').textContent = vs.autoSensitivity
     ? 'Automatic. Turn it off to set the level yourself.'
     : `Sends when your mic is above ${vs.thresholdDb} dB. Drag left if you cut out, right if noise gets through.`;
+  const ptt = !!vs.pushToTalk;
+  $('vs-mode-voice').classList.toggle('on', !ptt);
+  $('vs-mode-ptt').classList.toggle('on', ptt);
+  $('vs-mode-voice').setAttribute('aria-checked', String(!ptt));
+  $('vs-mode-ptt').setAttribute('aria-checked', String(ptt));
+  hide($('vs-voice-rows'), ptt);
+  hide($('vs-ptt-rows'), !ptt);
+  if (ptt) $('vs-mark').classList.add('hide');
+  $('vs-ptt-rel').value = vs.pttRelease;
+  $('vs-ptt-rel-val').textContent = `${vs.pttRelease} ms`;
+  $('vs-ptt-click').checked = !!vs.pttClick;
+  const pttLabel = kb.labels && kb.labels.ptt;
+  $('vs-ptt-key').innerHTML = pttLabel ? keysHtml(pttLabel) : '<span class="rc-keys-hint">Not set yet</span>';
+  $('vs-ptt-key-desc').textContent = pttLabel
+    ? (kb.global ? 'Hold it to talk, from any app.' : 'Hold it to talk while Portside is in front (see Keybinds).')
+    : 'Pick a key or mouse button to hold while you talk.';
+  $('vs-duck').checked = vs.duck !== false;
+  $('vs-duck-to').value = Math.round((vs.duckTo ?? 0.3) * 100);
+  $('vs-duck-to-val').textContent = `${Math.round((vs.duckTo ?? 0.3) * 100)}%`;
+  $('vs-duck-self').checked = !!vs.duckSelf;
+  document.querySelectorAll('#vs-duck-rows input').forEach((i) => { i.disabled = vs.duck === false; });
+  $('vs-mute-sounds').checked = vs.muteSounds !== false;
 }
 
 function vsSave() {
@@ -3218,10 +3278,44 @@ $('vs-sounds').addEventListener('change', () => { vs.sounds = $('vs-sounds').che
 $('vs-thresh').addEventListener('input', () => { vs.thresholdDb = Number($('vs-thresh').value); vsSave(); });
 $('vs-in-dev').addEventListener('change', () => post({ cmd: 'voip.setDevices', input: $('vs-in-dev').value }));
 $('vs-out-dev').addEventListener('change', () => post({ cmd: 'voip.setDevices', output: $('vs-out-dev').value }));
-$('vs-open').addEventListener('click', () => { post({ cmd: 'voip.devices' }); vsRender(); hide($('vs-modal'), false); });
-$('vs-close').addEventListener('click', () => hide($('vs-modal'), true));
-$('vs-modal').addEventListener('mousedown', (e) => { if (e.target === $('vs-modal')) hide($('vs-modal'), true); });
-window.addEventListener('keydown', (e) => { if (e.key === 'Escape') hide($('vs-modal'), true); });
+$('vs-open').addEventListener('click', () => openVoiceSettings());
+// The gear in a call opens Settings → Voice (the same settings, in one place).
+function openVoiceSettings() {
+  post({ cmd: 'voip.devices' });
+  vsRender();
+  page('settings');
+  setTab('voice');
+}
+$('vs-mode-voice').addEventListener('click', () => { vs.pushToTalk = false; vsSave(); });
+$('vs-mode-ptt').addEventListener('click', () => { vs.pushToTalk = true; vsSave(); });
+$('vs-ptt-rel').addEventListener('input', () => { vs.pttRelease = Number($('vs-ptt-rel').value); vsSave(); });
+$('vs-ptt-click').addEventListener('change', () => { vs.pttClick = $('vs-ptt-click').checked; vsSave(); if (vs.pttClick) tones(SOUND_PTT_ON, true); });
+$('vs-ptt-set').addEventListener('click', () => { setTab('keybinds'); startKbRecord('ptt'); });
+$('vs-duck').addEventListener('change', () => { vs.duck = $('vs-duck').checked; vsSave(); });
+$('vs-duck-to').addEventListener('input', () => { vs.duckTo = Number($('vs-duck-to').value) / 100; vsSave(); });
+$('vs-duck-self').addEventListener('change', () => { vs.duckSelf = $('vs-duck-self').checked; vsSave(); });
+$('vs-mute-sounds').addEventListener('change', () => { vs.muteSounds = $('vs-mute-sounds').checked; vsSave(); if (vs.muteSounds) tones(SOUND_MUTE, true); });
+// The mic test: on until pressed again, or until you leave this tab.
+$('vs-test').addEventListener('click', () => post({ cmd: 'voip.micTest', on: !(voipState && voipState.micTest) }));
+
+/* What the voice settings show about the call engine: devices, the mic test. */
+function renderVoiceState(v) {
+  renderDeviceSelects(v);
+  $('voip-devices').textContent = v.devices || '';
+  const gone = v.missingDevices || [];
+  $('vs-dev-note').textContent = gone.length ? `${gone.join(' and ')} ${gone.length === 1 ? "isn't" : "aren't"} connected, so the system default is used. Portside switches back when ${gone.length === 1 ? "it's" : "they're"} plugged in.` : '';
+  show($('vs-dev-note'), gone.length);
+  const testing = !!v.micTest;
+  $('vs-test').textContent = testing ? 'Stop test' : 'Test';
+  $('vs-test').classList.toggle('on', testing);
+  $('vs-test').disabled = !!v.inVoice;
+  $('vs-test-desc').textContent = v.inVoice
+    ? "You're in a call: the people in it can tell you how you sound."
+    : testing
+      ? (vs.pushToTalk ? 'Hold your push-to-talk key and talk.' : 'Talk, and you should hear yourself.')
+      : 'Hear yourself the way others hear you, after noise suppression and the voice gate. Use headphones, or your speakers will feed back.';
+  document.documentElement.classList.toggle('ptt-live', !!(v.pushToTalk && v.pttHeld && v.inVoice));
+}
 
 /* The mic level (dBFS, -100..0) on both meters. Green while you're being sent. */
 function showLevel(db, talking) {
@@ -4607,6 +4701,26 @@ window.onHost = (msg) => {
     case 'voipLive':
       voipLive(msg);
       break;
+    case 'keybinds':
+      kb = msg;
+      renderKeybinds();
+      break;
+    // A keybind from any app: the same as clicking the button.
+    case 'keybind':
+      if (msg.action === 'mute') toggleMute();
+      if (msg.action === 'deafen') toggleDeaf();
+      break;
+    case 'ptt':
+      pttTick(!!msg.held);
+      if (voipState) { voipState.pttHeld = !!msg.held; renderVoiceState(voipState); }
+      break;
+    case 'notifyOpen':
+      openNotified(msg.tag);
+      break;
+    case 'downloads':
+      dl = msg;
+      renderDownloads();
+      break;
     case 'voipTyping':
       onVoipTyping(msg);
       break;
@@ -4699,7 +4813,13 @@ document.addEventListener('contextmenu', (e) => { if (!e.target.closest('input, 
    checked in a browser. Never runs inside the app. */
 /* --------------------------------------------------------------- settings */
 
+function stopMicTest() {
+  if (voipState && voipState.micTest) post({ cmd: 'voip.micTest', on: false });
+}
 function setTab(name) {
+  if (name !== 'voice') stopMicTest();
+  if (name === 'voice') post({ cmd: 'voip.devices' });
+  if (kbRec && name !== 'keybinds') stopKbRecord(false);
   document.querySelectorAll('.set-tab').forEach((x) => x.classList.toggle('on', x.dataset.set === name));
   document.querySelectorAll('.set-pane').forEach((p) => p.classList.toggle('on', p.id === `set-${name}`));
 }
@@ -5149,6 +5269,245 @@ $('rc-reset').addEventListener('click', () => post({ cmd: 'remote.config', confi
 $('rc-allow').addEventListener('change', () => post({ cmd: 'remote.config', config: { allow: $('rc-allow').checked } }));
 $('rc-disk').addEventListener('change', () => post({ cmd: 'remote.config', config: { swapOnDisk: $('rc-disk').checked } }));
 renderRemoteSettings();
+
+
+// ---- Settings: keybinds (push to talk, toggle mute, toggle deafen)
+const KB_ROWS = [
+  ['ptt', 'Push to talk', 'Hold to talk. Switch on Push to talk in Voice to use it.'],
+  ['mute', 'Toggle mute', 'Mute or unmute yourself.'],
+  ['deafen', 'Toggle deafen', "Stop hearing the call (and mute), or come back."],
+];
+const MOUSE_OF = { 1: 'Mouse3', 3: 'Mouse4', 4: 'Mouse5' };
+const MOUSE_LABEL = { Mouse3: 'Middle mouse', Mouse4: 'Mouse 4', Mouse5: 'Mouse 5' };
+let kbRec = null; // { which, held: Set, best: [] } while recording a keybind
+
+function kbLabel(keys) {
+  return (keys || []).map((k) => MOUSE_LABEL[k] || keyName(k)).join(' + ');
+}
+function renderKeybinds() {
+  setHtml($('kb-rows'), KB_ROWS.map(([which, title, desc]) => {
+    const rec = kbRec && kbRec.which === which;
+    const label = rec ? (kbRec.best.length ? kbLabel(kbRec.best) : '') : (kb.labels || {})[which];
+    const set = !!(kb.config && (kb.config[which] || []).length);
+    return `
+      <div class="set-row kb-row${rec ? ' recording' : ''}">
+        <span class="set-text">
+          <span class="set-title">${title}</span>
+          <span class="set-desc">${desc}</span>
+        </span>
+        <span class="rc-keys-set">
+          <span class="rc-keys">${rec && !label ? '<span class="rc-keys-hint">Press a key or mouse button</span>' : (label ? keysHtml(label) : '')}</span>
+          <button class="btn small${rec ? ' primary' : ''}" data-kb-set="${which}">${rec ? 'Cancel' : (set ? 'Change' : 'Set')}</button>
+          ${set && !rec ? `<button class="btn small ghost" data-kb-clear="${which}">Clear</button>` : ''}
+        </span>
+      </div>`;
+  }).join(''));
+  const anySet = KB_ROWS.some(([w]) => kb.config && (kb.config[w] || []).length);
+  let status = '';
+  if (!kb.supported) status = 'On this computer, keybinds work while Portside is in front.';
+  else if (anySet && !kb.global) status = kb.error || 'Keybinds work while Portside is in front for now.';
+  $('kb-status').textContent = status;
+  show($('kb-status'), status);
+  show($('kb-perm-row'), !!kb.needsPermission);
+  const err = kb.global || !anySet ? kb.error : '';
+  $('kb-err').textContent = err && err !== status ? err : '';
+  show($('kb-err'), err && err !== status);
+  vsRender();
+}
+function startKbRecord(which) {
+  kbRec = { which, held: new Set(), best: [] };
+  renderKeybinds();
+}
+function stopKbRecord(save) {
+  if (!kbRec) return;
+  const { which, best } = kbRec;
+  kbRec = null;
+  if (save && best.length) post({ cmd: 'keys.set', which, keys: best });
+  renderKeybinds();
+}
+$('kb-rows').addEventListener('click', (e) => {
+  const set = e.target.closest('[data-kb-set]');
+  if (set) {
+    if (kbRec && kbRec.which === set.dataset.kbSet) return stopKbRecord(false);
+    return startKbRecord(set.dataset.kbSet);
+  }
+  const clear = e.target.closest('[data-kb-clear]');
+  if (clear) post({ cmd: 'keys.set', which: clear.dataset.kbClear, keys: [] });
+});
+$('kb-perm').addEventListener('click', () => post({ cmd: 'keys.permission' }));
+$('kb-retry').addEventListener('click', () => post({ cmd: 'keys.retry' }));
+$('kb-overlay').addEventListener('click', () => setTab('overlay'));
+function kbKey(e) {
+  if (!kbRec) return false;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  return true;
+}
+window.addEventListener('keydown', (e) => {
+  if (!kbKey(e)) return;
+  if (e.code === 'Escape' && !kbRec.held.size) return stopKbRecord(false);
+  kbRec.held.add(MOD_OF[e.code] || e.code);
+  const now = comboKeys(kbRec.held);
+  if (now.length > kbRec.best.length) kbRec.best = now.slice(0, 4);
+  renderKeybinds();
+}, true);
+window.addEventListener('keyup', (e) => {
+  if (!kbKey(e)) return;
+  kbRec.held.delete(MOD_OF[e.code] || e.code);
+  if (!kbRec.held.size) stopKbRecord(true);
+}, true);
+window.addEventListener('mousedown', (e) => {
+  if (!kbRec || !MOUSE_OF[e.button]) return;
+  e.preventDefault();
+  const mods = comboKeys(kbRec.held).filter((k) => MOD_ORDER.includes(k));
+  kbRec.best = mods.concat(MOUSE_OF[e.button]);
+  stopKbRecord(true);
+}, true);
+// Side buttons would go back a page in some views: not while recording.
+window.addEventListener('mouseup', (e) => { if (MOUSE_OF[e.button] && e.button > 2) e.preventDefault(); }, true);
+
+/* While Portside can't watch keys system-wide, keybinds still work with
+   its window in front (not while typing in a box, except push to talk with
+   a mouse button). */
+function kbMatch(keys, held) {
+  return keys && keys.length && keys.every((k) => held.has(k));
+}
+const kbHeld = new Set();
+let kbTalking = false;
+function kbLocal(code, down, inField) {
+  if (kb.global || kbRec) return;
+  const name = MOD_OF[code] || code;
+  const c = kb.config || {};
+  if (down) {
+    if (kbHeld.has(name)) return;
+    kbHeld.add(name);
+    if (!inField) {
+      if (kbMatch(c.mute, kbHeld) && c.mute.includes(name)) toggleMute();
+      if (kbMatch(c.deafen, kbHeld) && c.deafen.includes(name)) toggleDeaf();
+    }
+    if (!kbTalking && kbMatch(c.ptt, kbHeld) && (!inField || name.startsWith('Mouse'))) {
+      kbTalking = true;
+      post({ cmd: 'voip.ptt', held: true });
+      pttTick(true);
+    }
+  } else {
+    kbHeld.delete(name);
+    if (kbTalking && !kbMatch(c.ptt, kbHeld)) {
+      kbTalking = false;
+      post({ cmd: 'voip.ptt', held: false });
+      pttTick(false);
+    }
+  }
+}
+const isField = (t) => !!(t && t.closest && t.closest('input, textarea, select, [contenteditable="true"]'));
+window.addEventListener('keydown', (e) => kbLocal(e.code, true, isField(e.target)));
+window.addEventListener('keyup', (e) => kbLocal(e.code, false, isField(e.target)));
+window.addEventListener('mousedown', (e) => { if (MOUSE_OF[e.button]) kbLocal(MOUSE_OF[e.button], true, false); });
+window.addEventListener('mouseup', (e) => { if (MOUSE_OF[e.button]) kbLocal(MOUSE_OF[e.button], false, false); });
+window.addEventListener('blur', () => {
+  kbHeld.clear();
+  if (kbTalking) { kbTalking = false; post({ cmd: 'voip.ptt', held: false }); }
+});
+function pttTick(on) {
+  if (vs.pushToTalk && vs.pttClick && voipState && voipState.inVoice) tones(on ? SOUND_PTT_ON : SOUND_PTT_OFF, true);
+}
+renderKeybinds();
+
+// ---- Settings: notifications for mentions and DMs
+const NT_DEFAULT = { on: true, mention: true, everyone: true, dm: true, text: false, sound: true };
+let nt = { ...NT_DEFAULT };
+try { nt = { ...NT_DEFAULT, ...JSON.parse(localStorage.getItem('kc-notify') || '{}') }; } catch (_) { /* defaults */ }
+function ntRender() {
+  $('nt-on').checked = nt.on;
+  for (const k of ['mention', 'everyone', 'dm', 'text', 'sound']) {
+    $(`nt-${k}`).checked = !!nt[k];
+    $(`nt-${k}`).disabled = !nt.on;
+  }
+}
+function ntSave() {
+  try { localStorage.setItem('kc-notify', JSON.stringify(nt)); } catch (_) { /* no storage */ }
+  ntRender();
+}
+for (const k of ['on', 'mention', 'everyone', 'dm', 'text', 'sound']) {
+  $(`nt-${k}`).addEventListener('change', () => { nt[k] = $(`nt-${k}`).checked; ntSave(); if (k === 'sound' && nt.sound) tones(SOUND_PING, true); });
+}
+ntRender();
+
+/* New messages that ping you: your name, @everyone or @here, a reply to
+   you, or a DM. Only messages that arrive while you're in the room (not
+   history loading in), never your own. */
+let pingGen = null;
+const pingSeen = new Map(); // conversation → highest message id looked at
+const pingLast = new Map(); // conversation → when it last pinged
+function mentionsMe(text, myName) {
+  if (!text || !myName) return false;
+  const n = myName.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return new RegExp(`@${n}(?=$|[^\\p{L}\\p{N}_])`, 'iu').test(text);
+}
+function mentionPings(v) {
+  if (v.st !== 'live' || !v.chat) { pingGen = null; return; }
+  const fresh = pingGen !== v.gen;
+  if (fresh) { pingGen = v.gen; pingSeen.clear(); }
+  const me = (v.members || []).find((m) => m.id === v.me);
+  const myName = (me && me.name) || v.name || '';
+  const byId = new Map(v.chat.map((m) => [m.id, m]));
+  for (const m of v.chat) {
+    const conv = convOf(m);
+    const seen = pingSeen.get(conv);
+    if (!m.id || (seen != null && m.id <= seen)) continue;
+    pingSeen.set(conv, Math.max(seen || 0, m.id));
+    // (Older than a minute: history coming in, not something new.)
+    const old = m.ts && m.ts < Date.now() / 1000 - 60;
+    if (fresh || (seen == null && !pingStarted.has(v.gen)) || old || m.system || m.from === v.me || m.hist || !nt.on) continue;
+    const reply = m.replyTo && byId.get(m.replyTo);
+    let why = null;
+    if (m.dm != null) why = nt.dm ? 'dm' : null;
+    else if (nt.mention && (mentionsMe(m.text, myName) || (reply && reply.from === v.me))) why = 'mention';
+    else if (nt.everyone && /@(everyone|here)(?=$|[^\p{L}\p{N}_])/iu.test(m.text || '')) why = 'everyone';
+    if (!why) continue;
+    const now = Date.now();
+    if (now - (pingLast.get(conv) || 0) < 4000) continue;
+    pingLast.set(conv, now);
+    notifyFor(v, m, conv, why);
+  }
+  pingStarted.add(v.gen);
+}
+const pingStarted = new Set();
+function notifyFor(v, m, conv, why) {
+  const author = ((v.members || []).find((x) => x.id === m.from) || {}).name || m.name || 'Someone';
+  const ch = conv > 0 ? (textChannels(v).find((c) => c.id === conv) || {}).name || 'general' : null;
+  const where = ch ? `#${ch}` : 'a direct message';
+  const room = v.room || 'your room';
+  const viewing = curPage === 'voip' && voipCenterView === 'chat' && activeTextChannel === conv;
+  let title, body;
+  if (nt.text) {
+    title = ch ? `${author} in #${ch}` : author;
+    body = (m.text || (m.file ? `Sent ${m.file.name || 'a file'}` : '')).trim() || 'New message';
+  } else {
+    title = room;
+    body = why === 'dm' ? `${author} sent you a direct message` : why === 'everyone' ? `${author} pinged everyone in ${where}` : `${author} mentioned you in ${where}`;
+  }
+  post({ cmd: 'notify', title, body, tag: `${v.gen}:${conv}`, viewing });
+  if (nt.sound && !(viewing && document.hasFocus())) tones(SOUND_PING, true);
+}
+function openNotified(tag) {
+  const [gen, conv] = String(tag || '').split(':').map(Number);
+  page('voip');
+  if (voipState && voipState.gen === gen && conv) selectTextChannel(conv);
+}
+
+// ---- Settings: downloads
+let dl = { resume: true, retryMins: 15 };
+function renderDownloads() {
+  $('dl-resume').checked = dl.resume !== false;
+  $('dl-retry').value = String(dl.retryMins || 15);
+  $('dl-retry').disabled = dl.resume === false;
+}
+$('dl-resume').addEventListener('change', () => post({ cmd: 'downloads.config', config: { resume: $('dl-resume').checked } }));
+$('dl-retry').addEventListener('change', () => post({ cmd: 'downloads.config', config: { retryMins: Number($('dl-retry').value) } }));
+$('dl-pick').addEventListener('click', () => post({ cmd: 'recv.pickInbox' }));
+$('dl-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
+renderDownloads();
 
 var demoState = null;
 var demoNextMsgId = 20;
