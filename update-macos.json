@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.4",
-      "published": "2026-12-19T09:18:10Z",
-      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
+      "version": "0.21.5",
+      "published": "2026-12-19T10:40:28Z",
+      "notes": "## What's Changed\n* v0.21.5: mute/deafen keybinds fixed, encrypted profile pictures by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/30\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.4...v0.21.5",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.5",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-macos.zip",
-        "size": 18588498,
-        "sha256": "66a1b695c7a14f3c770c4b730c108c425e46be57bb8d95e3e54b425017d322d4"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.5/KittyConnect-macos.zip",
+        "size": 18600819,
+        "sha256": "8aa842d728d754847d55ad504f3510648a6b7e3452f3d80fbc999d1033234e7b"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "9413834b146cce70c8136bda06e1a056d9780e4ebddfc98fccfd8c5387942449"
+          "sha256": "20fd2fbec11962257bb22e434c6eabfd7e7452ddcc1f459d83e734f1d928b80e"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "6ecfbc5e89dcc4ad3ac118357a19bb266a7ac3ab671d3264e1d46823d8c45769"
+          "sha256": "5e6e950623f9bcd116aef81687b41afd44e711dd7a2fe2e5f57b4d00d51f8ccd"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11856720,
-          "sha256": "ecf659f0b9d6513256fd607cee8d9117362a45ce622f8ca0ae72c4baf05967a5"
+          "size": 11889712,
+          "sha256": "ac4989d704321ae48d4c8570fd20817ef52670ec3f466fe81e96cb25a2e0e114"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "c153fb842f0ee3e93e43747b0a7f3aff13601f83a4018df2f15f78b6019695e6"
+          "sha256": "e63887da0fa3ee71d87dff677ff8c934b26df50c8a9e9867596bc8102b0a3f82"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.21.4",
-      "published": "2026-12-19T09:18:10Z",
-      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
+      "version": "0.21.5",
+      "published": "2026-12-19T10:40:28Z",
+      "notes": "## What's Changed\n* v0.21.5: mute/deafen keybinds fixed, encrypted profile pictures by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/30\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.4...v0.21.5",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.5",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-macos.zip",
-        "size": 18588498,
-        "sha256": "66a1b695c7a14f3c770c4b730c108c425e46be57bb8d95e3e54b425017d322d4"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.5/KittyConnect-macos.zip",
+        "size": 18600819,
+        "sha256": "8aa842d728d754847d55ad504f3510648a6b7e3452f3d80fbc999d1033234e7b"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "9413834b146cce70c8136bda06e1a056d9780e4ebddfc98fccfd8c5387942449"
+          "sha256": "20fd2fbec11962257bb22e434c6eabfd7e7452ddcc1f459d83e734f1d928b80e"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "6ecfbc5e89dcc4ad3ac118357a19bb266a7ac3ab671d3264e1d46823d8c45769"
+          "sha256": "5e6e950623f9bcd116aef81687b41afd44e711dd7a2fe2e5f57b4d00d51f8ccd"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11856720,
-          "sha256": "ecf659f0b9d6513256fd607cee8d9117362a45ce622f8ca0ae72c4baf05967a5"
+          "size": 11889712,
+          "sha256": "ac4989d704321ae48d4c8570fd20817ef52670ec3f466fe81e96cb25a2e0e114"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "c153fb842f0ee3e93e43747b0a7f3aff13601f83a4018df2f15f78b6019695e6"
+          "sha256": "e63887da0fa3ee71d87dff677ff8c934b26df50c8a9e9867596bc8102b0a3f82"
         },
         {
           "path": "Start KittyConnect.command",
