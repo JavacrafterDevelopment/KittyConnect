@@ -98,6 +98,9 @@ pub struct Hub {
     pub(super) failover: Option<(String, Vec<Entry>)>,
     /// Scan a hub again soon (we handed ours over, so someone else has it now).
     pub(super) rescan: Option<(String, Instant)>,
+    /// When a notice that stops being true goes ("X has it open now":
+    /// until X closes it too).
+    pub(super) notice_until: Option<(Instant, String)>,
     /// While we host a saved hub: when we next look for another open copy of
     /// it, and how many looks so far.
     pub(super) watch: Option<(Instant, u32)>,
@@ -166,6 +169,7 @@ impl Default for Hub {
             lost_since: None,
             failover: None,
             rescan: None,
+            notice_until: None,
             watch: None,
             last_look: None,
             scan_no: 0,
@@ -608,6 +612,7 @@ impl Hub {
         self.notice.clear();
         let Some(name) = handed else { return false };
         self.notice = format!("{name} has it open now, with everyone who was in it. Scan finds it.");
+        self.notice_until = Some((Instant::now() + SCAN_KEEP, self.notice.clone()));
         // A moment for them to open it, then look for it.
         self.rescan = Some((id, Instant::now() + Duration::from_secs(6)));
         true

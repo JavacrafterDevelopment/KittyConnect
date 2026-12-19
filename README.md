@@ -344,14 +344,18 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
     random 4-digit code. The person sharing hears a sound and gets a box
     asking for it (also in Portside's window): read it out, they type it, and
     your mouse and keyboard over their picture now move, click, scroll and
-    type on their computer. Their screen's edges glow blue (at 60%, so they
-    still see everything) with "*you* are controlling your computer · Press
+    type on their computer. Clicks and keys go the moment you press them.
+    Their screen's edges glow blue (at 60%, so they still see everything; a
+    still glow in thin strips along the edges, so it never sits over what
+    they click and doesn't slow the computer) with "*you* are controlling your computer · Press
     Ctrl + C to stop" and a Stop button; you see none of that, as it's
     Portside's own window and those are left out of shares. It ends when
     they press the stop keys on their own keyboard (Ctrl + C unless changed
     in **Settings → Remote control**: any one to four keys, such as
     Ctrl + Shift + Y), click Stop, stop sharing, either of you leaves, or
-    nothing is heard from you for 5 seconds. Keys Portside types for you
+    nothing is heard from you for 5 seconds. The stop keys work on the
+    first press: clicks and keys stop going in that instant, even if the
+    computer is busy. Keys Portside types for you
     never count as the stop keys, so your own Ctrl + C is just a copy.
     Safety: nothing starts without the code being typed on their side (the
     request carries only a salted hash of it; 3 wrong tries or 60 seconds

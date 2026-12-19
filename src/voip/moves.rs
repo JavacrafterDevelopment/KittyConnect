@@ -204,7 +204,33 @@ impl Voip {
             stop,
             opened,
             voice,
+            done: (total == 0).then(Instant::now),
         });
+    }
+
+    /// An Open that found copies looks at everyone's address again, keeping
+    /// what it shows until each answers: a copy that has closed goes, and if
+    /// none is left ours opens, as Open does when nobody has it open.
+    fn recheck_open(&mut self) {
+        let Some(proxy) = self.proxy.clone() else { return };
+        let Some(hub) = self.mv.find.as_ref().map(|f| f.room.hub.clone()) else { return };
+        let targets: Vec<RoomAddr> = self.hist.hub_ctx(&hub).map(|c| c.rooms.clone()).unwrap_or_default();
+        self.mv.find_no += 1;
+        let no = self.mv.find_no;
+        let Some(f) = self.mv.find.as_mut() else { return };
+        if targets.is_empty() {
+            f.done = Some(Instant::now());
+            return;
+        }
+        f.stop.stop();
+        let stop = Arc::new(crate::hub::Stop::default());
+        f.no = no;
+        f.stop = stop.clone();
+        f.total = targets.len();
+        f.checked = 0;
+        f.left = targets.len();
+        f.done = None;
+        find::look(targets, no, stop, &proxy);
     }
 
     /// Cancel on the page: stop looking (our copy is locked again).
@@ -293,7 +319,14 @@ impl Voip {
         let f = self.mv.find.as_mut().filter(|f| f.no == no)?;
         f.checked += 1;
         f.left = f.left.saturating_sub(1);
+        if f.left == 0 {
+            f.done = Some(Instant::now());
+        }
         let hit = r.ok().filter(|p| p.room == f.room.id && p.hub == f.room.hub);
+        // Nobody has it open at this address (any more): it isn't listed.
+        if hit.is_none() && f.why == Why::Open {
+            f.hits.retain(|h| h.from_hub || h.code != addr.code);
+        }
         match (f.why, hit) {
             (Why::Open, Some(p)) => {
                 let host = if p.host.is_empty() { addr.name.clone() } else { p.host.clone() };
@@ -359,13 +392,28 @@ impl Voip {
 
     /// Hub offers for our active saved room (during Open, Follow, or Watch).
     pub fn on_hub_room_offers(&mut self, hub_id: &str, offers: &[(String, String)]) -> bool {
+        // Open: a copy the hub listed that it doesn't list any more has
+        // closed (unless a look at its address found it open itself).
+        let mut dropped = false;
+        if let Some(f) = self.mv.find.as_mut().filter(|f| f.room.hub == hub_id && f.why == Why::Open) {
+            let before = f.hits.len();
+            f.hits.retain(|h| !h.from_hub || offers.iter().any(|(_, c)| *c == h.code));
+            dropped = f.hits.len() != before;
+            if dropped && f.hits.is_empty() && f.left == 0 {
+                if let Some(mut f) = self.mv.find.take() {
+                    let (room, opened) = (f.room.clone(), f.opened.take());
+                    self.host_saved_now(room, opened);
+                    return true;
+                }
+            }
+        }
         if offers.is_empty() {
-            return false;
+            return dropped;
         }
         if let Some(f) = self.mv.find.as_mut().filter(|f| f.room.hub == hub_id) {
             match f.why {
                 Why::Open => {
-                    let mut changed = false;
+                    let mut changed = dropped;
                     for (host, code) in offers {
                         if !f.hits.iter().any(|h| h.code == *code) {
                             f.hits.push(Hit {
@@ -584,6 +632,11 @@ impl Voip {
                 changed = true;
             }
         }
+        // Open found copies and waits for Join: look again now and then.
+        if self.mv.find.as_ref().is_some_and(|f| f.why == Why::Open && !f.hits.is_empty() && f.done.is_some_and(|t| t.elapsed() >= find::RECHECK)) {
+            self.recheck_open();
+            changed = true;
+        }
         // While we host a saved room: is another copy open too?
         if self.is_hosting() && self.is_live() && self.mv.find.is_none() {
             if let (Some((t, n)), Some((_, hub))) = (self.mv.watch, self.saved_room()) {
@@ -779,10 +832,11 @@ mod tests {
             stop: Arc::default(),
             opened: None,
             voice: None,
+            done: None,
         });
 
         // Hub tick announces Mac has it open too -> immediately appended to hits.
-        assert!(voip.on_hub_room_offers(&hub, &[("Mac".into(), mac_code.into())]));
+        assert!(voip.on_hub_room_offers(&hub, &[("Win".into(), win_code.into()), ("Mac".into(), mac_code.into())]));
         assert_eq!(voip.mv.find.as_ref().unwrap().hits.len(), 2);
 
         // First peek finishes for Win -> enriches member count while second peek is still running.
@@ -805,6 +859,17 @@ mod tests {
         let mj = voip.moves_json();
         assert_eq!(mj["finding"]["running"], false);
         assert_eq!(mj["finding"]["hits"].as_array().unwrap().len(), 2);
+
+        // The hub stops listing Mac (its copy closed): it isn't shown any
+        // more. Win stays, since a look at its address found it open.
+        assert!(voip.on_hub_room_offers(&hub, &[]));
+        let f = voip.mv.find.as_ref().unwrap();
+        assert_eq!(f.hits.iter().map(|h| h.host.as_str()).collect::<Vec<_>>(), vec!["Win"]);
+        assert!(f.done.is_some());
+        // A later look finds nobody at Win's address either: it goes too.
+        voip.mv.find.as_mut().unwrap().left = 1;
+        let _ = voip.on_peek(1, RoomAddr { name: "Win".into(), code: win_code.into() }, Err("not open".into()));
+        assert!(voip.mv.find.is_none() || voip.mv.find.as_ref().unwrap().hits.is_empty());
 
         // Handover eligibility prefers canHost member over lower-id guest, and falls back otherwise.
         voip.mv.last_members = vec![(1, true, false), (2, false, false), (3, false, true)];

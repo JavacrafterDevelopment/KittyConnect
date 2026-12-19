@@ -67,6 +67,7 @@ mod sys {
 }
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -332,6 +333,10 @@ impl Incoming {
         self.at.elapsed() > ASK_FOR
     }
 }
+
+/// Set the moment the stop shortcut is pressed: no more clicks or keys from
+/// the person in control go in after that.
+static HALT: AtomicBool = AtomicBool::new(false);
 
 /// What lets a message into a running session: from the one person, for
 /// this session, and newer than the last.
@@ -616,7 +621,7 @@ impl Remote {
             }
             "rc.in" => {
                 let Some(l) = self.live.as_mut() else { return };
-                if !l.gate.accept(from, m) {
+                if HALT.load(Ordering::SeqCst) || !l.gate.accept(from, m) {
                     return;
                 }
                 for e in m["ev"].as_array().into_iter().flatten().take(MAX_BATCH) {
@@ -765,7 +770,11 @@ impl Remote {
         let Some(source) = v.native_source().filter(|s| s.starts_with("screen:")).map(str::to_string) else { return fail("noshare") };
         let Some(screen) = sys::screen(&source) else { return fail("failed") };
         let proxy = self.proxy.clone();
+        HALT.store(false, Ordering::SeqCst);
         let stop = match sys::StopWatch::start(self.config.stop_keys.clone(), Box::new(move || {
+            // Typing and clicking stop this instant, on the keyboard watcher's
+            // own thread, even if the app is busy; the rest follows.
+            HALT.store(true, Ordering::SeqCst);
             let _ = proxy.send_event(UserEvent::RemoteStop);
         })) {
             Ok(s) => s,
@@ -897,7 +906,8 @@ impl Remote {
     }
 
     fn refresh_windows(&mut self) {
-        let states: Vec<(usize, Value)> = self.wins.iter().enumerate().filter(|(_, w)| w.ready).map(|(i, w)| (i, self.window_state(w.kind))).collect();
+        // The glow strips show nothing that changes.
+        let states: Vec<(usize, Value)> = self.wins.iter().enumerate().filter(|(_, w)| w.ready && w.kind != Kind::Glow).map(|(i, w)| (i, self.window_state(w.kind))).collect();
         for (i, s) in states {
             let _ = self.wins[i].webview.evaluate_script(&format!("window.onHost && window.onHost({s})"));
         }
@@ -919,30 +929,70 @@ impl Remote {
         }
         let screen = v.native_source().and_then(sys::screen);
         let Some(mon) = monitor_of(target, screen) else { return };
-        match build(kind, &mon, &self.proxy, target, ctx) {
-            Ok(w) => self.wins.push(w),
-            Err(e) => {
-                self.notice = format!("Portside couldn't open its remote control window: {e}");
-                self.dirty = true;
+        // The glow is four thin strips along the edges, not one window over the
+        // whole screen: nothing covers the middle (where the clicks go), and
+        // there's far less for the window system to draw and keep out of the share.
+        let edges: &[Edge] = if kind == Kind::Glow { &[Edge::Top, Edge::Bottom, Edge::Left, Edge::Right] } else { &[Edge::None] };
+        for &edge in edges {
+            match build(kind, edge, &mon, &self.proxy, target, ctx) {
+                Ok(w) => self.wins.push(w),
+                Err(e) => {
+                    self.notice = format!("Portside couldn't open its remote control window: {e}");
+                    self.dirty = true;
+                    return;
+                }
             }
         }
     }
 }
 
-fn build(kind: Kind, mon: &MonitorHandle, proxy: &EventLoopProxy<UserEvent>, target: &EventLoopWindowTarget<UserEvent>, ctx: &mut WebContext) -> Result<Win, String> {
+/// Which edge of the screen a strip of the glow runs along.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Edge {
+    None,
+    Top,
+    Bottom,
+    Left,
+    Right,
+}
+
+impl Edge {
+    fn name(self) -> &'static str {
+        match self {
+            Edge::None => "",
+            Edge::Top => "top",
+            Edge::Bottom => "bottom",
+            Edge::Left => "left",
+            Edge::Right => "right",
+        }
+    }
+}
+
+/// How far the glow reaches in from each edge (logical pixels).
+const GLOW_DEPTH: f64 = 44.0;
+
+fn build(kind: Kind, edge: Edge, mon: &MonitorHandle, proxy: &EventLoopProxy<UserEvent>, target: &EventLoopWindowTarget<UserEvent>, ctx: &mut WebContext) -> Result<Win, String> {
     let scale = mon.scale_factor();
     let (mpos, msize) = (mon.position(), mon.size());
-    // Size (logical) and where on the monitor.
-    let (w, h) = match kind {
-        Kind::Ask => (440.0, 420.0),
-        Kind::Glow => (msize.width as f64 / scale, msize.height as f64 / scale),
-        Kind::Pill => (700.0, 64.0),
+    let (mw, mh) = (msize.width as f64 / scale, msize.height as f64 / scale);
+    let depth = GLOW_DEPTH.min(mw / 4.0).min(mh / 4.0);
+    // Size (logical) and where on the monitor. The side strips run the full
+    // height; the top and bottom ones fit between them.
+    let (w, h) = match (kind, edge) {
+        (Kind::Ask, _) => (440.0, 420.0),
+        (Kind::Pill, _) => (700.0, 64.0),
+        (Kind::Glow, Edge::Left | Edge::Right) => (depth, mh),
+        (Kind::Glow, _) => (mw - 2.0 * depth, depth),
     };
     let (pw, ph) = ((w * scale) as i32, (h * scale) as i32);
-    let pos = match kind {
-        Kind::Ask => PhysicalPosition::new(mpos.x + (msize.width as i32 - pw) / 2, mpos.y + (msize.height as i32 - ph) / 2),
-        Kind::Glow => mpos,
-        Kind::Pill => PhysicalPosition::new(mpos.x + (msize.width as i32 - pw) / 2, mpos.y + msize.height as i32 - ph - (56.0 * scale) as i32),
+    let pd = (depth * scale) as i32;
+    let pos = match (kind, edge) {
+        (Kind::Ask, _) => PhysicalPosition::new(mpos.x + (msize.width as i32 - pw) / 2, mpos.y + (msize.height as i32 - ph) / 2),
+        (Kind::Pill, _) => PhysicalPosition::new(mpos.x + (msize.width as i32 - pw) / 2, mpos.y + msize.height as i32 - ph - (56.0 * scale) as i32),
+        (Kind::Glow, Edge::Left) => mpos,
+        (Kind::Glow, Edge::Right) => PhysicalPosition::new(mpos.x + msize.width as i32 - pw, mpos.y),
+        (Kind::Glow, Edge::Bottom) => PhysicalPosition::new(mpos.x + pd, mpos.y + msize.height as i32 - ph),
+        (Kind::Glow, _) => PhysicalPosition::new(mpos.x + pd, mpos.y),
     };
     #[cfg_attr(not(windows), allow(unused_mut))]
     let mut b = WindowBuilder::new()
@@ -974,7 +1024,7 @@ fn build(kind: Kind, mon: &MonitorHandle, proxy: &EventLoopProxy<UserEvent>, tar
     crate::overlay::platform::hide_from_capture(&window, true);
 
     let proxy = proxy.clone();
-    let page = REMOTE_HTML.replace("{{KIND}}", kind.name());
+    let page = REMOTE_HTML.replace("{{KIND}}", kind.name()).replace("{{EDGE}}", edge.name());
     let webview = WebViewBuilder::new_with_web_context(ctx)
         .with_custom_protocol("kcr".into(), move |_id, _req| {
             wry::http::Response::builder()

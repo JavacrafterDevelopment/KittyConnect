@@ -87,7 +87,14 @@ pub struct Finding {
     /// The voice channel to go back into once we're in (after the room we
     /// were in closed).
     pub voice: Option<String>,
+    /// When the last round of looks finished (an Open that found copies
+    /// looks again now and then, so one that has closed since goes away).
+    pub done: Option<Instant>,
 }
+
+/// An Open that found open copies: how often it looks again while it waits
+/// for Join.
+pub const RECHECK: Duration = Duration::from_secs(30);
 
 impl Drop for Finding {
     fn drop(&mut self) {

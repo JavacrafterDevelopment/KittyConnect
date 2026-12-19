@@ -166,6 +166,8 @@ struct NativeShare {
     preview: Arc<AtomicBool>,
 }
 
+/// How long "X took over the room" shows after we leave a room we hosted.
+const HANDOVER_NOTICE: Duration = Duration::from_secs(30);
 const CHAT_KEEP: usize = 1200;
 /// How long joining a room may take before it's given up on.
 const JOIN_WAIT: Duration = Duration::from_secs(45);
@@ -248,6 +250,9 @@ pub struct Voip {
     pub retry: Option<String>,
     error: String,
     pub notice: String,
+    /// When a notice that stops being true goes (someone took over the room
+    /// we left: once they leave too, it would wrongly say they have it).
+    notice_until: Option<(Instant, String)>,
     room: String,
     my_name: String,
     my_key: String,
@@ -350,6 +355,7 @@ impl Default for Voip {
             retry: None,
             error: String::new(),
             notice: String::new(),
+            notice_until: None,
             room: String::new(),
             my_name: String::new(),
             my_key: String::new(),
@@ -769,6 +775,7 @@ impl Voip {
         if let Some((next, room)) = handed {
             let room = if room.is_empty() { "the saved room".to_string() } else { room };
             self.notice = format!("{next} took over {room}, so everyone else stays in it.");
+            self.notice_until = Some((Instant::now() + HANDOVER_NOTICE, self.notice.clone()));
             return true;
         }
         false
@@ -2133,7 +2140,14 @@ impl Voip {
                 c.send(o);
             }
         }
-        let moved = self.mv_tick();
+        let mut moved = self.mv_tick();
+        if self.notice_until.as_ref().is_some_and(|(t, _)| Instant::now() >= *t) {
+            let (_, said) = self.notice_until.take().unwrap_or((Instant::now(), String::new()));
+            if self.notice == said {
+                self.notice.clear();
+                moved = true;
+            }
+        }
         // A room that never answers: give up (and offer Try again) rather
         // than say "Connecting" forever.
         if self.mode == Mode::Joined && self.st == "starting" && self.joining_since.is_some_and(|t| t.elapsed() > JOIN_WAIT) {

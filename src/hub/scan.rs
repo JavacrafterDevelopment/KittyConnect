@@ -54,7 +54,13 @@ pub(super) struct Scan {
     pub(super) stop: Arc<Stop>,
     /// When it started.
     pub(super) started: Option<Instant>,
+    /// When its last look finished: what it found goes after [`SCAN_KEEP`],
+    /// since whoever had it open may have closed it since.
+    pub(super) finished: Option<Instant>,
 }
+
+/// How long a finished scan's "X has it open" stays listed.
+pub(super) const SCAN_KEEP: Duration = Duration::from_secs(60);
 
 /// Ends a scan's checks early (we joined or opened a hub, or Cancel): none
 /// more start, and the TailCat of each one still going is closed, which ends
@@ -251,6 +257,33 @@ impl Hub {
         Some(AfterScan::Said(format!("{host} had {hub} open too ({theirs} {people}): you moved there{with}."), "ok"))
     }
 
+    /// Once a second: a finished scan's list (and Open's "It's already
+    /// online") goes once it's old, so nobody is shown as having a hub open
+    /// after they closed it. Scan looks again. True if anything went.
+    pub fn expire_scans(&mut self) -> bool {
+        let old: Vec<String> = self
+            .scans
+            .iter()
+            .filter(|(_, sc)| !sc.quiet && !sc.open_after && sc.checked >= sc.total && sc.finished.is_some_and(|t| t.elapsed() >= SCAN_KEEP))
+            .map(|(id, _)| id.clone())
+            .collect();
+        for id in &old {
+            self.scans.remove(id);
+            if self.prompt.as_ref().is_some_and(|(p, _)| p == id) {
+                self.prompt = None;
+            }
+        }
+        let mut changed = !old.is_empty();
+        if self.notice_until.as_ref().is_some_and(|(t, _)| Instant::now() >= *t) {
+            let (_, said) = self.notice_until.take().unwrap_or((Instant::now(), String::new()));
+            if self.notice == said {
+                self.notice.clear();
+                changed = true;
+            }
+        }
+        changed
+    }
+
     /// One code's answer to a scan. An open copy's book is merged into ours,
     /// and anyone new in it is looked at too.
     pub fn on_scan(&mut self, id: &str, no: u64, entry: Entry, result: Result<Peeked, String>, proxy: &EventLoopProxy<UserEvent>) -> Option<AfterScan> {
@@ -275,6 +308,9 @@ impl Hub {
         }
         let sc = self.scans.get_mut(id)?;
         sc.checked += 1;
+        if sc.checked >= sc.total {
+            sc.finished = Some(Instant::now());
+        }
         // Only a copy of this same hub counts. Each one shows the moment
         // it's found, while the rest are still being looked at.
         if let Some(p) = found {
