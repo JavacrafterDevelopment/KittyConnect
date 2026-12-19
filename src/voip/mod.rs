@@ -282,6 +282,11 @@ pub struct Voip {
     output_device: Option<String>,
     input_devices: Vec<String>,
     output_devices: Vec<String>,
+    /// The mic test (Settings → Voice), while it runs: the engine and its meter.
+    test: Option<(audio::Engine, Arc<AtomicBool>)>,
+    /// When the picked mic or speakers were last looked for, while a call
+    /// is using the default because they weren't plugged in.
+    device_check: Option<Instant>,
     link: Link,
     ping_n: u64,
     pings: HashMap<u64, Instant>,
@@ -379,10 +384,13 @@ impl Default for Voip {
             deaf: false,
             voice_error: String::new(),
             devices: String::new(),
-            input_device: None,
-            output_device: None,
+            // The mic and speakers picked last time, remembered on this PC.
+            input_device: saved_device("inputDevice"),
+            output_device: saved_device("outputDevice"),
             input_devices: Vec::new(),
             output_devices: Vec::new(),
+            test: None,
+            device_check: None,
             link: Link::default(),
             ping_n: 0,
             pings: HashMap::new(),
@@ -422,6 +430,14 @@ impl Default for Voip {
             directs: Vec::new(),
         }
     }
+}
+
+/// A device name saved in settings.json ("voice"), if any.
+fn saved_device(key: &str) -> Option<String> {
+    if cfg!(test) {
+        return None;
+    }
+    crate::prefs::load("voice")[key].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string)
 }
 
 fn clean_name(name: &str) -> Result<String, String> {
@@ -1070,7 +1086,15 @@ impl Voip {
         if let Some(o) = output {
             self.output_device = if o.trim().is_empty() { None } else { Some(o.trim().to_string()) };
         }
+        crate::prefs::save("voice", json!({ "inputDevice": self.input_device, "outputDevice": self.output_device }));
         self.refresh_devices();
+        // The stream's sound moves to the new speakers too.
+        if self.player.take().is_some() {
+            self.follow_share_sound();
+        }
+        if self.test.is_some() {
+            self.mic_test(true, proxy);
+        }
         if self.in_voice {
             if let Some(s) = self.meter_stop.take() {
                 s.store(true, Ordering::Relaxed);
@@ -1148,6 +1172,8 @@ impl Voip {
             return;
         }
         self.voice_error.clear();
+        // The mic test stops: the call has the mic now.
+        self.mic_test(false, proxy);
         match self.start_voice_engine(proxy) {
             Ok(()) => {
                 self.in_voice = true;
@@ -1185,6 +1211,80 @@ impl Voip {
             c.shared_sound.set_deaf(deaf);
             c.send(json!({ "t": "mute", "muted": self.muted, "deaf": deaf }));
         }
+    }
+
+    /// Push to talk: the key went down (true) or up. The mic follows at once.
+    pub fn push_to_talk(&self, held: bool) {
+        self.audio.set_ptt_held(held);
+    }
+
+    /// Settings → Voice: start (or restart) or stop the mic test. Not while
+    /// in a call (the mic is busy, and the room would hear you twice).
+    pub fn mic_test(&mut self, on: bool, proxy: &EventLoopProxy<UserEvent>) {
+        if let Some((_, stop)) = self.test.take() {
+            stop.store(true, Ordering::Relaxed);
+        }
+        if !on || self.in_voice {
+            return;
+        }
+        match audio::Engine::mic_test(self.audio.clone(), self.input_device.clone(), self.output_device.clone()) {
+            Ok(engine) => {
+                self.voice_error.clear();
+                self.devices = format!("{} · {}", engine.mic_name, engine.speaker_name);
+                let stop = Arc::new(AtomicBool::new(false));
+                let (s, lvl, talk, gen, p) = (stop.clone(), engine.level.clone(), engine.talking.clone(), self.gen, proxy.clone());
+                std::thread::spawn(move || {
+                    while !s.load(Ordering::Relaxed) {
+                        let level = f32::from_bits(lvl.load(Ordering::Relaxed));
+                        let talking = talk.load(Ordering::Relaxed);
+                        let _ = p.send_event(UserEvent::Voip(gen, VoipEvent::Level { level, talking }));
+                        std::thread::sleep(Duration::from_millis(120));
+                    }
+                });
+                self.test = Some((engine, stop));
+            }
+            Err(e) => self.voice_error = format!("Mic test: {e}"),
+        }
+    }
+
+    /// The picked mic or speakers by name, when they're picked but not plugged in.
+    fn missing_devices(&self) -> Vec<String> {
+        let mut gone = Vec::new();
+        if let Some(i) = self.input_device.as_ref().filter(|i| !self.input_devices.is_empty() && !self.input_devices.contains(i)) {
+            gone.push(i.clone());
+        }
+        if let Some(o) = self.output_device.as_ref().filter(|o| !self.output_devices.is_empty() && !self.output_devices.contains(o)) {
+            gone.push(o.clone());
+        }
+        gone
+    }
+
+    /// In a call on the default mic or speakers because the picked ones
+    /// weren't plugged in: every few seconds, look again, and switch back
+    /// to them once they're there.
+    fn check_devices(&mut self, proxy: &EventLoopProxy<UserEvent>) -> bool {
+        if !self.in_voice || self.engine.is_none() || (self.input_device.is_none() && self.output_device.is_none()) {
+            self.device_check = None;
+            return false;
+        }
+        let Some(engine) = &self.engine else { return false };
+        let mic_ok = self.input_device.as_ref().is_none_or(|i| *i == engine.mic_name);
+        let out_ok = self.output_device.as_ref().is_none_or(|o| *o == engine.speaker_name);
+        if mic_ok && out_ok {
+            self.device_check = None;
+            return false;
+        }
+        if self.device_check.is_some_and(|t| t.elapsed() < Duration::from_secs(5)) {
+            return false;
+        }
+        self.device_check = Some(Instant::now());
+        self.refresh_devices();
+        let back = (!mic_ok && self.input_device.as_ref().is_some_and(|i| self.input_devices.contains(i)))
+            || (!out_ok && self.output_device.as_ref().is_some_and(|o| self.output_devices.contains(o)));
+        if back {
+            self.set_devices(None, None, proxy);
+        }
+        back
     }
 
     // ------------------------------------------------------- screen share
@@ -1502,7 +1602,7 @@ impl Voip {
             return;
         }
         if let Some(c) = &self.conn {
-            match share_audio::Player::start(c.shared_sound.clone()) {
+            match share_audio::Player::start(c.shared_sound.clone(), self.output_device.as_deref()) {
                 Ok(p) => self.player = Some(p),
                 Err(e) => self.share_notice = format!("Couldn't play the stream's sound: {e}"),
             }
@@ -1615,6 +1715,8 @@ impl Voip {
             f("outputGain", 1.0),
         );
         self.audio.set_echo_cancellation(v["echoCancellation"].as_bool().unwrap_or(true));
+        self.audio.set_ptt(v["pushToTalk"].as_bool().unwrap_or(false), v["pttRelease"].as_u64().unwrap_or(150) as u32);
+        self.audio.set_duck(v["duck"].as_bool().unwrap_or(true), f("duckTo", 0.3), v["duckSelf"].as_bool().unwrap_or(false));
     }
 
     // ------------------------------------------------- volume and the host
@@ -2168,6 +2270,9 @@ impl Voip {
         }
         let now = Instant::now();
         let mut changed = false;
+        if let Some(p) = self.proxy.clone() {
+            changed |= self.check_devices(&p);
+        }
         let stale: Vec<u64> = self.pings.iter().filter(|(_, t)| t.elapsed() > Duration::from_secs(15)).map(|(n, _)| *n).collect();
         for n in stale {
             self.pings.remove(&n);
@@ -2262,6 +2367,11 @@ impl Voip {
             "outputDevice": self.output_device,
             "inputDevices": self.input_devices,
             "outputDevices": self.output_devices,
+            // Picked but not plugged in: the default is used instead.
+            "missingDevices": self.missing_devices(),
+            "micTest": self.test.is_some(),
+            "pushToTalk": self.audio.ptt(),
+            "pttHeld": self.audio.ptt_held(),
             "link": self.link.json(),
             "log": self.log.json(),
             "gen": self.gen,

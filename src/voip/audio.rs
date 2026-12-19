@@ -69,6 +69,20 @@ pub struct Settings {
     echo_cancellation: AtomicBool,
     /// Everyone else's volume, 1.0 = normal, up to 2.0.
     output_gain: AtomicU32,
+    /// Push to talk: send only while the key is held (and a moment after).
+    ptt: AtomicBool,
+    /// The push-to-talk key is held down now.
+    ptt_held: AtomicBool,
+    /// How long the mic stays open after the key is let go, in ms.
+    ptt_release_ms: AtomicU32,
+    /// Auto-ducking: streams get quieter while someone talks.
+    duck: AtomicBool,
+    /// How loud streams stay while ducked, 0.0 to 0.8.
+    duck_to: AtomicU32,
+    /// Duck for our own voice too.
+    duck_self: AtomicBool,
+    /// Our gate is open (we're being heard), for ducking on our own voice.
+    pub(crate) self_talking: AtomicBool,
 }
 
 impl Default for Settings {
@@ -80,6 +94,13 @@ impl Default for Settings {
             noise_suppression: AtomicBool::new(true),
             echo_cancellation: AtomicBool::new(true),
             output_gain: f32_atomic(1.0),
+            ptt: AtomicBool::new(false),
+            ptt_held: AtomicBool::new(false),
+            ptt_release_ms: AtomicU32::new(150),
+            duck: AtomicBool::new(true),
+            duck_to: f32_atomic(0.3),
+            duck_self: AtomicBool::new(false),
+            self_talking: AtomicBool::new(false),
         }
     }
 }
@@ -95,6 +116,50 @@ impl Settings {
 
     pub fn set_echo_cancellation(&self, on: bool) {
         self.echo_cancellation.store(on, Ordering::Relaxed);
+    }
+
+    /// Push to talk on or off, and how long the mic stays open after letting go.
+    pub fn set_ptt(&self, on: bool, release_ms: u32) {
+        self.ptt.store(on, Ordering::Relaxed);
+        self.ptt_release_ms.store(release_ms.min(1000), Ordering::Relaxed);
+        if !on {
+            self.ptt_held.store(false, Ordering::Relaxed);
+        }
+    }
+
+    pub fn ptt(&self) -> bool {
+        self.ptt.load(Ordering::Relaxed)
+    }
+
+    /// The push-to-talk key went down (true) or up.
+    pub fn set_ptt_held(&self, held: bool) {
+        self.ptt_held.store(held, Ordering::Relaxed);
+    }
+
+    pub fn ptt_held(&self) -> bool {
+        self.ptt_held.load(Ordering::Relaxed)
+    }
+
+    /// Auto-ducking: on or off, how loud streams stay (0 to 0.8), and
+    /// whether our own voice ducks them too.
+    pub fn set_duck(&self, on: bool, to: f32, self_too: bool) {
+        self.duck.store(on, Ordering::Relaxed);
+        self.duck_to.store(to.clamp(0.0, 0.8).to_bits(), Ordering::Relaxed);
+        self.duck_self.store(self_too, Ordering::Relaxed);
+    }
+
+    /// How loud streams should be now: 1, or the ducked level while
+    /// someone (`others_talking`, or we ourselves if asked) is talking.
+    pub fn duck_target(&self, others_talking: bool) -> f32 {
+        if !self.duck.load(Ordering::Relaxed) {
+            return 1.0;
+        }
+        let me = self.duck_self.load(Ordering::Relaxed) && self.self_talking.load(Ordering::Relaxed);
+        if others_talking || me {
+            Settings::get(&self.duck_to)
+        } else {
+            1.0
+        }
     }
 
     fn get(a: &AtomicU32) -> f32 {
@@ -465,6 +530,32 @@ impl Engine {
         input_device: Option<String>,
         output_device: Option<String>,
     ) -> Result<Engine, String> {
+        Engine::open(mixer, Box::new(move |d| out.urgent(d)), muted, input_device, output_device, false)
+    }
+
+    /// The mic test: your voice, after everything a call does to it (Opus
+    /// included), straight back to your speakers. Echo cancelling is left
+    /// out here, since it would take out the very voice being played back.
+    pub fn mic_test(settings: Arc<Settings>, input_device: Option<String>, output_device: Option<String>) -> Result<Engine, String> {
+        let mixer = Arc::new(Mixer::with_settings(settings));
+        let m = mixer.clone();
+        let sink: Sink = Box::new(move |d: Vec<u8>| {
+            if d.len() > 5 && d[0] == media::VOICE {
+                let seq = u32::from_be_bytes([d[1], d[2], d[3], d[4]]);
+                m.push_packet(0, seq, &d[5..]);
+            }
+        });
+        Engine::open(mixer, sink, false, input_device, output_device, true)
+    }
+
+    fn open(
+        mixer: Arc<Mixer>,
+        sink: Sink,
+        muted: bool,
+        input_device: Option<String>,
+        output_device: Option<String>,
+        loopback: bool,
+    ) -> Result<Engine, String> {
         let stop = Arc::new(AtomicBool::new(false));
         let muted = Arc::new(AtomicBool::new(muted));
         let level = Arc::new(f32_atomic(-100.0));
@@ -488,8 +579,12 @@ impl Engine {
                 }
             };
             let mic = pick_device(&host, true, input_device.as_deref());
-            let sink: Sink = Box::new(move |d| out.urgent(d));
-            let input = mic.as_ref().map(|d| Capture::new(sink, m, l, t, settings, played).and_then(|c| build_input(d, c)));
+            let input = mic.as_ref().map(|d| {
+                Capture::new(sink, m, l, t, settings, played).and_then(|mut c| {
+                    c.loopback = loopback;
+                    build_input(d, c)
+                })
+            });
             let mic_name = match (&mic, &input) {
                 (Some(d), Some(Ok(_))) => device_name(d).unwrap_or_else(|_| "Microphone".into()),
                 (Some(_), Some(Err(e))) => format!("Microphone unavailable ({e})"),
@@ -542,6 +637,8 @@ struct Capture {
     hang: u32,
     /// The gate's current gain, eased towards 0 or 1 so it never clicks.
     gate: f32,
+    /// The mic test: no echo cancelling (it would cancel the voice played back).
+    loopback: bool,
     out: Sink,
     muted: Arc<AtomicBool>,
     level: Arc<AtomicU32>,
@@ -581,6 +678,7 @@ impl Capture {
             seq: 0,
             hang: 0,
             gate: 0.0,
+            loopback: false,
             out,
             muted,
             level,
@@ -613,7 +711,7 @@ impl Capture {
         }
         // Always take the same stretch of what was played, so the timing
         // between the two stays put whether cancelling is on or not.
-        let aec_on = self.settings.echo_cancellation.load(Ordering::Relaxed);
+        let aec_on = self.settings.echo_cancellation.load(Ordering::Relaxed) && !self.loopback;
         for part in self.block.chunks_mut(aec::HOP) {
             self.played.pop(&mut self.reference);
             if aec_on {
@@ -635,18 +733,24 @@ impl Capture {
         let vad = self.denoise.process_frame(&mut self.denoised, &scaled);
         let ns = self.settings.noise_suppression.load(Ordering::Relaxed);
 
-        let speaking = if self.settings.auto_sensitivity.load(Ordering::Relaxed) {
+        let ptt = self.settings.ptt.load(Ordering::Relaxed);
+        let speaking = if ptt {
+            // Push to talk: the key decides, not the voice gate.
+            self.settings.ptt_held.load(Ordering::Relaxed)
+        } else if self.settings.auto_sensitivity.load(Ordering::Relaxed) {
             vad > 0.5 && level > -65.0
         } else {
             level > Settings::get(&self.settings.threshold_db)
         };
         if speaking {
-            self.hang = HANGOVER;
+            // With push to talk, the mic stays open for the release delay after letting go.
+            self.hang = if ptt { (self.settings.ptt_release_ms.load(Ordering::Relaxed) / 10).max(1) } else { HANGOVER };
         } else {
             self.hang = self.hang.saturating_sub(1);
         }
         let open = self.hang > 0 && !self.muted.load(Ordering::Relaxed);
         self.talking.store(open, Ordering::Relaxed);
+        self.settings.self_talking.store(open, Ordering::Relaxed);
 
         // Ease the gate: about 5 ms to open, 60 ms to close.
         let target = if open { 1.0 } else { 0.0 };

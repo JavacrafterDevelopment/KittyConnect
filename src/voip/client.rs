@@ -822,6 +822,7 @@ pub fn connect(
     let media_started = Arc::new(AtomicBool::new(false));
     let keepalive_stop = Arc::new((Mutex::new(false), Condvar::new()));
     let ss = shared_sound.clone();
+    let ducked = shared_sound.clone();
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, tcp_port));
     let (m, a, fx, sd, lk, keys, ka_tx, ks, mslot, mstart) = (
         mixer.clone(),
@@ -914,16 +915,24 @@ pub fn connect(
         spawn_keepalive(ka_tx, a.clone(), ks.clone(), Duration::from_secs(25));
 
         // Speaking lights: who the mixer heard lately, sent only on change.
+        // Auto-ducking follows the same voices: watched streams dip while
+        // anyone talks and come back up half a second after.
         let (sm, sa, sp) = (m.clone(), a.clone(), proxy.clone());
         std::thread::spawn(move || {
             let mut last: Vec<u16> = Vec::new();
+            let mut heard: Option<Instant> = None;
             while sa.load(Ordering::Relaxed) {
                 let now = sm.speaking();
+                if !now.is_empty() || sm.settings.duck_target(false) < 1.0 {
+                    heard = Some(Instant::now());
+                }
+                let recent = heard.is_some_and(|t| t.elapsed() < super::share_audio::DUCK_HOLD);
+                ducked.set_duck(if recent { sm.settings.duck_target(true) } else { 1.0 });
                 if now != last {
                     emit(&sp, gen, VoipEvent::Speaking(now.clone()));
                     last = now;
                 }
-                std::thread::sleep(Duration::from_millis(150));
+                std::thread::sleep(Duration::from_millis(100));
             }
         });
 

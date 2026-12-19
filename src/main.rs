@@ -19,6 +19,7 @@ mod e2e;
 mod firewall;
 mod hub;
 mod hubstore;
+mod keybinds;
 mod icon;
 mod lan;
 mod loopback;
@@ -26,6 +27,7 @@ mod mount;
 mod overlay;
 mod peers;
 mod portable;
+mod prefs;
 mod remote;
 mod roomhist;
 mod share;
@@ -75,6 +77,9 @@ pub enum UserEvent {
     /// The remote control stop shortcut was pressed on this computer's keyboard.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     RemoteStop,
+    /// One of your keybinds (push to talk, toggle mute, toggle deafen).
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    Keybind(keybinds::Action),
     /// The overlay's hotkey was pressed.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     OverlayHotkey,
@@ -688,6 +693,7 @@ fn main() {
 
     let mut overlay = overlay::Overlay::new(proxy.clone());
     let mut remote = remote::Remote::new(proxy.clone());
+    let mut keys = keybinds::Keybinds::new(proxy.clone());
     let mut app = App::new(proxy);
     // The name from last time, so nobody is asked again.
     let name = saved_name();
@@ -724,6 +730,19 @@ fn main() {
             }
             Event::UserEvent(UserEvent::RemoteStop) => {
                 remote.on_stop_key(&app.voip);
+                false
+            }
+            Event::UserEvent(UserEvent::Keybind(a)) => {
+                match a {
+                    keybinds::Action::PttDown | keybinds::Action::PttUp => {
+                        app.voip.push_to_talk(a == keybinds::Action::PttDown);
+                        send(&webview, json!({ "type": "ptt", "held": a == keybinds::Action::PttDown }));
+                    }
+                    // The page toggles, as a click would (it knows whether
+                    // to unmute after undeafening).
+                    keybinds::Action::Mute => send(&webview, json!({ "type": "keybind", "action": "mute" })),
+                    keybinds::Action::Deafen => send(&webview, json!({ "type": "keybind", "action": "deafen" })),
+                }
                 false
             }
             Event::UserEvent(UserEvent::OverlayHotkey) => {
@@ -785,6 +804,11 @@ fn main() {
                     // Input goes many times a second and changes nothing shown.
                     msg["cmd"] == "remote.config"
                 }
+                Ok(msg) if msg["cmd"].as_str().is_some_and(|c| c.starts_with("keys.")) => {
+                    keys.on_page(&msg);
+                    send(&webview, keys.page_json());
+                    false
+                }
                 Ok(msg) if msg["cmd"].as_str().is_some_and(|c| c.starts_with("swap.")) => {
                     app.swap_page(&msg, &remote.config);
                     true
@@ -800,6 +824,7 @@ fn main() {
                     }
                     if msg["cmd"] == "ready" {
                         send(&webview, overlay.config_json());
+                        send(&webview, keys.page_json());
                     }
                     // Screen video chunks, typing pings, theme changes, and tab switches change nothing in the full snapshot.
                     !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page" | "theme.set"))
@@ -1700,6 +1725,8 @@ impl App {
             "voip.channels" => self.voip.channels(msg),
             "voip.mute" => self.voip.set_mute(msg["muted"].as_bool().unwrap_or(false), msg["deaf"].as_bool().unwrap_or(false)),
             "voip.devices" => self.voip.refresh_devices(),
+            "voip.micTest" => self.voip.mic_test(msg["on"].as_bool().unwrap_or(false), &self.proxy),
+            "voip.ptt" => self.voip.push_to_talk(msg["held"].as_bool().unwrap_or(false)),
             "voip.setDevices" => self.voip.set_devices(
                 msg["input"].as_str().map(str::to_string),
                 msg["output"].as_str().map(str::to_string),
