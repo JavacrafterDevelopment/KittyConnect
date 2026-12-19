@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.3",
-      "published": "2026-12-19T05:08:18Z",
-      "notes": "## What's Changed\n* Remote control: instant clicks and stop keys, lighter glow; stale 'has it open' fixed (0.21.3) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/28\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.2...v0.21.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.3",
+      "version": "0.21.4",
+      "published": "2026-12-19T09:18:10Z",
+      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.3/KittyConnect-windows-x64.zip",
-        "size": 15338513,
-        "sha256": "5ebce573e97b45bb962c7a83641b9db07a008994419892b4b27e23ba04856ed2"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-windows-x64.zip",
+        "size": 15389606,
+        "sha256": "a31a4de1090379e19573ecec7440fb8a1a2e3a561852a11a4ccd671b4dce1cc1"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6293504,
-          "sha256": "bb6dd1fb709caf9dfb1eede0ab92549ed9726554cdae65c6302e82a05b4fc644"
+          "size": 6411776,
+          "sha256": "4507a8279fa3c52bc9a604e9e3a3018cf0c38e49c2d5c83c7f1655eddb729a0b"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "652ea353e01544348629582d1fa54de7a772c652d62d94537ea9c2e517cce284"
+          "sha256": "55f9cdadda4942ea3e7e0db7c95e6ef3aa54f3dbe6ed8401713d9e182860c402"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.21.3",
-      "published": "2026-12-19T05:08:18Z",
-      "notes": "## What's Changed\n* Remote control: instant clicks and stop keys, lighter glow; stale 'has it open' fixed (0.21.3) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/28\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.2...v0.21.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.3",
+      "version": "0.21.4",
+      "published": "2026-12-19T09:18:10Z",
+      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.3/KittyConnect-windows-x64.zip",
-        "size": 15338513,
-        "sha256": "5ebce573e97b45bb962c7a83641b9db07a008994419892b4b27e23ba04856ed2"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-windows-x64.zip",
+        "size": 15389606,
+        "sha256": "a31a4de1090379e19573ecec7440fb8a1a2e3a561852a11a4ccd671b4dce1cc1"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6293504,
-          "sha256": "bb6dd1fb709caf9dfb1eede0ab92549ed9726554cdae65c6302e82a05b4fc644"
+          "size": 6411776,
+          "sha256": "4507a8279fa3c52bc9a604e9e3a3018cf0c38e49c2d5c83c7f1655eddb729a0b"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "652ea353e01544348629582d1fa54de7a772c652d62d94537ea9c2e517cce284"
+          "sha256": "55f9cdadda4942ea3e7e0db7c95e6ef3aa54f3dbe6ed8401713d9e182860c402"
         },
         {
           "path": "Start KittyConnect.bat",

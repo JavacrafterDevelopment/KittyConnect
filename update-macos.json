@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.3",
-      "published": "2026-12-19T05:08:18Z",
-      "notes": "## What's Changed\n* Remote control: instant clicks and stop keys, lighter glow; stale 'has it open' fixed (0.21.3) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/28\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.2...v0.21.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.3",
+      "version": "0.21.4",
+      "published": "2026-12-19T09:18:10Z",
+      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.3/KittyConnect-macos.zip",
-        "size": 18493856,
-        "sha256": "37aa55880a9de92f7609670af633b78492cf0d7e86d304355c0b1209b4b65730"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-macos.zip",
+        "size": 18588498,
+        "sha256": "66a1b695c7a14f3c770c4b730c108c425e46be57bb8d95e3e54b425017d322d4"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "9b3ec8ce4ca23bf3ec526cc9a26f83c86efac4c4ebb586ecc078a9de96fd3129"
+          "sha256": "9413834b146cce70c8136bda06e1a056d9780e4ebddfc98fccfd8c5387942449"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "623f232391ab7ee8d7ede87b8d92f53e027667872042583a3039a48c72691e00"
+          "sha256": "6ecfbc5e89dcc4ad3ac118357a19bb266a7ac3ab671d3264e1d46823d8c45769"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11643136,
-          "sha256": "cc6ca1997d95c66bada3ecaac82ba673204b9b6455c12edcfa04367bdc37ff7d"
+          "size": 11856720,
+          "sha256": "ecf659f0b9d6513256fd607cee8d9117362a45ce622f8ca0ae72c4baf05967a5"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "fd34c0daf6fc137ed48dcb9398d29dec955fe149c1b98d04718ec894640f787a"
+          "sha256": "c153fb842f0ee3e93e43747b0a7f3aff13601f83a4018df2f15f78b6019695e6"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.21.3",
-      "published": "2026-12-19T05:08:18Z",
-      "notes": "## What's Changed\n* Remote control: instant clicks and stop keys, lighter glow; stale 'has it open' fixed (0.21.3) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/28\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.2...v0.21.3",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.3",
+      "version": "0.21.4",
+      "published": "2026-12-19T09:18:10Z",
+      "notes": "## What's Changed\n* 0.21.4: push-to-talk, keybinds, mention pings, resumable downloads by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/29\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.3...v0.21.4",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.4",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.3/KittyConnect-macos.zip",
-        "size": 18493856,
-        "sha256": "37aa55880a9de92f7609670af633b78492cf0d7e86d304355c0b1209b4b65730"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.4/KittyConnect-macos.zip",
+        "size": 18588498,
+        "sha256": "66a1b695c7a14f3c770c4b730c108c425e46be57bb8d95e3e54b425017d322d4"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "9b3ec8ce4ca23bf3ec526cc9a26f83c86efac4c4ebb586ecc078a9de96fd3129"
+          "sha256": "9413834b146cce70c8136bda06e1a056d9780e4ebddfc98fccfd8c5387942449"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "623f232391ab7ee8d7ede87b8d92f53e027667872042583a3039a48c72691e00"
+          "sha256": "6ecfbc5e89dcc4ad3ac118357a19bb266a7ac3ab671d3264e1d46823d8c45769"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 11643136,
-          "sha256": "cc6ca1997d95c66bada3ecaac82ba673204b9b6455c12edcfa04367bdc37ff7d"
+          "size": 11856720,
+          "sha256": "ecf659f0b9d6513256fd607cee8d9117362a45ce622f8ca0ae72c4baf05967a5"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "fd34c0daf6fc137ed48dcb9398d29dec955fe149c1b98d04718ec894640f787a"
+          "sha256": "c153fb842f0ee3e93e43747b0a7f3aff13601f83a4018df2f15f78b6019695e6"
         },
         {
           "path": "Start KittyConnect.command",
