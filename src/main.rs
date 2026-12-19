@@ -737,18 +737,22 @@ fn main() {
                 remote.on_stop_key(&app.voip);
                 false
             }
-            Event::UserEvent(UserEvent::Keybind(a)) => {
-                match a {
-                    keybinds::Action::PttDown | keybinds::Action::PttUp => {
-                        app.voip.push_to_talk(a == keybinds::Action::PttDown);
-                        send(&webview, json!({ "type": "ptt", "held": a == keybinds::Action::PttDown }));
-                    }
-                    // The page toggles, as a click would (it knows whether
-                    // to unmute after undeafening).
-                    keybinds::Action::Mute => send(&webview, json!({ "type": "keybind", "action": "mute" })),
-                    keybinds::Action::Deafen => send(&webview, json!({ "type": "keybind", "action": "deafen" })),
+            Event::UserEvent(UserEvent::Keybind(a)) => match a {
+                keybinds::Action::PttDown | keybinds::Action::PttUp => {
+                    app.voip.push_to_talk(a == keybinds::Action::PttDown);
+                    send(&webview, json!({ "type": "ptt", "held": a == keybinds::Action::PttDown }));
+                    false
                 }
-                false
+                // Toggled here, not by the page, so it works whatever the
+                // page is doing (hidden behind a game, minimised, busy).
+                keybinds::Action::Mute => {
+                    app.voip.toggle_mute();
+                    true
+                }
+                keybinds::Action::Deafen => {
+                    app.voip.toggle_deaf();
+                    true
+                }
             }
             Event::UserEvent(UserEvent::NotifyClick(tag)) => {
                 window.set_visible(true);
@@ -835,6 +839,7 @@ fn main() {
                         *flow = ControlFlow::Exit;
                     }
                     if msg["cmd"] == "ready" {
+                        app.voip.pics_again();
                         send(&webview, overlay.config_json());
                         send(&webview, keys.page_json());
                         send(&webview, share::download_prefs_json());
@@ -983,6 +988,9 @@ fn main() {
         let changed = app.swap_check(&remote.config) || changed;
         if remote.take_dirty() {
             send(&webview, remote.page_json(&app.voip));
+        }
+        if let Some(p) = app.voip.take_pics() {
+            send(&webview, p);
         }
         if changed {
             app.api_push();
@@ -1754,6 +1762,17 @@ impl App {
             "voip.voice" => self.voip.voice(msg["on"].as_bool().unwrap_or(false), msg["channel"].as_u64().map(|c| c as u16), &self.proxy),
             "voip.ring" => self.voip.ring(msg["id"].as_u64().unwrap_or(0) as u16),
             "voip.channels" => self.voip.channels(msg),
+            "voip.toggle" => match s("what").as_str() {
+                "mute" => self.voip.toggle_mute(),
+                "deaf" => self.voip.toggle_deaf(),
+                _ => {}
+            },
+            "avatar.set" => {
+                let img = s("img");
+                let img = if voip::valid_pic(&img) { img } else { String::new() };
+                crate::prefs::save("avatar", json!(img));
+                self.voip.set_pic(&img);
+            }
             "voip.mute" => self.voip.set_mute(msg["muted"].as_bool().unwrap_or(false), msg["deaf"].as_bool().unwrap_or(false)),
             "voip.devices" => self.voip.refresh_devices(),
             "voip.micTest" => self.voip.mic_test(msg["on"].as_bool().unwrap_or(false), &self.proxy),

@@ -467,7 +467,7 @@ impl Overlay {
                 FromOverlay::Config
             }
             // The few room controls the overlay has.
-            "voip.mute" | "voip.keyframe" | "voip.shareVolume" | "voip.voice" => FromOverlay::App(msg.clone()),
+            "voip.mute" | "voip.toggle" | "voip.keyframe" | "voip.shareVolume" | "voip.voice" => FromOverlay::App(msg.clone()),
             _ => FromOverlay::Nothing,
         }
     }

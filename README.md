@@ -223,6 +223,11 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   is what it needs to run the room: names, channel names, who is in which
   voice channel and when they talk, reactions and pins, and that a file was
   sent (its type and roughly its size, not its name or contents).
+- **Profile pictures**: click your name at the top right and **Choose** a
+  picture. It's cropped to a small square and sent to each person in the
+  room sealed to them alone (like a DM), so the host can't see it. Others'
+  pictures show beside their name in the member list, voice channels, chat
+  and stream tiles.
 - **Direct messages**: right-click someone (or press 💬 beside them) and
   **Message**. Only the two of you can read a DM. **Safety code** shows 60
   digits you can compare with theirs (out loud in voice, say): if they match,

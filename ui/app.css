@@ -2658,6 +2658,10 @@ select.input { padding: 7px 9px; }
 .namecard { display: flex; flex-direction: column; gap: 12px; padding: 6px 22px 18px; }
 .namecard .set-desc { margin: 0; line-height: 1.5; }
 .namerow { display: flex; gap: 8px; align-items: center; }
+.picrow { display: flex; gap: 12px; align-items: center; }
+.picrow .pic-big { width: 52px; height: 52px; font-size: 18px; box-shadow: none; }
+.picrow .pic-text { display: flex; flex-direction: column; gap: 2px; flex: 1; min-width: 0; }
+.picrow .pic-btns { display: flex; flex-direction: column; gap: 6px; }
 .namerow .input { flex: 1; font-size: 15px; }
 .namerow .input::placeholder { color: var(--ink-ghost); }
 

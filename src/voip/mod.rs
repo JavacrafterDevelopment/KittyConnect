@@ -353,6 +353,26 @@ pub struct Voip {
     direct_ok: bool,
     /// Direct messages that came (opened), for remote control and Swap Folders.
     directs: Vec<(u16, Value)>,
+    /// Whether we were muted when we deafened, to put back when we undeafen.
+    muted_before_deaf: bool,
+    /// Our profile picture (a small JPEG, base64; empty: none). It goes to
+    /// each member sealed to them alone, so the host never sees it.
+    my_pic: String,
+    /// Everyone else's pictures, by member id.
+    pics: HashMap<u16, String>,
+    /// Who has our current picture.
+    pic_sent: std::collections::HashSet<u16>,
+    /// The page needs the pictures again.
+    pics_dirty: bool,
+}
+
+/// The longest profile picture (base64): a 96 px JPEG fits easily, and a
+/// direct message carries it with room to spare.
+pub const MAX_PIC: usize = 9_000;
+
+/// A profile picture we'll show: base64 of a JPEG, not too big.
+pub fn valid_pic(b64: &str) -> bool {
+    b64.len() <= MAX_PIC && b64.starts_with("/9j/") && b64.len() % 4 == 0 && b64.bytes().all(|b| b.is_ascii_alphanumeric() || b"+/=".contains(&b))
 }
 
 impl Default for Voip {
@@ -435,6 +455,11 @@ impl Default for Voip {
             mv: moves::Moves::default(),
             direct_ok: false,
             directs: Vec::new(),
+            muted_before_deaf: false,
+            my_pic: if cfg!(test) { String::new() } else { crate::prefs::load("avatar").as_str().filter(|p| valid_pic(p)).unwrap_or("").to_string() },
+            pics: HashMap::new(),
+            pic_sent: Default::default(),
+            pics_dirty: true,
         }
     }
 }
@@ -527,6 +552,12 @@ impl Voip {
         self.members.clear();
         self.speaking.clear();
         self.pings.clear();
+        self.muted_before_deaf = false;
+        if !self.pics.is_empty() || !self.pic_sent.is_empty() {
+            self.pics.clear();
+            self.pic_sent.clear();
+            self.pics_dirty = true;
+        }
         self.link = Link::default();
         forget_previews(self.gen);
         self.is_host = false;
@@ -1231,6 +1262,80 @@ impl Voip {
         }
     }
 
+    /// The mute button (or its keybind): unmutes, undeafening too if deafened.
+    pub fn toggle_mute(&mut self) {
+        if self.deaf {
+            self.muted_before_deaf = false;
+            self.set_mute(false, false);
+        } else {
+            self.set_mute(!self.muted, false);
+        }
+    }
+
+    /// The deafen button (or its keybind): back from deafened, you're muted
+    /// again only if you were before.
+    pub fn toggle_deaf(&mut self) {
+        if self.deaf {
+            let muted = std::mem::take(&mut self.muted_before_deaf);
+            self.set_mute(muted, false);
+        } else {
+            self.muted_before_deaf = self.muted;
+            self.set_mute(true, true);
+        }
+    }
+
+    // --------------------------------------------------- profile pictures
+
+    /// A new profile picture (empty: none). Everyone in the room gets it again.
+    pub fn set_pic(&mut self, b64: &str) {
+        let b64 = if valid_pic(b64) { b64 } else { "" };
+        if b64 == self.my_pic {
+            return;
+        }
+        self.my_pic = b64.to_string();
+        self.pic_sent.clear();
+        self.pics_dirty = true;
+        self.send_pics();
+    }
+
+    /// The page reloaded: it needs the pictures again.
+    pub fn pics_again(&mut self) {
+        self.pics_dirty = true;
+    }
+
+    /// Sends our picture to whoever in the room doesn't have it yet, each
+    /// sealed with the pair key we share with them (the host can't open it).
+    /// Someone whose pair key isn't there yet gets it on a later try.
+    fn send_pics(&mut self) {
+        if !self.direct_ok || !self.is_live() {
+            return;
+        }
+        let want: Vec<u16> = self
+            .members
+            .iter()
+            .filter_map(|m| m["id"].as_u64().map(|i| i as u16))
+            .filter(|i| *i != self.me && !self.pic_sent.contains(i))
+            .collect();
+        if want.is_empty() {
+            return;
+        }
+        let msg = json!({ "k": "avatar", "img": self.my_pic });
+        for to in want {
+            if self.direct(to, &msg) {
+                self.pic_sent.insert(to);
+            }
+        }
+    }
+
+    /// The pictures, for the page, when they changed.
+    pub fn take_pics(&mut self) -> Option<Value> {
+        if !std::mem::take(&mut self.pics_dirty) {
+            return None;
+        }
+        let others: serde_json::Map<String, Value> = self.pics.iter().map(|(id, p)| (id.to_string(), json!(p))).collect();
+        Some(json!({ "type": "pics", "me": self.my_pic, "others": others }))
+    }
+
     /// Push to talk: the key went down (true) or up. The mic follows at once.
     pub fn push_to_talk(&self, held: bool) {
         self.audio.set_ptt_held(held);
@@ -1813,6 +1918,13 @@ impl Voip {
         if gen != self.gen {
             return None;
         }
+        let out = self.on_event_inner(ev);
+        // New members, or a pair key that just came: they get our picture.
+        self.send_pics();
+        out
+    }
+
+    fn on_event_inner(&mut self, ev: VoipEvent) -> Option<Value> {
         match ev {
             VoipEvent::Welcome(w) => {
                 self.st = "live";
@@ -1862,7 +1974,15 @@ impl Voip {
                             c.sealing.crypt.open_dm(from, &direct_aad(from, self.me), enc)
                         });
                         if let Some(v) = opened.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object) {
-                            if self.directs.len() < 256 {
+                            if v["k"] == "avatar" {
+                                let img = v["img"].as_str().unwrap_or("");
+                                let changed = if valid_pic(img) {
+                                    self.pics.insert(from, img.to_string()).as_deref() != Some(img)
+                                } else {
+                                    self.pics.remove(&from).is_some()
+                                };
+                                self.pics_dirty |= changed;
+                            } else if self.directs.len() < 256 {
                                 self.directs.push((from, v));
                             }
                         }
@@ -1886,6 +2006,11 @@ impl Voip {
                         // DM timers of people who left.
                         let here: Vec<u64> = self.members.iter().filter_map(|x| x["id"].as_u64()).collect();
                         self.dm_timers.retain(|id, _| here.contains(&(*id as u64)));
+                        // Pictures of people who left (an id can be someone else's later).
+                        self.pic_sent.retain(|id| here.contains(&(*id as u64)));
+                        let before = self.pics.len();
+                        self.pics.retain(|id, _| here.contains(&(*id as u64)));
+                        self.pics_dirty |= self.pics.len() != before;
                         // Stop watching shares that have ended.
                         let live: Vec<u16> = self.watching.iter().copied().filter(|w| self.members.iter().any(|x| x["id"] == *w && !x["screen"].is_null())).collect();
                         if live.len() != self.watching.len() {
@@ -2458,5 +2583,47 @@ impl Voip {
             "previews": self.previews.iter().filter(|(_, ok)| **ok).map(|(aid, _)| *aid).collect::<Vec<_>>(),
             "gains": self.gains.iter().map(|(id, g)| (id.to_string(), json!(g))).collect::<serde_json::Map<_, _>>(),
         })
+    }
+}
+
+#[cfg(test)]
+mod pic_and_mute_tests {
+    use super::*;
+
+    #[test]
+    fn mute_and_deafen_toggle_like_the_buttons() {
+        let mut v = Voip::default();
+        v.toggle_mute();
+        assert!(v.muted && !v.deaf);
+        v.toggle_mute();
+        assert!(!v.muted);
+        // Deafen mutes; undeafen puts the mic back as it was.
+        v.toggle_deaf();
+        assert!(v.muted && v.deaf);
+        v.toggle_deaf();
+        assert!(!v.muted && !v.deaf);
+        v.toggle_mute();
+        v.toggle_deaf();
+        v.toggle_deaf();
+        assert!(v.muted && !v.deaf, "muted before deafening stays muted after");
+        // Unmuting while deafened undeafens too.
+        v.toggle_deaf();
+        v.toggle_mute();
+        assert!(!v.muted && !v.deaf);
+    }
+
+    #[test]
+    fn only_small_jpegs_are_pictures() {
+        assert!(valid_pic("/9j/4AAQSkZJRgABAQ=="));
+        assert!(!valid_pic(""));
+        assert!(!valid_pic("iVBORw0KGgo="), "not a JPEG");
+        assert!(!valid_pic("/9j/<script>"));
+        assert!(!valid_pic(&format!("/9j/{}", "A".repeat(MAX_PIC))));
+        let mut v = Voip::default();
+        v.set_pic("/9j/4AAQSkZJRgABAQ==");
+        assert_eq!(v.take_pics().unwrap()["me"], "/9j/4AAQSkZJRgABAQ==");
+        assert!(v.take_pics().is_none(), "only when changed");
+        v.set_pic("junk");
+        assert_eq!(v.take_pics().unwrap()["me"], "");
     }
 }

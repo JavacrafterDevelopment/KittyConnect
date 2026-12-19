@@ -1742,6 +1742,30 @@ function initials(name) {
   return ((parts[0] || '?')[0] + (parts.length > 1 ? parts[parts.length - 1][0] : '')).toUpperCase();
 }
 
+/* Profile pictures: ours, and room members' by id. They come sealed to
+   this PC alone (the host can't see them); only plain JPEG base64 gets here. */
+let myPic = '';
+let pics = {};
+function picOf(id) {
+  if (id == null) return '';
+  return voipState && id === voipState.me ? myPic : (pics[id] || '');
+}
+function picUrl(b64) {
+  return b64 && /^[A-Za-z0-9+/=]+$/.test(b64) ? `url(data:image/jpeg;base64,${b64})` : '';
+}
+// Added to an avatar's style: the picture over the initials.
+function picStyle(id) {
+  const u = picUrl(picOf(id));
+  return u ? `;background-image:${u};background-size:cover;background-position:center;color:transparent` : '';
+}
+function setPicEl(el, b64) {
+  const u = picUrl(b64);
+  el.style.backgroundImage = u;
+  el.style.backgroundSize = u ? 'cover' : '';
+  el.style.backgroundPosition = u ? 'center' : '';
+  el.style.color = u ? 'transparent' : '';
+}
+
 function hue(name) {
   let h = 0;
   for (const c of String(name || '')) h = (h * 31 + c.charCodeAt(0)) >>> 0;
@@ -1875,7 +1899,7 @@ function tile(m, v, speaking) {
       ${thumb ? `<img class="tile-thumb" src="${thumb}" alt="">` : ''}
       <div class="tile-top">${top.join('')}</div>
       ${seen}
-      <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+      <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}${picStyle(m.id)}">${esc(initials(m.name))}</span>
       <span class="tile-name"><span>${esc(m.name)}${you ? ' (you)' : ''}</span>${icons}</span>
     </div>`;
 }
@@ -1958,7 +1982,7 @@ function renderChannelTree(v, speaking) {
     const unread = !active ? v.chat.filter((x) => x.dm === id && !x.system && x.from !== v.me && (x.id || 0) > seen).length : 0;
     return `
       <div class="dc-ch-item dc-dm-item${active ? ' active' : ''}${unread ? ' unread' : ''}${m ? '' : ' gone'}" data-tc="${conv}" title="${m ? `Direct messages with ${esc(name)} (end-to-end encrypted)` : `${esc(name)} left the room`}">
-        <span class="avatar small" style="--h:${hue(name)}">${esc(initials(name))}</span>
+        <span class="avatar small" style="--h:${hue(name)}${m ? picStyle(id) : ''}">${esc(initials(name))}</span>
         <span class="dc-ch-name">${esc(name)}</span>
         ${(v.dmTimers || {})[id] ? '<span class="dc-ch-timer" title="Disappearing messages">⏱</span>' : ''}
         ${unread ? `<span class="dc-unread-pill">${unread > 99 ? '99+' : unread}</span>` : ''}
@@ -1984,7 +2008,7 @@ function renderChannelTree(v, speaking) {
         : '';
       return `
         <div class="dc-vc-member" data-member="${m.id}" title="Right-click for options">
-          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}${picStyle(m.id)}">${esc(initials(m.name))}</span>
           <span class="dc-vc-mname">${esc(m.name)}</span>
           ${icons}${live}
         </div>`;
@@ -2030,6 +2054,7 @@ function renderDock(v, speaking) {
   const meName = v.name || myName || 'You';
   $('voip-me-avatar').textContent = initials(meName);
   $('voip-me-avatar').style.setProperty('--h', hue(meName));
+  setPicEl($('voip-me-avatar'), myPic);
   $('voip-me-avatar').classList.toggle('speaking', speaking.includes(v.me));
   $('voip-me-name').textContent = meName;
   $('voip-me-status').textContent = v.deaf ? 'Deafened' : v.muted ? 'Muted' : v.inVoice ? 'In voice' : 'Online';
@@ -2171,7 +2196,7 @@ function renderMessages(v, chObj) {
         ${replyHtml}
         ${grouped
           ? `<span class="dc-gutter-time">${time(m.ts)}</span>`
-          : `<span class="avatar dc-msg-av" data-member="${m.from}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+          : `<span class="avatar dc-msg-av" data-member="${m.from}" style="--h:${hue(m.name)}${(v.members || []).some((x) => x.id === m.from) ? picStyle(m.from) : ''}">${esc(initials(m.name))}</span>
              <div class="dc-msg-head">
                <span class="dc-msg-name" data-member="${m.from}" style="--h:${hue(m.name)}">${esc(m.name)}</span>
                ${isHostAuthor ? '<span class="dc-msg-host">Host</span>' : ''}
@@ -2234,7 +2259,7 @@ function renderMembersSidebar(v, speaking) {
     return `
       <div class="dc-mem-row${wait ? ' connecting' : ''}${wait && wait.slow ? ' slow' : ''}" data-member="${m.id}" title="Right-click for options">
         <span class="dc-av-wrap">
-          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>
+          <span class="avatar${speaking.includes(m.id) ? ' speaking' : ''}" style="--h:${hue(m.name)}${picStyle(m.id)}">${esc(initials(m.name))}</span>
           <span class="dc-status-dot ${wait ? 'idle' : 'online'}"></span>
         </span>
         <div class="dc-mem-info">
@@ -2354,7 +2379,6 @@ function renderVoip(v) {
     $('voip-search').value = '';
     hide($('voip-search-clear'), true);
     hide($('voip-search-panel'), true);
-    mutedBeforeDeaf = false;
     clearReply();
     closeAllVoipPopovers();
     return;
@@ -2707,27 +2731,10 @@ document.querySelectorAll('[data-close-modal]').forEach((b) => {
 
 /* ---- Dock, Voice Stage & Header Controls ---- */
 
-let mutedBeforeDeaf = false;
-const toggleMute = () => {
-  if (!voipState) return;
-  if (voipState.deaf) {
-    mutedBeforeDeaf = false;
-    post({ cmd: 'voip.mute', muted: false, deaf: false });
-  } else {
-    post({ cmd: 'voip.mute', muted: !voipState.muted, deaf: false });
-  }
-};
-const toggleDeaf = () => {
-  if (!voipState) return;
-  if (!voipState.deaf) {
-    mutedBeforeDeaf = !!voipState.muted;
-    post({ cmd: 'voip.mute', muted: true, deaf: true });
-  } else {
-    const muted = mutedBeforeDeaf;
-    mutedBeforeDeaf = false;
-    post({ cmd: 'voip.mute', muted, deaf: false });
-  }
-};
+// The app toggles (it knows whether to unmute after undeafening), so a
+// button, a keybind and the overlay all agree.
+const toggleMute = () => { if (voipState) post({ cmd: 'voip.toggle', what: 'mute' }); };
+const toggleDeaf = () => { if (voipState) post({ cmd: 'voip.toggle', what: 'deaf' }); };
 const leaveVoice = () => post({ cmd: 'voip.voice', on: false });
 
 $('voip-mute').addEventListener('click', toggleMute);
@@ -3171,6 +3178,7 @@ function onRing(msg) {
   ringFrom = msg;
   $('ring-avatar').style.setProperty('--h', hue(msg.name || '?'));
   $('ring-avatar').textContent = initials(msg.name || '?');
+  setPicEl($('ring-avatar'), picOf(msg.from));
   $('ring-text').innerHTML = `<b>${esc(msg.name)}</b> is calling you into voice`;
   hide($('ring-toast'), false);
   tones(SOUND_RING);
@@ -4294,7 +4302,7 @@ function openMenu(m, x, y) {
   const you = m.id === v.me;
   const g = v.gains[m.id];
   const s = savedVolume(m.name) || { vol: g == null || g === 0 ? 1 : g, muted: g === 0 };
-  const parts = [`<div class="ctx-title"><span class="avatar" style="--h:${hue(m.name)}">${esc(initials(m.name))}</span>${esc(m.name)}</div>`];
+  const parts = [`<div class="ctx-title"><span class="avatar" style="--h:${hue(m.name)}${picStyle(m.id)}">${esc(initials(m.name))}</span>${esc(m.name)}</div>`];
   if (!you) {
     parts.push(`
       <button class="ctx-item" data-dm="${m.id}">Message</button>
@@ -4611,6 +4619,7 @@ function openName(required) {
   const input = $('name-input');
   input.value = required ? '' : myName;
   input.placeholder = randomName();
+  renderNamePic();
   hide($('name-modal'), false);
   setTimeout(() => { input.focus(); input.select(); }, 30);
 }
@@ -4620,6 +4629,7 @@ function setMe(name) {
   $('me-name').textContent = name;
   $('me-avatar').textContent = initials(name);
   $('me-avatar').style.setProperty('--h', hue(name));
+  setPicEl($('me-avatar'), myPic);
   hide($('me-chip'), !name);
 }
 
@@ -4631,6 +4641,66 @@ $('name-form').addEventListener('submit', (e) => {
   setMe(name);
   hide($('name-modal'), true);
 });
+// Profile picture: cropped square, 96 px, as a JPEG small enough to send
+// sealed to each member (the app checks it again).
+const PIC_SIZE = 96;
+const PIC_MAX = 9000;
+function renderNamePic() {
+  const name = $('name-input').value.trim() || myName || $('name-input').placeholder || '?';
+  const el = $('name-pic');
+  el.textContent = initials(name);
+  el.style.setProperty('--h', hue(name));
+  setPicEl(el, myPic);
+  hide($('name-pic-clear'), !myPic);
+}
+function makePic(file) {
+  return new Promise((resolve, reject) => {
+    const url = URL.createObjectURL(file);
+    const img = new Image();
+    img.onload = () => {
+      URL.revokeObjectURL(url);
+      const side = Math.min(img.naturalWidth, img.naturalHeight);
+      if (!side) return reject(new Error('empty'));
+      const c = document.createElement('canvas');
+      c.width = c.height = PIC_SIZE;
+      const g = c.getContext('2d');
+      g.fillStyle = '#fff';
+      g.fillRect(0, 0, PIC_SIZE, PIC_SIZE);
+      g.imageSmoothingQuality = 'high';
+      g.drawImage(img, (img.naturalWidth - side) / 2, (img.naturalHeight - side) / 2, side, side, 0, 0, PIC_SIZE, PIC_SIZE);
+      for (let q = 0.9; q > 0.2; q -= 0.1) {
+        const b64 = c.toDataURL('image/jpeg', q).split(',')[1] || '';
+        if (b64.length <= PIC_MAX) return resolve(b64);
+      }
+      reject(new Error('too big'));
+    };
+    img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('bad image')); };
+    img.src = url;
+  });
+}
+$('name-pic-pick').addEventListener('click', () => $('name-pic-file').click());
+$('name-pic-file').addEventListener('change', async (e) => {
+  const file = e.target.files && e.target.files[0];
+  e.target.value = '';
+  if (!file) return;
+  try {
+    myPic = await makePic(file);
+    post({ cmd: 'avatar.set', img: myPic });
+    setPicEl($('me-avatar'), myPic);
+    renderNamePic();
+    if (voipState) renderVoip(voipState);
+  } catch (_) {
+    $('name-pic-desc').textContent = "That picture couldn't be opened. Try a PNG or JPEG.";
+  }
+});
+$('name-pic-clear').addEventListener('click', () => {
+  myPic = '';
+  post({ cmd: 'avatar.set', img: '' });
+  setPicEl($('me-avatar'), '');
+  renderNamePic();
+  if (voipState) renderVoip(voipState);
+});
+$('name-input').addEventListener('input', renderNamePic);
 $('name-shuffle').addEventListener('click', () => {
   $('name-input').value = '';
   $('name-input').placeholder = randomName();
@@ -4705,11 +4775,6 @@ window.onHost = (msg) => {
       kb = msg;
       renderKeybinds();
       break;
-    // A keybind from any app: the same as clicking the button.
-    case 'keybind':
-      if (msg.action === 'mute') toggleMute();
-      if (msg.action === 'deafen') toggleDeaf();
-      break;
     case 'ptt':
       pttTick(!!msg.held);
       if (voipState) { voipState.pttHeld = !!msg.held; renderVoiceState(voipState); }
@@ -4747,6 +4812,13 @@ window.onHost = (msg) => {
       break;
     case 'voipRing':
       onRing(msg);
+      break;
+    case 'pics':
+      myPic = msg.me || '';
+      pics = msg.others || {};
+      setPicEl($('me-avatar'), myPic);
+      renderNamePic();
+      if (voipState) renderVoip(voipState);
       break;
     case 'preview':
       onPreview(msg);
@@ -5626,6 +5698,12 @@ function demo(msg) {
     case 'voip.mute':
       v.muted = !!msg.muted;
       v.deaf = !!msg.deaf;
+      if (me) { me.muted = v.muted; me.deaf = v.deaf; }
+      break;
+    case 'voip.toggle':
+      if (msg.what === 'deaf') {
+        if (v.deaf) { v.deaf = false; v.muted = !!v.mutedBeforeDeaf; } else { v.mutedBeforeDeaf = !!v.muted; v.deaf = true; v.muted = true; }
+      } else if (v.deaf) { v.deaf = false; v.muted = false; } else v.muted = !v.muted;
       if (me) { me.muted = v.muted; me.deaf = v.deaf; }
       break;
     case 'voip.watch':

@@ -74,7 +74,7 @@
       </div>
 
       <!-- Your name, picked when the app opens; click to change it. -->
-      <button class="namechip" id="me-chip" title="Your name. Click to change it.">
+      <button class="namechip" id="me-chip" title="Your name and picture. Click to change them.">
         <span class="avatar small" id="me-avatar"></span>
         <span id="me-name"></span>
       </button>
@@ -1468,6 +1468,18 @@
       <p class="set-desc">Your name shows in VOIP rooms, and to the host of any port or file share
         you join, next to how you're connected. It only travels inside the encrypted
         <b>TailCat</b> tunnel.</p>
+      <div class="picrow">
+        <span class="avatar pic-big" id="name-pic"></span>
+        <span class="pic-text">
+          <span class="set-title">Profile picture</span>
+          <span class="set-desc" id="name-pic-desc">People in your rooms see it. It goes to each of them end-to-end encrypted, so the host can't see it either.</span>
+        </span>
+        <span class="pic-btns">
+          <button type="button" class="btn small" id="name-pic-pick">Choose</button>
+          <button type="button" class="btn small ghost hide" id="name-pic-clear">Remove</button>
+        </span>
+        <input type="file" id="name-pic-file" accept="image/png,image/jpeg,image/webp,image/gif,image/bmp" hidden>
+      </div>
       <div class="namerow">
         <input id="name-input" class="input" maxlength="32" spellcheck="false" autocomplete="off">
         <button type="button" class="btn small ghost" id="name-shuffle" title="Suggest another name">Shuffle</button>
