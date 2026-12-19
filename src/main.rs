@@ -24,6 +24,7 @@ mod icon;
 mod lan;
 mod loopback;
 mod mount;
+mod notify;
 mod overlay;
 mod peers;
 mod portable;
@@ -80,6 +81,9 @@ pub enum UserEvent {
     /// One of your keybinds (push to talk, toggle mute, toggle deafen).
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     Keybind(keybinds::Action),
+    /// A desktop notification was clicked: its tag (the conversation).
+    #[cfg_attr(not(windows), allow(dead_code))]
+    NotifyClick(String),
     /// The overlay's hotkey was pressed.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     OverlayHotkey,
@@ -743,6 +747,13 @@ fn main() {
                     keybinds::Action::Mute => send(&webview, json!({ "type": "keybind", "action": "mute" })),
                     keybinds::Action::Deafen => send(&webview, json!({ "type": "keybind", "action": "deafen" })),
                 }
+                false
+            }
+            Event::UserEvent(UserEvent::NotifyClick(tag)) => {
+                window.set_visible(true);
+                window.set_minimized(false);
+                window.set_focus();
+                send(&webview, json!({ "type": "notifyOpen", "tag": tag }));
                 false
             }
             Event::UserEvent(UserEvent::OverlayHotkey) => {
@@ -1425,6 +1436,20 @@ impl App {
                 if !window.is_visible() {
                     window.set_visible(true);
                     window.set_focus();
+                }
+            }
+            // A mention or DM the page decided to tell you about. Not when
+            // you're already looking at that conversation.
+            "notify" => {
+                let focused = window.is_focused() && window.is_visible() && !window.is_minimized();
+                if !(focused && msg["viewing"] == true) {
+                    notify::show(
+                        notify::Note { title: notify::clip(&s("title"), 80), body: notify::clip(&s("body"), 160), tag: s("tag") },
+                        &self.proxy,
+                    );
+                    if !focused {
+                        window.request_user_attention(Some(tao::window::UserAttentionType::Informational));
+                    }
                 }
             }
             "window" => match s("action").as_str() {
