@@ -4915,14 +4915,19 @@ function rcFlush() {
   for (let i = 0; i < ev.length; i += 48) post({ cmd: 'remote.input', ev: ev.slice(i, i + 48) });
 }
 
-// Moves are trimmed to one per frame; clicks and keys all go, in order.
+// Moves are trimmed to one per frame; clicks, keys and the wheel go right
+// away, in order, with the last move just before them so they land where the
+// pointer is.
 function rcSend(e) {
-  if (e.t === 'm') rcMove = e;
-  else {
-    if (rcMove) { rcQueue.push(rcMove); rcMove = null; }
-    rcQueue.push(e);
+  if (e.t === 'm') {
+    rcMove = e;
+    if (!rcFrame) rcFrame = requestAnimationFrame(rcFlush);
+    return;
   }
-  if (!rcFrame) rcFrame = requestAnimationFrame(rcFlush);
+  if (rcMove) { rcQueue.push(rcMove); rcMove = null; }
+  rcQueue.push(e);
+  if (rcFrame) { cancelAnimationFrame(rcFrame); rcFrame = 0; }
+  rcFlush();
 }
 
 // Lets go of everything we hold on their side (focus left, or it ended).
@@ -4959,15 +4964,22 @@ $('voip-stage').addEventListener('pointerdown', (e) => {
   rcLastXY = p;
   rcSend({ t: 'b', b, d: true, x: p.x, y: p.y });
 });
-$('voip-stage').addEventListener('pointerup', (e) => {
-  const pane = rcPane(e.target);
+// A button let go anywhere (even off their screen, or after the page redrew
+// it) is let go on their side too, so nothing stays held down there.
+window.addEventListener('pointerup', (e) => {
   const b = rcButton(e.button);
-  if (!pane || !rcButtonsDown.has(b)) return;
-  e.preventDefault();
-  const p = rcPoint(pane, e);
+  if (!rc.ctl || !rcButtonsDown.has(b)) return;
+  const pane = document.querySelector(`.stream.controlling[data-stream="${rc.ctl.peer}"]`);
+  if (rcPane(e.target)) e.preventDefault();
+  const p = pane ? rcPoint(pane, e) : rcLastXY;
   rcButtonsDown.delete(b);
   rcSend({ t: 'b', b, d: false, x: p.x, y: p.y });
-});
+}, true);
+window.addEventListener('pointercancel', () => {
+  if (!rc.ctl) return;
+  for (const b of rcButtonsDown) rcSend({ t: 'b', b, d: false, x: rcLastXY.x, y: rcLastXY.y });
+  rcButtonsDown.clear();
+}, true);
 $('voip-stage').addEventListener('contextmenu', (e) => { if (rcPane(e.target) && !rcOnUi(e.target)) e.preventDefault(); });
 $('voip-stage').addEventListener('auxclick', (e) => { if (rcPane(e.target)) e.preventDefault(); });
 $('voip-stage').addEventListener('wheel', (e) => {

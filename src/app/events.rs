@@ -247,6 +247,7 @@ impl App {
             self.set_status(text, kind);
             changed = true;
         }
+        changed |= self.hub.expire_scans();
         if let Some(id) = self.hub.open_due() {
             self.open_saved_hub(&id);
             changed = true;

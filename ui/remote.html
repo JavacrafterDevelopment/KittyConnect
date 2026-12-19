@@ -20,14 +20,14 @@
     body { font-family: var(--sans); color: var(--ink); font-size: 13px; user-select: none; cursor: default; }
     .hide { display: none !important; }
 
-    /* ---- the glow: blue edges at 60%, so the screen stays easy to see */
-    #glow { position: fixed; inset: 0; pointer-events: none; opacity: .6; }
-    #glow::before {
-      content: ""; position: absolute; inset: 0; border: 5px solid #3D7DFF; border-radius: 2px;
-      box-shadow: inset 0 0 30px 12px rgba(61, 125, 255, 1), inset 0 0 90px 30px rgba(61, 125, 255, .5);
-      animation: breathe 2.6s ease-in-out infinite;
-    }
-    @keyframes breathe { 0%, 100% { opacity: .9; } 50% { opacity: 1; } }
+    /* ---- the glow: one strip per edge of the screen, blue at 60% fading
+       inward, so the screen stays easy to see. Nothing moves: a moving glow
+       made the whole screen redraw all the time and slowed the computer. */
+    #glow { position: fixed; inset: 0; pointer-events: none; opacity: .6; --c: 61, 125, 255; }
+    #glow.top    { background: linear-gradient(to bottom, rgb(var(--c)) 0, rgb(var(--c)) 4px, rgba(var(--c), .55) 10px, rgba(var(--c), 0) 100%); }
+    #glow.bottom { background: linear-gradient(to top,    rgb(var(--c)) 0, rgb(var(--c)) 4px, rgba(var(--c), .55) 10px, rgba(var(--c), 0) 100%); }
+    #glow.left   { background: linear-gradient(to right,  rgb(var(--c)) 0, rgb(var(--c)) 4px, rgba(var(--c), .55) 10px, rgba(var(--c), 0) 100%); }
+    #glow.right  { background: linear-gradient(to left,   rgb(var(--c)) 0, rgb(var(--c)) 4px, rgba(var(--c), .55) 10px, rgba(var(--c), 0) 100%); }
 
     /* ---- the stop pill at the bottom */
     #pill {
@@ -35,8 +35,7 @@
       background: var(--card); border: 1px solid rgba(79, 139, 255, .65); border-radius: 999px;
       box-shadow: 0 10px 30px rgba(0, 0, 0, .45), 0 0 0 3px rgba(79, 139, 255, .18);
     }
-    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 4px rgba(79, 139, 255, .25); flex: 0 0 auto; animation: pulse 1.6s ease-in-out infinite; }
-    @keyframes pulse { 50% { box-shadow: 0 0 0 7px rgba(79, 139, 255, .08); } }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--blue); box-shadow: 0 0 0 4px rgba(79, 139, 255, .25); flex: 0 0 auto; }
     .pill-text { flex: 1; min-width: 0; line-height: 1.3; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
     .pill-text b { font-weight: 650; }
     .kbd { display: inline-block; padding: 1px 7px; margin: 0 1px; border: 1px solid var(--rule); border-bottom-width: 2px; border-radius: 6px; font-size: 12px; color: var(--ink); background: rgba(255, 255, 255, .06); font-weight: 600; }
@@ -111,6 +110,7 @@
 <script>
 'use strict';
 const KIND = '{{KIND}}';
+const EDGE = '{{EDGE}}';
 const $ = (id) => document.getElementById(id);
 const post = (m) => { if (window.ipc) window.ipc.postMessage(JSON.stringify(m)); };
 const hide = (el, h) => el.classList.toggle('hide', !!h);
@@ -178,6 +178,7 @@ window.onHost = (m) => {
 };
 
 hide($(KIND), false);
+if (KIND === 'glow') $('glow').classList.add(EDGE);
 if (KIND === 'ask') {
   boxes[0].focus();
   tickTimer = setInterval(() => { if (left > 0) { left -= 1; showLeft(); } }, 1000);
