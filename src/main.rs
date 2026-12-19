@@ -698,6 +698,7 @@ fn main() {
     let mut overlay = overlay::Overlay::new(proxy.clone());
     let mut remote = remote::Remote::new(proxy.clone());
     let mut keys = keybinds::Keybinds::new(proxy.clone());
+    share::load_download_prefs();
     let mut app = App::new(proxy);
     // The name from last time, so nobody is asked again.
     let name = saved_name();
@@ -836,6 +837,7 @@ fn main() {
                     if msg["cmd"] == "ready" {
                         send(&webview, overlay.config_json());
                         send(&webview, keys.page_json());
+                        send(&webview, share::download_prefs_json());
                     }
                     // Screen video chunks, typing pings, theme changes, and tab switches change nothing in the full snapshot.
                     !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page" | "theme.set"))
@@ -1522,6 +1524,10 @@ impl App {
                     self.recv.st = St::Starting;
                     share::fetch_list(self.recv.port, self.recv.cancel.clone(), self.proxy.clone());
                 }
+            }
+            "downloads.config" => {
+                share::set_download_prefs(&msg["config"]);
+                send(webview, share::download_prefs_json());
             }
             "recv.get" => {
                 let id = msg["id"].as_u64().unwrap_or(0);

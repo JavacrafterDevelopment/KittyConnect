@@ -161,6 +161,20 @@ impl App {
                     s.speed.update(done);
                 }
             }
+            RecvEvent::Retrying { id, done, total, wait } => {
+                if let Some(s) = self.recv.states.get_mut(&id) {
+                    s.st = "retrying";
+                    s.done = done;
+                    s.total = total;
+                    s.error = format!("Connection dropped. Trying again in {wait} s, from {}%.", (done * 100).checked_div(total).unwrap_or(0));
+                }
+            }
+            RecvEvent::Checking { id } => {
+                if let Some(s) = self.recv.states.get_mut(&id) {
+                    s.st = "checking";
+                    s.done = s.total;
+                }
+            }
             RecvEvent::Done { id, result } => {
                 let name = self.recv.files.iter().find(|f| f.id == id).map(|f| f.name.clone()).unwrap_or_default();
                 if let Some(s) = self.recv.states.get_mut(&id) {
