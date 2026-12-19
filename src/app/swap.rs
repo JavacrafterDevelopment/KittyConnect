@@ -318,12 +318,14 @@ impl App {
 
     /// After anything changed: the code goes out once the tunnel is up, our
     /// drive for theirs is asked for once it answers, and it ends with the room.
-    pub(crate) fn swap_check(&mut self, _cfg: &Config) {
-        let Some(s) = self.swap.as_ref() else { return };
+    /// True when something the page shows changed.
+    pub(crate) fn swap_check(&mut self, _cfg: &Config) -> bool {
+        let Some(s) = self.swap.as_ref() else { return false };
         let peer = s.peer;
         if !self.voip.is_live() || self.voip.member_name(peer).is_none() {
             let gone = self.voip.is_live().then(|| format!("{} left, so the Swap Folder closed.", s.name));
-            return self.swap_end(gone);
+            self.swap_end(gone);
+            return true;
         }
         let mut send_code = None;
         let mut map = None;
@@ -358,8 +360,10 @@ impl App {
             if let Some(s) = self.swap.as_ref() {
                 self.voip.direct(s.peer, &json!({ "k": "swap.end" }));
             }
-            return self.swap_end(Some(e));
+            self.swap_end(Some(e));
+            return true;
         }
+        let changed = send_code.is_some() || map.is_some();
         if let Some((code, ram)) = send_code {
             let title = format!("Swap Folder from {}", self.name);
             if self.voip.direct(peer, &json!({ "k": "swap.offer", "code": code, "ram": ram, "title": title })) {
@@ -374,6 +378,12 @@ impl App {
             }
             self.mount_map(key);
         }
+        changed
+    }
+
+    /// A Swap Folder is open (its numbers change by themselves: refreshed each second).
+    pub(crate) fn swap_open_now(&self) -> bool {
+        self.swap.is_some()
     }
 
     /// For the page.

@@ -823,7 +823,7 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Tick) => {
                 remote.tick(&app.voip);
-                app.on_tick()
+                app.on_tick() | app.swap_open_now()
             }
             Event::UserEvent(UserEvent::Ping(target, result)) => app.on_ping(target, result),
             Event::UserEvent(UserEvent::Heard { share, heard }) => app.on_heard(share, heard),
@@ -942,7 +942,7 @@ fn main() {
         };
         // What no longer holds (a share ended, someone left) ends remote control.
         remote.check(&app.voip);
-        app.swap_check(&remote.config);
+        let changed = app.swap_check(&remote.config) || changed;
         if remote.take_dirty() {
             send(&webview, remote.page_json(&app.voip));
         }
