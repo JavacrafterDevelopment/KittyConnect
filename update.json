@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.1",
-      "published": "2026-12-18T16:42:10Z",
-      "notes": "## What's Changed\n* 0.21.1: saved rooms keep everyone's messages (keys travel in the room, guests, one timeline) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/26\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.0...v0.21.1",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.1",
+      "version": "0.21.2",
+      "published": "2026-12-19T04:29:42Z",
+      "notes": "## What's Changed\n* Remote control and Swap Folder from a stream's new actions tray (0.21.2) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/27\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.1...v0.21.2",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.2",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.1/KittyConnect-windows-x64.zip",
-        "size": 15254282,
-        "sha256": "b063ced8f36ed8b142cc7043b6daff5b5ead6167bccfdf724006407ae7775f0c"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.2/KittyConnect-windows-x64.zip",
+        "size": 15336533,
+        "sha256": "0b317f11affe5eea53e31f851e16e7f5e58f8f080417b68c0eb53da082ea0deb"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6094336,
-          "sha256": "507108f784a264a0aa91a949313a784abc55efa5f38e56dd8e949337242b94ee"
+          "size": 6287360,
+          "sha256": "18d9388e11a247c91bb20aee2caa12599fe4769375156263dae86868c146372c"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "8bf521dc53414e976b4c23370b1a5ee74a3d27ef79c927b86aa29eaecad78712"
+          "sha256": "c78a55511c296b7e546f774729298f3044f7cf25a357a4c0b15b09bcaf8f562b"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.21.1",
-      "published": "2026-12-18T16:42:10Z",
-      "notes": "## What's Changed\n* 0.21.1: saved rooms keep everyone's messages (keys travel in the room, guests, one timeline) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/26\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.0...v0.21.1",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.1",
+      "version": "0.21.2",
+      "published": "2026-12-19T04:29:42Z",
+      "notes": "## What's Changed\n* Remote control and Swap Folder from a stream's new actions tray (0.21.2) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/27\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.1...v0.21.2",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.2",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.1/KittyConnect-windows-x64.zip",
-        "size": 15254282,
-        "sha256": "b063ced8f36ed8b142cc7043b6daff5b5ead6167bccfdf724006407ae7775f0c"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.2/KittyConnect-windows-x64.zip",
+        "size": 15336533,
+        "sha256": "0b317f11affe5eea53e31f851e16e7f5e58f8f080417b68c0eb53da082ea0deb"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6094336,
-          "sha256": "507108f784a264a0aa91a949313a784abc55efa5f38e56dd8e949337242b94ee"
+          "size": 6287360,
+          "sha256": "18d9388e11a247c91bb20aee2caa12599fe4769375156263dae86868c146372c"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "8bf521dc53414e976b4c23370b1a5ee74a3d27ef79c927b86aa29eaecad78712"
+          "sha256": "c78a55511c296b7e546f774729298f3044f7cf25a357a4c0b15b09bcaf8f562b"
         },
         {
           "path": "Start KittyConnect.bat",
