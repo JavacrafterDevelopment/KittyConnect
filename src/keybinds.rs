@@ -142,6 +142,19 @@ impl Matcher {
         [&self.config.ptt, &self.config.mute, &self.config.deafen].iter().any(|c| c.iter().any(|k| is_mouse(k)))
     }
 
+    /// Forgets keys the OS says are up now. A key let go while Portside
+    /// couldn't see it (an admin window in front, the lock screen, Alt+Tab
+    /// eating it) would otherwise stay "held", and every later press of it
+    /// would look like the key repeating, so its keybind would never fire.
+    pub fn forget_released(&mut self, held: impl Fn(&str) -> bool) -> Vec<Action> {
+        self.down.retain(|d| held(d));
+        if self.talking && !keys::combo_held(&self.config.ptt, &self.down) {
+            self.talking = false;
+            return vec![Action::PttUp];
+        }
+        Vec::new()
+    }
+
     /// A key or button went down (true) or up: what that does.
     pub fn key(&mut self, name: &'static str, down: bool) -> Vec<Action> {
         let mut out = Vec::new();
@@ -288,6 +301,7 @@ mod os {
     use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::System::Threading::GetCurrentThreadId;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CallNextHookEx, GetMessageW, PostThreadMessageW, SetWindowsHookExW, UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLKHF_INJECTED,
         LLMHF_INJECTED, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL, WM_KEYDOWN, WM_KEYUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_QUIT,
@@ -299,10 +313,27 @@ mod os {
     type Fire = Box<dyn Fn(Action) + Send>;
     static STATE: Mutex<Option<(Matcher, Fire)>> = Mutex::new(None);
 
+    /// Is this key or button down now, as far as Windows knows? (In the hook,
+    /// that's from before the event being handled.)
+    fn held_now(name: &str) -> bool {
+        let vk = match name {
+            "Mouse3" => 0x04,
+            "Mouse4" => 0x05,
+            "Mouse5" => 0x06,
+            n => match keys::find(n) {
+                Some(k) => k.1 as i32,
+                None => return true,
+            },
+        };
+        unsafe { GetAsyncKeyState(vk) as u16 & 0x8000 != 0 }
+    }
+
     fn feed(name: &'static str, down: bool) {
         if let Ok(mut s) = STATE.lock() {
             if let Some((m, fire)) = s.as_mut() {
-                for a in m.key(name, down) {
+                let mut acts = if down { m.forget_released(held_now) } else { Vec::new() };
+                acts.extend(m.key(name, down));
+                for a in acts {
                     fire(a);
                 }
             }
@@ -421,6 +452,8 @@ mod os {
         fn CGEventGetIntegerValueField(event: Ref, field: u32) -> i64;
         fn CGEventGetFlags(event: Ref) -> u64;
         fn CGPreflightListenEventAccess() -> bool;
+        fn CGEventSourceKeyState(state: i32, key: u16) -> bool;
+        fn CGEventSourceButtonState(state: i32, button: u32) -> bool;
         fn CGRequestListenEventAccess() -> bool;
     }
 
@@ -471,6 +504,20 @@ mod os {
     unsafe impl Send for State {}
     static STATE: Mutex<Option<State>> = Mutex::new(None);
 
+    /// Is this key or button down now, as macOS's hardware state has it?
+    fn held_now(name: &str) -> bool {
+        const HID_STATE: i32 = 1;
+        match name {
+            "Mouse3" => unsafe { CGEventSourceButtonState(HID_STATE, 2) },
+            "Mouse4" => unsafe { CGEventSourceButtonState(HID_STATE, 3) },
+            "Mouse5" => unsafe { CGEventSourceButtonState(HID_STATE, 4) },
+            n => match keys::find(n) {
+                Some(k) => unsafe { CGEventSourceKeyState(HID_STATE, k.3) },
+                None => true,
+            },
+        }
+    }
+
     extern "C" fn tapped(_proxy: Ref, ty: u32, event: Ref, _info: Ref) -> Ref {
         let Ok(mut guard) = STATE.lock() else { return event };
         let Some(s) = guard.as_mut() else { return event };
@@ -481,12 +528,13 @@ mod os {
         if unsafe { CGEventGetIntegerValueField(event, SOURCE_USER_DATA) } == MAGIC {
             return event;
         }
-        let mut acts = Vec::new();
+        // Keys let go while the tap couldn't see them don't stay held.
+        let mut acts = if matches!(ty, KEY_DOWN | OTHER_DOWN) { s.m.forget_released(held_now) } else { Vec::new() };
         match ty {
             KEY_DOWN | KEY_UP => {
                 let kc = unsafe { CGEventGetIntegerValueField(event, KEYBOARD_KEYCODE) } as u16;
                 if let Some(name) = keys::from_mac(kc) {
-                    acts = s.m.key(name, ty == KEY_DOWN);
+                    acts.extend(s.m.key(name, ty == KEY_DOWN));
                 }
             }
             FLAGS_CHANGED => {
@@ -494,7 +542,7 @@ mod os {
                 if let Some(name) = keys::from_mac(kc) {
                     let flag = modifier_flag(name);
                     if flag != 0 {
-                        acts = s.m.key(name, unsafe { CGEventGetFlags(event) } & flag != 0);
+                        acts.extend(s.m.key(name, unsafe { CGEventGetFlags(event) } & flag != 0));
                     }
                 }
             }
@@ -506,7 +554,7 @@ mod os {
                     _ => None,
                 };
                 if let Some(name) = name {
-                    acts = s.m.key(name, ty == OTHER_DOWN);
+                    acts.extend(s.m.key(name, ty == OTHER_DOWN));
                 }
             }
             _ => {}
@@ -642,6 +690,15 @@ mod tests {
         assert_eq!(m.key("AltRight", false), vec![]);
         assert!(m.uses_mouse());
         assert!(!Matcher::new(Config { mute: s(&["KeyM"]), ..Config::default() }).uses_mouse());
+
+        // A key whose release was missed doesn't block its keybind for good.
+        let mut m = Matcher::new(Config { mute: s(&["F8"]), ptt: s(&["Mouse4"]), ..Config::default() });
+        assert_eq!(m.key("F8", true), vec![Action::Mute]);
+        assert_eq!(m.key("F8", true), vec![], "a held key repeating isn't another press");
+        assert_eq!(m.key("Mouse4", true), vec![Action::PttDown]);
+        // F8 and Mouse 4 were let go where we couldn't see.
+        assert_eq!(m.forget_released(|_| false), vec![Action::PttUp]);
+        assert_eq!(m.key("F8", true), vec![Action::Mute]);
     }
 
     #[test]

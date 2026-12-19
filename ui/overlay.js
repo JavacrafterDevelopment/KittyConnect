@@ -272,8 +272,8 @@ document.addEventListener('click', (e) => {
   switch (b.dataset.act) {
     case 'close': post({ cmd: 'close' }); break;
     case 'unpin': post({ cmd: 'pin', id: null }); break;
-    case 'mute': if (st) post({ cmd: 'voip.mute', muted: !st.muted, deaf: false }); break;
-    case 'deaf': if (st) post({ cmd: 'voip.mute', muted: st.muted, deaf: !st.deaf }); break;
+    case 'mute': if (st) post({ cmd: 'voip.toggle', what: 'mute' }); break;
+    case 'deaf': if (st) post({ cmd: 'voip.toggle', what: 'deaf' }); break;
     case 'reset':
       layout = JSON.parse(JSON.stringify(LAYOUT_DEFAULT));
       saveLayout();
