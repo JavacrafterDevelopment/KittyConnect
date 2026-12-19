@@ -338,6 +338,38 @@ TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
   viewer doing best falls behind (your own connection, or the host's, which
   everyone shares) is the bitrate lowered, down to a fifth of the chosen
   quality, until it can keep up; the stats say so while it's lowered.
+- **Actions under a stream you watch**: an arrow at the bottom of the
+  picture opens and closes a small tray (it remembers which you like).
+  - **Remote control**, for tech support: press it and Portside shows you a
+    random 4-digit code. The person sharing hears a sound and gets a box
+    asking for it (also in Portside's window): read it out, they type it, and
+    your mouse and keyboard over their picture now move, click, scroll and
+    type on their computer. Their screen's edges glow blue (at 60%, so they
+    still see everything) with "*you* are controlling your computer · Press
+    Ctrl + C to stop" and a Stop button; you see none of that, as it's
+    Portside's own window and those are left out of shares. It ends when
+    they press the stop keys on their own keyboard (Ctrl + C unless changed
+    in **Settings → Remote control**: any one to four keys, such as
+    Ctrl + Shift + Y), click Stop, stop sharing, either of you leaves, or
+    nothing is heard from you for 5 seconds. Keys Portside types for you
+    never count as the stop keys, so your own Ctrl + C is just a copy.
+    Safety: nothing starts without the code being typed on their side (the
+    request carries only a salted hash of it; 3 wrong tries or 60 seconds
+    end it, then that person waits 30 seconds to ask again); every request,
+    click and key is sealed with the two people's pair key, so the host can't
+    read, fake or replay them; only a whole-screen share made with Portside's
+    own picker can be controlled, and the pointer can't leave that screen.
+    Settings can turn requests off. Windows doesn't let any app click on an
+    administrator's window or a UAC prompt, or send Ctrl + Alt + Del; macOS
+    asks once for the Accessibility permission. Needs 0.21.2 or newer for the
+    host and both of you.
+  - **Swap Folder**: a temporary folder for the two of you, for moving files
+    over. It's held in memory on your PC (up to 2 GB, or half the memory
+    free; nothing written to disk), or, with **Keep Swap Folders on disk**,
+    in Portside's own folder. It's a Mounts share whose code goes sealed to
+    that one person only; they're asked first, and then it opens as a drive
+    on both computers. **Close and delete**, either of you leaving, or the
+    room ending deletes it all.
 - **Attach files** in chat with the **+** button, or drop them on the room,
   sent over the official TailCat TCP tunnel. Only **photos** (PNG, JPEG, GIF,
   WebP, BMP, AVIF, ICO) and **videos** (MP4, MOV, WebM, OGV) up to 250 MB go to

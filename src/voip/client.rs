@@ -1951,6 +1951,37 @@ mod tests {
         }
     }
 
+    /// Remote control and Swap Folder messages: sealed with the pair key,
+    /// passed by the room to the one member only, and bound to who sent them
+    /// to whom (the room can't hand one to anyone else, or back to its sender).
+    #[test]
+    fn direct_messages_reach_one_member_sealed() {
+        use crate::voip::direct_aad;
+        let room = RoomServer::start("Test").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let mut ann = Member::join(addr, "Ann", Some(&room.host_token));
+        let mut bo = Member::join(addr, "Bo", None);
+        let mut cy = Member::join(addr, "Cy", None);
+        assert_eq!(bo.welcome["direct"], true, "the room says it passes them");
+        pump_all(&mut [&mut ann, &mut bo, &mut cy]);
+        let plain = br#"{"k":"rc.ask","sid":"x"}"#;
+        let enc = bo.se.crypt.seal_dm(cy.id, &direct_aad(bo.id, cy.id), plain).expect("paired");
+        bo.send(json!({ "t": "direct", "to": cy.id, "enc": enc }));
+        // Not to yourself, and nothing that isn't sealed text.
+        bo.send(json!({ "t": "direct", "to": bo.id, "enc": enc }));
+        bo.send(json!({ "t": "direct", "to": cy.id, "enc": "not base64!" }));
+        pump_all(&mut [&mut ann, &mut bo, &mut cy]);
+        let got: Vec<&Value> = cy.seen.iter().filter(|m| m["t"] == "direct").collect();
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0]["from"].as_u64(), Some(bo.id as u64));
+        let opened = cy.se.crypt.open_dm(bo.id, &direct_aad(bo.id, cy.id), got[0]["enc"].as_str().unwrap());
+        assert_eq!(opened.as_deref(), Some(&plain[..]));
+        assert!(ann.seen.iter().chain(bo.seen.iter()).all(|m| m["t"] != "direct"), "nobody else gets it, the host included");
+        // Passed on as if from someone else, or back the other way, it doesn't open.
+        assert!(cy.se.crypt.open_dm(bo.id, &direct_aad(cy.id, bo.id), got[0]["enc"].as_str().unwrap()).is_none());
+        assert!(ann.se.crypt.open_dm(bo.id, &direct_aad(bo.id, ann.id), got[0]["enc"].as_str().unwrap()).is_none());
+    }
+
     /// Three members over a real room: keys are made and handed out through
     /// the room only sealed; chat, DMs and voice are sealed so the room
     /// relays what it can't read; a newcomer reads the chat from before;

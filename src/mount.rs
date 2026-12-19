@@ -23,7 +23,7 @@ use std::convert::Infallible;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,6 +34,7 @@ use dav_server::fs::{
     DavDirEntry, DavFile, DavFileSystem, DavMetaData, DavProp, FsError, FsFuture, FsStream, OpenOptions, ReadDirMeta,
 };
 use dav_server::localfs::LocalFs;
+use dav_server::memfs::MemFs;
 use dav_server::{DavHandler, DavMethodSet};
 use futures_util::{future, StreamExt};
 use hyper::body::Incoming;
@@ -258,6 +259,226 @@ fn name_path(name: &[u8]) -> PathBuf {
     }
 }
 
+// ------------------------------------------------------------- in memory
+
+/// A Swap Folder kept in memory (dav-server's own in-memory file system),
+/// with a limit on how much it holds. Nothing in it ever touches the disk,
+/// and it's all gone when the server stops.
+#[derive(Clone)]
+pub struct Capped {
+    fs: Box<MemFs>,
+    used: Arc<AtomicU64>,
+    cap: u64,
+}
+
+impl Capped {
+    pub fn new(cap: u64) -> Capped {
+        Capped { fs: MemFs::new(), used: Arc::new(AtomicU64::new(0)), cap }
+    }
+
+    /// Bytes held now.
+    pub fn used(&self) -> Arc<AtomicU64> {
+        self.used.clone()
+    }
+
+    async fn len_of(&self, path: &DavPath) -> u64 {
+        match self.fs.metadata(path).await {
+            Ok(m) if !m.is_dir() => m.len(),
+            _ => 0,
+        }
+    }
+
+    /// Adds up what's held, from the top (after deletes, moves and copies,
+    /// which can touch a whole folder).
+    async fn recount(&self) {
+        let mut total = 0u64;
+        let mut todo = vec![DavPath::new("/").unwrap()];
+        while let Some(dir) = todo.pop() {
+            let Ok(mut list) = self.fs.read_dir(&dir, ReadDirMeta::Data).await else { continue };
+            while let Some(Ok(e)) = list.next().await {
+                let Ok(m) = e.metadata().await else { continue };
+                if m.is_dir() {
+                    let mut url = dir.as_url_string();
+                    if !url.ends_with('/') {
+                        url.push('/');
+                    }
+                    url.extend(utf8_percent_encode(&String::from_utf8_lossy(&e.name()), SEGMENT));
+                    url.push('/');
+                    if let Ok(p) = DavPath::new(&url) {
+                        todo.push(p);
+                    }
+                } else {
+                    total += m.len();
+                }
+            }
+        }
+        self.used.store(total, Ordering::Relaxed);
+    }
+}
+
+impl DavFileSystem for Capped {
+    fn open<'a>(&'a self, path: &'a DavPath, options: OpenOptions) -> FsFuture<'a, Box<dyn DavFile>> {
+        Box::pin(async move {
+            let old = self.len_of(path).await;
+            let size = options.size;
+            let (truncate, append, write) = (options.truncate, options.append, options.write);
+            // A known size that can't fit is refused before anything is sent.
+            if let Some(n) = size.filter(|_| write) {
+                let after = self.used.load(Ordering::Relaxed).saturating_sub(if truncate { old } else { 0 }) + n;
+                if after > self.cap {
+                    return Err(FsError::InsufficientStorage);
+                }
+            }
+            let f = self.fs.open(path, options).await?;
+            let len = if truncate && write {
+                self.used.fetch_sub(old.min(self.used.load(Ordering::Relaxed)), Ordering::Relaxed);
+                0
+            } else {
+                old
+            };
+            Ok(Box::new(CappedFile { f, used: self.used.clone(), cap: self.cap, len, pos: if append { len } else { 0 } }) as Box<dyn DavFile>)
+        })
+    }
+
+    fn read_dir<'a>(&'a self, path: &'a DavPath, meta: ReadDirMeta) -> FsFuture<'a, FsStream<Box<dyn DavDirEntry>>> {
+        self.fs.read_dir(path, meta)
+    }
+
+    fn metadata<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, Box<dyn DavMetaData>> {
+        self.fs.metadata(path)
+    }
+
+    fn create_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        self.fs.create_dir(path)
+    }
+
+    fn remove_dir<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let r = self.fs.remove_dir(path).await;
+            self.recount().await;
+            r
+        })
+    }
+
+    fn remove_file<'a>(&'a self, path: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let r = self.fs.remove_file(path).await;
+            self.recount().await;
+            r
+        })
+    }
+
+    fn rename<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let r = self.fs.rename(from, to).await;
+            self.recount().await;
+            r
+        })
+    }
+
+    fn copy<'a>(&'a self, from: &'a DavPath, to: &'a DavPath) -> FsFuture<'a, ()> {
+        Box::pin(async move {
+            let (n, replaced) = (self.len_of(from).await, self.len_of(to).await);
+            if self.used.load(Ordering::Relaxed).saturating_sub(replaced) + n > self.cap {
+                return Err(FsError::InsufficientStorage);
+            }
+            let r = self.fs.copy(from, to).await;
+            self.recount().await;
+            r
+        })
+    }
+
+    fn have_props<'a>(&'a self, path: &'a DavPath) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send + 'a>> {
+        self.fs.have_props(path)
+    }
+
+    fn patch_props<'a>(&'a self, path: &'a DavPath, patch: Vec<(bool, DavProp)>) -> FsFuture<'a, Vec<(StatusCode, DavProp)>> {
+        self.fs.patch_props(path, patch)
+    }
+
+    fn get_props<'a>(&'a self, path: &'a DavPath, do_content: bool) -> FsFuture<'a, Vec<DavProp>> {
+        self.fs.get_props(path, do_content)
+    }
+
+    fn get_prop<'a>(&'a self, path: &'a DavPath, prop: DavProp) -> FsFuture<'a, Vec<u8>> {
+        self.fs.get_prop(path, prop)
+    }
+
+    /// What Explorer and Finder show as used and free.
+    fn get_quota(&'_ self) -> FsFuture<'_, (u64, Option<u64>)> {
+        let used = self.used.load(Ordering::Relaxed);
+        Box::pin(future::ready(Ok((used, Some(self.cap.saturating_sub(used))))))
+    }
+}
+
+/// An open file in a [`Capped`] folder: writes past the limit are refused.
+#[derive(Debug)]
+struct CappedFile {
+    f: Box<dyn DavFile>,
+    used: Arc<AtomicU64>,
+    cap: u64,
+    len: u64,
+    pos: u64,
+}
+
+impl CappedFile {
+    /// Makes room for `n` more bytes at the current place, or says it's full.
+    fn grow(&mut self, n: u64) -> Result<(), FsError> {
+        let end = self.pos + n;
+        let more = end.saturating_sub(self.len);
+        if more > 0 {
+            let used = self.used.load(Ordering::Relaxed);
+            if used + more > self.cap {
+                return Err(FsError::InsufficientStorage);
+            }
+            self.used.fetch_add(more, Ordering::Relaxed);
+            self.len = end;
+        }
+        self.pos = end;
+        Ok(())
+    }
+}
+
+impl DavFile for CappedFile {
+    fn metadata(&'_ mut self) -> FsFuture<'_, Box<dyn DavMetaData>> {
+        self.f.metadata()
+    }
+
+    fn write_buf(&'_ mut self, buf: Box<dyn bytes::Buf + Send>) -> FsFuture<'_, ()> {
+        if let Err(e) = self.grow(buf.remaining() as u64) {
+            return Box::pin(future::ready(Err(e)));
+        }
+        self.f.write_buf(buf)
+    }
+
+    fn write_bytes(&'_ mut self, buf: bytes::Bytes) -> FsFuture<'_, ()> {
+        if let Err(e) = self.grow(buf.len() as u64) {
+            return Box::pin(future::ready(Err(e)));
+        }
+        self.f.write_bytes(buf)
+    }
+
+    fn read_bytes(&'_ mut self, count: usize) -> FsFuture<'_, bytes::Bytes> {
+        Box::pin(async move {
+            let b = self.f.read_bytes(count).await?;
+            self.pos += b.len() as u64;
+            Ok(b)
+        })
+    }
+
+    fn seek(&'_ mut self, pos: std::io::SeekFrom) -> FsFuture<'_, u64> {
+        Box::pin(async move {
+            let at = self.f.seek(pos).await?;
+            self.pos = at;
+            Ok(at)
+        })
+    }
+
+    fn flush(&'_ mut self) -> FsFuture<'_, ()> {
+        self.f.flush()
+    }
+}
+
 // ------------------------------------------------------------------ server
 
 /// The host's side: the WebDAV server for one shared folder. Stops when dropped.
@@ -270,7 +491,9 @@ pub struct MountServer {
 }
 
 struct Api {
-    root: PathBuf,
+    /// The shared folder on disk, or None for one in memory (`mem`).
+    root: Option<PathBuf>,
+    mem: Option<Capped>,
     name: String,
     title: String,
     write: bool,
@@ -283,6 +506,22 @@ impl MountServer {
             return Err(format!("{} isn't a folder.", dir.display()));
         }
         let name = url_name(&root);
+        let title: String = root.file_name().map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(80).collect()).unwrap_or_default();
+        Self::serve(Contained::new(root.clone()), Api { root: Some(root), mem: None, name, title, write })
+    }
+
+    /// A Swap Folder in memory, holding at most `cap` bytes, read and write
+    /// for everyone who opens it. The bytes it holds are in the second half.
+    pub fn start_mem(title: &str, cap: u64) -> Result<(MountServer, Arc<AtomicU64>), String> {
+        let mem = Capped::new(cap);
+        let used = mem.used();
+        let name = title.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect::<String>();
+        let api = Api { root: None, mem: Some(mem.clone()), name, title: title.to_string(), write: true };
+        Ok((Self::serve(mem, api)?, used))
+    }
+
+    fn serve<F: DavFileSystem + Clone + Send + Sync + 'static>(fs: F, api: Api) -> Result<MountServer, String> {
+        let (name, write) = (api.name.clone(), api.write);
         let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't start the mount's server: {e}"))?;
         let port = v4.local_addr().map_err(|e| e.to_string())?.port();
         let listeners: Vec<std::net::TcpListener> = std::iter::once(v4).chain(v6).collect();
@@ -297,7 +536,7 @@ impl MountServer {
             .map_err(|e| format!("Couldn't start the mount's server: {e}"))?;
 
         let mut dav = DavHandler::builder()
-            .filesystem(Box::new(Contained::new(root.clone())))
+            .filesystem(Box::new(fs))
             .strip_prefix(format!("/{name}"))
             .methods(if write { DavMethodSet::WEBDAV_RW } else { DavMethodSet::WEBDAV_RO });
         // Real locks, kept in memory while the share is on: Finder and Office
@@ -307,8 +546,7 @@ impl MountServer {
             dav = dav.locksystem(MemLs::new());
         }
         let dav = dav.build_handler();
-        let title: String = root.file_name().map(|n| n.to_string_lossy().chars().filter(|c| !c.is_control()).take(80).collect()).unwrap_or_default();
-        let api = Arc::new(Api { root, name: name.clone(), title, write });
+        let api = Arc::new(api);
 
         for listener in listeners {
             let (dav, api) = (dav.clone(), api.clone());
@@ -358,7 +596,7 @@ fn reply(status: StatusCode, mime: &str, body: String) -> Response<Body> {
 async fn route(dav: &DavHandler, api: &Api, req: Request<Incoming>) -> Response<Body> {
     let path = req.uri().path().to_string();
     if let Some(what) = path.strip_prefix("/.kittyconnect/") {
-        return api.handle(what, req.uri().query().unwrap_or(""));
+        return api.handle(what, req.uri().query().unwrap_or("")).await;
     }
     let prefix = format!("/{}", api.name);
     if path == prefix || path.starts_with(&format!("{prefix}/")) {
@@ -398,7 +636,7 @@ async fn route(dav: &DavHandler, api: &Api, req: Request<Incoming>) -> Response<
 }
 
 impl Api {
-    fn handle(&self, what: &str, query: &str) -> Response<Body> {
+    async fn handle(&self, what: &str, query: &str) -> Response<Body> {
         match what {
             "info" => reply(StatusCode::OK, "application/json", json!({ "name": self.name, "title": self.title, "write": self.write }).to_string()),
             "list" => {
@@ -407,7 +645,11 @@ impl Api {
                     .find_map(|kv| kv.strip_prefix("path="))
                     .map(|v| percent_decode_str(&v.replace('+', " ")).decode_utf8_lossy().to_string())
                     .unwrap_or_default();
-                match self.list(&rel) {
+                let listed = match &self.mem {
+                    Some(mem) => mem_list(mem, &rel).await,
+                    None => self.list(&rel),
+                };
+                match listed {
                     Ok(entries) => reply(StatusCode::OK, "application/json", json!({ "entries": entries }).to_string()),
                     Err(e) => reply(StatusCode::FORBIDDEN, "application/json", json!({ "error": e }).to_string()),
                 }
@@ -418,16 +660,17 @@ impl Api {
 
     /// A folder's contents, folders first, for the built-in browser.
     fn list(&self, rel: &str) -> Result<Vec<Entry>, String> {
+        let root = self.root.as_ref().ok_or("That folder isn't in the share.")?;
         let rel = clean_rel(rel).ok_or("That folder isn't in the share.")?;
-        let dir = self.root.join(&rel);
-        if !inside(&self.root, &dir) || !dir.is_dir() {
+        let dir = root.join(&rel);
+        if !inside(root, &dir) || !dir.is_dir() {
             return Err("That folder isn't in the share.".into());
         }
         let mut out = Vec::new();
         for e in std::fs::read_dir(&dir).map_err(|e| e.to_string())?.flatten() {
             let path = e.path();
             // Links aren't listed, as over WebDAV (where dav-server hides them).
-            if e.file_type().is_ok_and(|t| t.is_symlink()) || !inside(&self.root, &path) {
+            if e.file_type().is_ok_and(|t| t.is_symlink()) || !inside(root, &path) {
                 continue;
             }
             let Ok(m) = std::fs::metadata(&path) else { continue };
@@ -437,6 +680,26 @@ impl Api {
         out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
         Ok(out)
     }
+}
+
+/// A folder of an in-memory Swap Folder, for the built-in browser.
+async fn mem_list(mem: &Capped, rel: &str) -> Result<Vec<Entry>, String> {
+    let rel = clean_rel(rel).ok_or("That folder isn't in the share.")?;
+    let mut url = String::from("/");
+    for part in rel.iter() {
+        url.extend(utf8_percent_encode(&part.to_string_lossy(), SEGMENT));
+        url.push('/');
+    }
+    let path = DavPath::new(&url).map_err(|_| "That folder isn't in the share.".to_string())?;
+    let mut list = mem.read_dir(&path, ReadDirMeta::Data).await.map_err(|_| "That folder isn't in the share.".to_string())?;
+    let mut out = Vec::new();
+    while let Some(Ok(e)) = list.next().await {
+        let Ok(m) = e.metadata().await else { continue };
+        let modified = m.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs());
+        out.push(Entry { name: String::from_utf8_lossy(&e.name()).to_string(), dir: m.is_dir(), size: if m.is_dir() { 0 } else { m.len() }, modified });
+    }
+    out.sort_by(|a, b| b.dir.cmp(&a.dir).then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase())));
+    Ok(out)
 }
 
 /// A path inside the share as the browser sends it ("Photos/2026"): parts
@@ -1017,6 +1280,37 @@ mod tests {
         upload(p, &name, "Photos", &up, &cancel, &mut |_, _| {}).unwrap();
         assert_eq!(std::fs::read(d.join("Shared Stuff/Photos/up.txt")).unwrap().len(), 100_000);
         assert!(info(p).unwrap().write);
+    }
+
+    #[test]
+    fn a_swap_folder_in_memory() {
+        let (srv, used) = MountServer::start_mem("Swap Folder", 10_000).unwrap();
+        let (p, name) = (srv.port, srv.name.clone());
+        assert_eq!(name, "Swap-Folder");
+        assert!(info(p).unwrap().write);
+        assert_eq!(http(p, "PUT", &format!("/{name}/a.txt"), "", &[7u8; 4000]).0 / 100, 2);
+        assert_eq!(used.load(Ordering::Relaxed), 4000);
+        // Written again: the old bytes don't count twice.
+        assert_eq!(http(p, "PUT", &format!("/{name}/a.txt"), "", &[7u8; 5000]).0 / 100, 2);
+        assert_eq!(used.load(Ordering::Relaxed), 5000);
+        assert_eq!(http(p, "MKCOL", &format!("/{name}/Logs"), "", b"").0, 201);
+        assert_eq!(http(p, "PUT", &format!("/{name}/Logs/b.txt"), "", &[1u8; 4000]).0 / 100, 2);
+        assert_eq!(used.load(Ordering::Relaxed), 9000);
+        // Past the limit: refused, and nothing is kept of it.
+        assert_eq!(http(p, "PUT", &format!("/{name}/big.bin"), "", &[0u8; 3000]).0, 507);
+        assert_eq!(http(p, "COPY", &format!("/{name}/a.txt"), &format!("Destination: /{name}/copy.txt\r\n"), b"").0, 507);
+        assert!(used.load(Ordering::Relaxed) <= 10_000);
+        let listed = list(p, "").unwrap();
+        assert_eq!((listed[0].name.as_str(), listed[0].dir), ("Logs", true), "folders first");
+        assert!(listed.iter().any(|e| e.name == "a.txt" && e.size == 5000));
+        assert!(!listed.iter().any(|e| e.name == "copy.txt" && e.size > 0));
+        assert_eq!(list(p, "Logs").unwrap()[0].size, 4000);
+        // Deleting a folder frees what was in it.
+        assert_eq!(http(p, "DELETE", &format!("/{name}/Logs"), "", b"").0 / 100, 2);
+        let after = used.load(Ordering::Relaxed);
+        assert!(after <= 5000, "{after}");
+        assert_eq!(http(p, "PUT", &format!("/{name}/big.bin"), "", &[0u8; 3000]).0 / 100, 2, "room again");
+        assert!(list(p, "../").is_err());
     }
 
     /// A link inside the share that leads out of it is neither listed nor followed.

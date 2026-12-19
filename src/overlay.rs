@@ -496,7 +496,7 @@ fn fit_to_cursor_monitor(w: &Window) {
 // ------------------------------------------------------------- per OS
 
 #[cfg(windows)]
-mod platform {
+pub(crate) mod platform {
     use tao::platform::windows::WindowExtWindows;
     use tao::window::Window;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
@@ -529,7 +529,7 @@ mod platform {
 }
 
 #[cfg(target_os = "macos")]
-mod platform {
+pub(crate) mod platform {
     use objc2::msg_send;
     use objc2::rc::Retained;
     use objc2::runtime::{AnyClass, AnyObject};
@@ -587,7 +587,7 @@ mod platform {
 }
 
 #[cfg(not(any(windows, target_os = "macos")))]
-mod platform {
+pub(crate) mod platform {
     use tao::window::Window;
 
     #[derive(Default)]

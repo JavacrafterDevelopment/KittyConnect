@@ -3084,8 +3084,8 @@ window.addEventListener('keydown', (e) => {
 /* Sounds, made here (no sound files): a rising chime when someone joins your
    voice channel, falling when they leave, and a ring when someone calls you. */
 let sfx = null;
-function tones(notes) {
-  if (vs.sounds === false) return;
+function tones(notes, always) {
+  if (vs.sounds === false && !always) return;
   try {
     sfx = sfx || new (window.AudioContext || window.webkitAudioContext)();
     if (sfx.state === 'suspended') sfx.resume();
@@ -3108,6 +3108,8 @@ function tones(notes) {
 const SOUND_JOIN = [[587, 0.12], [880, 0.18]];
 const SOUND_LEAVE = [[740, 0.12], [494, 0.2]];
 const SOUND_RING = [[659, 0.16], [880, 0.16], [659, 0.16], [880, 0.3]];
+// Someone asks to control your computer: played even with sounds off.
+const SOUND_REMOTE = [[523, 0.14], [784, 0.14], [1047, 0.26], [784, 0.14], [1047, 0.32]];
 
 let lastVoice = null; // ids in our channel last time, while we're in voice
 function voiceSounds(v, voiceMembers) {
@@ -3889,6 +3891,12 @@ const ICON_POPOUT = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"
 const ICON_FULL = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M2 6V2h4M10 2h4v4M14 10v4h-4M6 14H2v-4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const ICON_CLOSE = '<svg width="14" height="14" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 
+const ICON_CHEVRON = '<svg width="14" height="14" viewBox="0 0 16 16" fill="none"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const ICON_REMOTE = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="m7 5 3 2.2-1.4.3.8 1.6-.8.4-.8-1.6-.8 1z" fill="currentColor"/></svg>';
+const ICON_SWAP = '<svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.3c0-.7.5-1.2 1.2-1.2h3l1.4 1.5H13c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="M6 8h4.5m-1.5-1.5L10.5 8 9 9.5M10 10.5H5.5M7 9l-1.5 1.5L7 12" stroke="currentColor" stroke-width="1.2" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+// The actions tray under a stream you watch: open unless you closed it (remembered).
+let actsOpen = localStorage.getItem('kc-acts') !== 'closed';
+
 function streamTitle(m) {
   return `${m.name}'s screen${m.screen && m.screen.label ? ` · ${m.screen.label}` : ''}`;
 }
@@ -3904,6 +3912,21 @@ function streamPane(m) {
     <div class="stream-paused hide">The shared window is minimized. The picture comes back when it's restored.</div>
     <div class="stream-popped hide">Playing in its own window. <button class="btn small" data-act="popin">Bring it back</button></div>
     <div class="stream-top"><span class="live-tag">LIVE</span><span class="stream-title"></span><span class="grow"></span><span class="stream-stats"></span></div>
+    <div class="rc-banner hide"><span class="rc-dot"></span><span class="rc-banner-text"></span><button class="btn small danger" data-act="rc-stop">Stop</button></div>
+    <div class="rc-card hide">
+      <div class="rc-card-title"></div>
+      <div class="rc-code"></div>
+      <div class="rc-card-sub"></div>
+      <button class="btn small" data-act="rc-cancel">Cancel</button>
+    </div>
+    <div class="rc-note hide"><span class="rc-note-text"></span><button class="sbtn" data-act="rc-dismiss" title="Dismiss">${ICON_CLOSE}</button></div>
+    <div class="stream-acts${actsOpen ? ' open' : ''}">
+      <button class="acts-tab" data-act="acts" title="${actsOpen ? 'Hide actions' : 'Show actions'}" aria-expanded="${actsOpen}">${ICON_CHEVRON}</button>
+      <div class="acts-body"><div class="acts-inner"><div class="acts-row">
+        <button class="sact" data-act="rc" title="Ask to control their computer (for tech support)">${ICON_REMOTE}<span>Remote control</span></button>
+        <button class="sact" data-act="swap" title="Make a temporary folder you can both put files in">${ICON_SWAP}<span>Swap Folder</span></button>
+      </div></div></div>
+    </div>
     <div class="stream-bar">
       <button class="sbtn" data-act="close" title="Stop watching">${ICON_CLOSE}</button>
       <button class="sbtn" data-act="popout" title="Pop out into its own window">${ICON_POPOUT}</button>
@@ -4025,6 +4048,7 @@ function renderStreams(v) {
     el.querySelector('.stream-vol-val').textContent = `${muted ? 0 : Math.round(vol * 100)}%`;
   }
   renderPins();
+  renderRemoteStreams();
   $('voip-stage').dataset.count = String(watching.length);
   hide($('voip-stage'), !watching.length);
 }
@@ -4059,6 +4083,22 @@ $('voip-stage').addEventListener('click', (e) => {
     case 'popout': popOut(vw); break;
     case 'popin': popIn(vw); break;
     case 'pin': post({ cmd: 'overlay.pin', id }); break;
+    case 'acts': {
+      actsOpen = !pane.querySelector('.stream-acts').classList.contains('open');
+      localStorage.setItem('kc-acts', actsOpen ? 'open' : 'closed');
+      document.querySelectorAll('#voip-stage .stream-acts').forEach((a) => {
+        a.classList.toggle('open', actsOpen);
+        const t = a.querySelector('.acts-tab');
+        t.title = actsOpen ? 'Hide actions' : 'Show actions';
+        t.setAttribute('aria-expanded', String(actsOpen));
+      });
+      break;
+    }
+    case 'rc': rcLastPeer = id; post({ cmd: 'remote.ask', id }); break;
+    case 'rc-cancel': post({ cmd: 'remote.cancel' }); break;
+    case 'rc-stop': post({ cmd: 'remote.stop' }); break;
+    case 'rc-dismiss': post({ cmd: 'remote.dismiss' }); break;
+    case 'swap': post({ cmd: 'swap.open', id }); break;
     case 'mute': {
       const { muted } = shareVol(voipState, id);
       post({ cmd: 'voip.shareVolume', id, muted: !muted });
@@ -4077,7 +4117,8 @@ $('voip-stage').addEventListener('input', (e) => {
 });
 $('voip-stage').addEventListener('dblclick', (e) => {
   const pane = e.target.closest('[data-stream]');
-  if (pane && !e.target.closest('.stream-bar')) setTheater(pane.classList.contains('full') ? null : Number(pane.dataset.stream));
+  if (pane && pane.classList.contains('controlling')) return; // a double-click for their computer
+  if (pane && !e.target.closest('.stream-bar, .stream-acts, .rc-card, .rc-banner, .rc-note')) setTheater(pane.classList.contains('full') ? null : Number(pane.dataset.stream));
 });
 
 /* Full screen: one stream fills the window and the window goes borderless
@@ -4537,6 +4578,7 @@ window.onHost = (msg) => {
       renderPfCounts(msg.hosts, msg.joins);
       renderMounts(msg.mounts, msg.hosts.filter((h) => h.mount), msg.joins.filter((j) => j.mount));
       renderVoip(msg.voip);
+      renderSwap(msg.swap);
       renderGameApi(msg.gameApi);
       if (msg.name && msg.name !== myName) setMe(msg.name);
       $('statusText').textContent = msg.status.text;
@@ -4570,6 +4612,9 @@ window.onHost = (msg) => {
       break;
     case 'overlayConfig':
       onOverlayConfig(msg);
+      break;
+    case 'remote':
+      onRemote(msg);
       break;
     case 'video':
       onVideo(msg);
@@ -4775,6 +4820,323 @@ $('ov-opacity').addEventListener('input', () => {
 $('ov-open').addEventListener('click', () => post({ cmd: 'overlay.open' }));
 $('ov-reset').addEventListener('click', () => post({ cmd: 'overlay.reset' }));
 onOverlayConfig(ov);
+
+
+/* ------------------------------------------- remote control and Swap Folder
+
+   The actions tray under a stream you watch asks to control that person's
+   computer (they type the code shown here into Portside on their side), or
+   makes a Swap Folder for the two of you. While you control them, the mouse
+   and keyboard over their picture go to their computer. */
+
+let rc = { supported: false, mac: false, direct: true, config: { allow: true, stopKeys: ['Ctrl', 'KeyC'], swapOnDisk: false }, stopLabel: 'Ctrl + C', configError: '', notice: '', ask: null, ctl: null, incoming: null, live: null };
+let rcChimed = null;   // the request we already played the sound for
+let rcLastPeer = null; // whose stream the last request went to (where its notes show)
+
+function keysHtml(label) {
+  return String(label || '').split(' + ').map((k) => `<span class="kbd">${esc(k)}</span>`).join(' + ');
+}
+
+function onRemote(msg) {
+  rc = { ...rc, ...msg };
+  if (rc.incoming && rc.incoming.sid !== rcChimed) {
+    rcChimed = rc.incoming.sid;
+    tones(SOUND_REMOTE, true);
+  }
+  if (!rc.incoming) rcChimed = null;
+  if (!rc.ctl) rcRelease();
+  renderRemoteStreams();
+  renderRemoteFloat();
+  renderRemoteSettings();
+}
+
+function renderRemoteStreams() {
+  for (const [id, vw] of views) {
+    const el = vw.el;
+    const name = vw.m.name;
+    const askHere = rc.ask && rc.ask.peer === id;
+    const ctlHere = rc.ctl && rc.ctl.peer === id;
+    el.classList.toggle('controlling', !!ctlHere);
+    if (ctlHere) el.tabIndex = 0; else el.removeAttribute('tabindex');
+    hide(el.querySelector('.rc-banner'), !ctlHere);
+    if (ctlHere) el.querySelector('.rc-banner-text').textContent = `You're controlling ${name}'s computer. Click their screen, then use your mouse and keyboard.`;
+    hide(el.querySelector('.rc-card'), !askHere);
+    if (askHere) {
+      el.querySelector('.rc-card-title').textContent = `Read this code to ${name}`;
+      el.querySelector('.rc-code').innerHTML = rc.ask.code.split('').map((d) => `<span>${esc(d)}</span>`).join('');
+      const tries = rc.ask.triesLeft < 3 ? ` · ${rc.ask.triesLeft} ${rc.ask.triesLeft === 1 ? 'try' : 'tries'} left` : '';
+      el.querySelector('.rc-card-sub').textContent = `${name} types it into Portside on their computer to let you in. ${rc.ask.left}s left${tries}`;
+    }
+    const noteHere = rc.notice && (askHere || ctlHere || rcLastPeer === id || (rcLastPeer == null && id === [...views.keys()][0]));
+    hide(el.querySelector('.rc-note'), !noteHere);
+    if (noteHere) el.querySelector('.rc-note-text').textContent = rc.notice;
+    const b = el.querySelector('[data-act="rc"]');
+    b.classList.toggle('on', !!ctlHere);
+    b.querySelector('span').textContent = ctlHere ? 'Controlling' : askHere ? 'Asking…' : 'Remote control';
+    b.disabled = !!(askHere || ctlHere || (rc.ctl && !ctlHere));
+    const sb = el.querySelector('[data-act="swap"]');
+    const sw = swapState && swapState.now;
+    sb.classList.toggle('on', !!(sw && sw.peer === id));
+    sb.disabled = !!(sw && sw.peer !== id) || !!(sw && sw.peer === id);
+    sb.title = sw && sw.peer === id ? 'A Swap Folder with them is open (bottom right)' : 'Make a temporary folder you can both put files in';
+  }
+}
+
+// ---- sending our mouse and keyboard while we control someone
+let rcMove = null;
+const rcQueue = [];
+let rcFrame = 0;
+const rcKeysDown = new Set();
+const rcButtonsDown = new Set();
+
+function rcPane(target) {
+  const pane = target && target.closest && target.closest('.stream.controlling');
+  return pane && rc.ctl && Number(pane.dataset.stream) === rc.ctl.peer ? pane : null;
+}
+
+// Where on their screen (0 to 1 each way): the picture is fitted inside the pane.
+function rcPoint(pane, e) {
+  const c = pane.querySelector('canvas');
+  const r = c.getBoundingClientRect();
+  const w = c.width || 1;
+  const h = c.height || 1;
+  const k = Math.min(r.width / w, r.height / h);
+  const ox = r.left + (r.width - w * k) / 2;
+  const oy = r.top + (r.height - h * k) / 2;
+  const x = (e.clientX - ox) / (w * k);
+  const y = (e.clientY - oy) / (h * k);
+  return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)), inside: x >= 0 && x <= 1 && y >= 0 && y <= 1 };
+}
+
+function rcFlush() {
+  rcFrame = 0;
+  const ev = rcQueue.splice(0);
+  if (rcMove) { ev.push(rcMove); rcMove = null; }
+  for (let i = 0; i < ev.length; i += 48) post({ cmd: 'remote.input', ev: ev.slice(i, i + 48) });
+}
+
+// Moves are trimmed to one per frame; clicks and keys all go, in order.
+function rcSend(e) {
+  if (e.t === 'm') rcMove = e;
+  else {
+    if (rcMove) { rcQueue.push(rcMove); rcMove = null; }
+    rcQueue.push(e);
+  }
+  if (!rcFrame) rcFrame = requestAnimationFrame(rcFlush);
+}
+
+// Lets go of everything we hold on their side (focus left, or it ended).
+function rcRelease() {
+  if (!rcKeysDown.size && !rcButtonsDown.size) return;
+  if (rc.ctl) {
+    for (const c of rcKeysDown) rcSend({ t: 'k', c, d: false });
+    for (const b of rcButtonsDown) rcSend({ t: 'b', b, d: false, x: rcLastXY.x, y: rcLastXY.y });
+  }
+  rcKeysDown.clear();
+  rcButtonsDown.clear();
+}
+let rcLastXY = { x: 0.5, y: 0.5 };
+const rcButton = (b) => (b === 2 ? 1 : b === 1 ? 2 : 0);
+const rcOnUi = (t) => t.closest('button, input, .stream-acts, .stream-bar, .rc-banner, .rc-note, .rc-card');
+
+$('voip-stage').addEventListener('pointermove', (e) => {
+  const pane = rcPane(e.target);
+  if (!pane) return;
+  const p = rcPoint(pane, e);
+  rcLastXY = p;
+  if (p.inside || rcButtonsDown.size) rcSend({ t: 'm', x: p.x, y: p.y });
+});
+$('voip-stage').addEventListener('pointerdown', (e) => {
+  const pane = rcPane(e.target);
+  if (!pane || rcOnUi(e.target)) return;
+  const p = rcPoint(pane, e);
+  pane.focus({ preventScroll: true });
+  if (!p.inside) return;
+  e.preventDefault();
+  try { pane.setPointerCapture(e.pointerId); } catch (_) { /* fine */ }
+  const b = rcButton(e.button);
+  rcButtonsDown.add(b);
+  rcLastXY = p;
+  rcSend({ t: 'b', b, d: true, x: p.x, y: p.y });
+});
+$('voip-stage').addEventListener('pointerup', (e) => {
+  const pane = rcPane(e.target);
+  const b = rcButton(e.button);
+  if (!pane || !rcButtonsDown.has(b)) return;
+  e.preventDefault();
+  const p = rcPoint(pane, e);
+  rcButtonsDown.delete(b);
+  rcSend({ t: 'b', b, d: false, x: p.x, y: p.y });
+});
+$('voip-stage').addEventListener('contextmenu', (e) => { if (rcPane(e.target) && !rcOnUi(e.target)) e.preventDefault(); });
+$('voip-stage').addEventListener('auxclick', (e) => { if (rcPane(e.target)) e.preventDefault(); });
+$('voip-stage').addEventListener('wheel', (e) => {
+  const pane = rcPane(e.target);
+  if (!pane || rcOnUi(e.target)) return;
+  e.preventDefault();
+  const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 800 : 1;
+  rcSend({ t: 'w', dx: e.deltaX * unit, dy: e.deltaY * unit });
+}, { passive: false });
+$('voip-stage').addEventListener('focusout', (e) => { if (rcPane(e.target) && !rcPane(e.relatedTarget)) rcRelease(); });
+window.addEventListener('blur', () => rcRelease());
+// Keys, while their screen has focus: every one goes to them (Escape too),
+// and none does anything here. Caught first, before any other shortcut.
+function rcKey(e, down) {
+  if (!rc.ctl || !rcPane(document.activeElement) || !e.code) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (down) rcKeysDown.add(e.code); else if (!rcKeysDown.delete(e.code)) return;
+  rcSend({ t: 'k', c: e.code, d: down });
+}
+window.addEventListener('keydown', (e) => rcKey(e, true), true);
+window.addEventListener('keyup', (e) => rcKey(e, false), true);
+
+// ---- cards at the bottom right: a request, being controlled, a Swap Folder
+function renderRemoteFloat() {
+  const box = $('rc-float');
+  const inc = rc.incoming;
+  const live = rc.live;
+  hide(box, !inc && !live);
+  hide($('rc-inc'), !inc);
+  hide($('rc-live'), !live);
+  if (inc) {
+    $('rc-inc-name').textContent = inc.name;
+    $('rc-inc-err').textContent = inc.error || '';
+    show($('rc-inc-err'), !!inc.error);
+  }
+  if (live) {
+    $('rc-live-name').textContent = live.name;
+    $('rc-live-keys').innerHTML = keysHtml(rc.stopLabel);
+  }
+}
+$('rc-inc-code').addEventListener('input', () => {
+  $('rc-inc-code').value = $('rc-inc-code').value.replace(/\D/g, '').slice(0, 4);
+  $('rc-inc-allow').disabled = $('rc-inc-code').value.length !== 4;
+});
+$('rc-inc-code').addEventListener('keydown', (e) => { if (e.key === 'Enter' && !$('rc-inc-allow').disabled) $('rc-inc-allow').click(); });
+$('rc-inc-allow').addEventListener('click', () => {
+  post({ cmd: 'remote.code', code: $('rc-inc-code').value });
+  $('rc-inc-code').value = '';
+  $('rc-inc-allow').disabled = true;
+});
+$('rc-inc-no').addEventListener('click', () => post({ cmd: 'remote.decline' }));
+$('rc-inc-show').addEventListener('click', () => post({ cmd: 'remote.focus' }));
+$('rc-live-stop').addEventListener('click', () => post({ cmd: 'remote.stop', here: true }));
+
+let swapState = null;
+function fmtBytes(n) {
+  if (n >= 1e9) return `${(n / 1e9).toFixed(1)} GB`;
+  if (n >= 1e6) return `${Math.round(n / 1e6)} MB`;
+  if (n >= 1e3) return `${Math.round(n / 1e3)} KB`;
+  return `${n} bytes`;
+}
+function renderSwap(sw) {
+  swapState = sw || null;
+  const now = sw && sw.now;
+  const note = sw && sw.notice;
+  hide($('swap-float'), !now && !note);
+  hide($('swap-note'), !note || !!now);
+  if (note) $('swap-note-text').textContent = note;
+  hide($('swap-card'), !now);
+  if (now) {
+    const where = now.ram ? 'in memory, nothing saved to disk' : "in Portside's folder on disk";
+    let title = '';
+    let sub = '';
+    if (now.st === 'offered') {
+      title = `${now.name} shared a Swap Folder with you`;
+      sub = `A temporary folder you can both put files in (${where}). Everything in it is deleted when it closes.`;
+    } else if (now.st === 'hosting') {
+      title = `Swap Folder with ${now.name}`;
+      sub = !now.ready ? `Starting… ${now.name} gets it in a moment.`
+        : now.ram && now.used != null ? `${fmtBytes(now.used)} of ${fmtBytes(now.cap)} used · in memory, nothing saved to disk`
+        : `On disk in Portside's folder, deleted when it closes`;
+      if (now.drive) sub += ` · open as ${now.drive}`;
+    } else {
+      title = `Swap Folder from ${now.name}`;
+      sub = now.busy ? 'Opening it…' : now.drive ? `Open as ${now.drive}. Everything in it is deleted when it closes.` : 'Connected. Everything in it is deleted when it closes.';
+    }
+    $('swap-title').textContent = title;
+    $('swap-sub').textContent = sub;
+    $('swap-err').textContent = now.error || '';
+    show($('swap-err'), !!now.error);
+    hide($('swap-accept'), now.st !== 'offered');
+    hide($('swap-decline'), now.st !== 'offered');
+    hide($('swap-show'), now.st === 'offered');
+    hide($('swap-close'), now.st === 'offered');
+  }
+  renderRemoteStreams();
+}
+$('swap-accept').addEventListener('click', () => post({ cmd: 'swap.accept' }));
+$('swap-decline').addEventListener('click', () => post({ cmd: 'swap.decline' }));
+$('swap-show').addEventListener('click', () => post({ cmd: 'swap.show' }));
+$('swap-close').addEventListener('click', () => post({ cmd: 'swap.close' }));
+$('swap-note-x').addEventListener('click', () => post({ cmd: 'swap.dismiss' }));
+
+// ---- Settings: remote control
+const KEY_LABELS = { Ctrl: 'Ctrl', Shift: 'Shift', Alt: 'Alt', Meta: 'Win', Escape: 'Esc', Space: 'Space', Backquote: '`', Minus: '-', Equal: '=', BracketLeft: '[', BracketRight: ']', Backslash: '\\', Semicolon: ';', Quote: "'", Comma: ',', Period: '.', Slash: '/' };
+const MOD_OF = { ControlLeft: 'Ctrl', ControlRight: 'Ctrl', ShiftLeft: 'Shift', ShiftRight: 'Shift', AltLeft: 'Alt', AltRight: 'Alt', MetaLeft: 'Meta', MetaRight: 'Meta' };
+const MOD_ORDER = ['Ctrl', 'Shift', 'Alt', 'Meta'];
+function keyName(k) {
+  if (rc.mac && k === 'Ctrl') return 'Control';
+  if (rc.mac && k === 'Alt') return 'Option';
+  if (rc.mac && k === 'Meta') return 'Command';
+  if (KEY_LABELS[k]) return KEY_LABELS[k];
+  return k.replace(/^Key/, '').replace(/^Digit/, '').replace(/^Arrow/, '').replace(/^Numpad/, 'Num ');
+}
+function comboKeys(set) {
+  const keys = [...set];
+  const mods = MOD_ORDER.filter((m) => keys.includes(m));
+  return mods.concat(keys.filter((k) => !MOD_ORDER.includes(k)));
+}
+let recording = null; // { held: Set, best: [] } while recording a new stop shortcut
+
+function renderRemoteSettings() {
+  const c = rc.config || {};
+  $('rc-allow').checked = c.allow !== false;
+  $('rc-disk').checked = !!c.swapOnDisk;
+  hide($('rc-unsupported'), rc.supported !== false);
+  if (!recording) $('rc-keys').innerHTML = keysHtml(rc.stopLabel);
+  $('rc-keys-err').textContent = rc.configError || '';
+  show($('rc-keys-err'), !!rc.configError);
+  $('rc-record').textContent = recording ? 'Press the keys…' : 'Change';
+  $('rc-record').classList.toggle('primary', !!recording);
+  $('rc-keys').classList.toggle('recording', !!recording);
+}
+function stopRecording(save) {
+  if (!recording) return;
+  const keys = recording.best;
+  recording = null;
+  if (save && keys.length) post({ cmd: 'remote.config', config: { stopKeys: keys } });
+  renderRemoteSettings();
+}
+$('rc-record').addEventListener('click', () => {
+  if (recording) return stopRecording(false);
+  recording = { held: new Set(), best: [] };
+  $('rc-keys').innerHTML = '<span class="rc-keys-hint">Hold the keys together, then let go</span>';
+  renderRemoteSettings();
+});
+window.addEventListener('keydown', (e) => {
+  if (!recording) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  if (e.code === 'Escape' && !recording.held.size) return stopRecording(false);
+  recording.held.add(MOD_OF[e.code] || e.code);
+  const now = comboKeys(recording.held);
+  if (now.length > recording.best.length) recording.best = now.slice(0, 4);
+  $('rc-keys').innerHTML = keysHtml(recording.best.map(keyName).join(' + '));
+}, true);
+window.addEventListener('keyup', (e) => {
+  if (!recording) return;
+  e.preventDefault();
+  e.stopImmediatePropagation();
+  recording.held.delete(MOD_OF[e.code] || e.code);
+  // Done when every key is let go.
+  if (!recording.held.size) stopRecording(true);
+}, true);
+$('rc-reset').addEventListener('click', () => post({ cmd: 'remote.config', config: { stopKeys: ['Ctrl', 'KeyC'] } }));
+$('rc-allow').addEventListener('change', () => post({ cmd: 'remote.config', config: { allow: $('rc-allow').checked } }));
+$('rc-disk').addEventListener('change', () => post({ cmd: 'remote.config', config: { swapOnDisk: $('rc-disk').checked } }));
+renderRemoteSettings();
 
 var demoState = null;
 var demoNextMsgId = 20;
