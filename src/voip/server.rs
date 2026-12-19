@@ -70,6 +70,8 @@ const MAX_SEALED: usize = 12_000;
 const MAX_KEY_MSG: usize = 4096;
 /// A sealed screen share label (base64).
 const MAX_LABEL_SEALED: usize = 400;
+/// The biggest sealed direct message (a batch of remote control input).
+const MAX_DIRECT: usize = 16_000;
 /// Disappearing message timers on offer, in seconds (0: off).
 pub const TIMERS: [u64; 6] = [0, 300, 3600, 86_400, 604_800, 30];
 /// DMs kept per pair of members (like a channel's [`HISTORY`]).
@@ -1294,6 +1296,8 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
             // Only photos and videos (up to MAX_ATTACHMENT) are sent to the
             // host; everything else is offered from the sender's PC.
             "mediaOnly": true,
+            // Members can send each other sealed direct messages (from 0.21.2).
+            "direct": true,
             "media": media_json(&r),
             // End to end: everything members send is sealed between them.
             "e2e": true,
@@ -1458,6 +1462,18 @@ fn serve_member(stream: TcpStream, room: &Arc<Mutex<Room>>, host_token: &str) {
                             send(&o.tx, wire::json(&out));
                         }
                     }
+                }
+            }
+            // Sealed between two members (remote control, a Swap Folder): passed
+            // to that one member only. The room can't read or change it.
+            "direct" => {
+                let Some(enc) = msg["enc"].as_str().filter(|e| crate::voip::crypt::is_b64(e, MAX_DIRECT)) else { continue };
+                let to = msg["to"].as_u64().unwrap_or(0) as u16;
+                if to == id {
+                    continue;
+                }
+                if let Some(o) = r.members.iter().find(|o| o.id == to) {
+                    send(&o.tx, wire::json(&json!({ "t": "direct", "from": id, "enc": enc })));
                 }
             }
             // A DM's disappearing timer: either of the two can set it.

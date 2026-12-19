@@ -62,6 +62,15 @@ pub enum VoipEvent {
     Fetched { aid: u32, result: Result<std::path::PathBuf, String>, preview: bool },
 }
 
+/// What a direct message is bound to: who sent it to whom, so the room can't
+/// pass one along to anyone else or back to its sender.
+pub(crate) fn direct_aad(from: u16, to: u16) -> Vec<u8> {
+    let mut a = b"direct".to_vec();
+    a.extend_from_slice(&from.to_be_bytes());
+    a.extend_from_slice(&to.to_be_bytes());
+    a
+}
+
 /// What a native share tells the app (its frames and sound don't come this way).
 pub enum ShareNews {
     Started { w: u32, h: u32, fps: u32, codec: String, encoder: String, hardware: bool, audio: bool },
@@ -146,6 +155,8 @@ impl VideoOut {
 /// Our native screen share while it runs.
 struct NativeShare {
     share: crate::capture::Share,
+    /// What's shared: "screen:<n>" or "window:<n>".
+    source: String,
     /// What the room was told (size, codec...), once the encoder started.
     info: Option<Value>,
     label: String,
@@ -323,6 +334,10 @@ pub struct Voip {
     pub hist: hist::Hist,
     /// Saved rooms finding each other, joining up and carrying on (see [`moves`]).
     mv: moves::Moves,
+    /// The room passes sealed direct messages between two members (0.21.2+ hosts).
+    direct_ok: bool,
+    /// Direct messages that came (opened), for remote control and Swap Folders.
+    directs: Vec<(u16, Value)>,
 }
 
 impl Default for Voip {
@@ -397,6 +412,8 @@ impl Default for Voip {
             audio: Arc::default(),
             hist: hist::Hist::default(),
             mv: moves::Moves::default(),
+            direct_ok: false,
+            directs: Vec::new(),
         }
     }
 }
@@ -494,6 +511,8 @@ impl Voip {
         self.previews.clear();
         self.loads.clear();
         self.gains.clear();
+        self.direct_ok = false;
+        self.directs.clear();
         self.gen += 1;
     }
 
@@ -777,6 +796,58 @@ impl Voip {
         if let Some((room, opened, next, voice)) = follow {
             self.follow(room, opened, next, voice);
         }
+    }
+
+    // --------------------------------------------------- direct messages
+
+    /// Sends `payload` sealed to one member only (remote control, Swap
+    /// Folders). False if it can't go: no room, an older host, or no pair key yet.
+    pub fn direct(&self, to: u16, payload: &Value) -> bool {
+        let Some(c) = self.conn.as_ref().filter(|_| self.direct_ok && self.is_live()) else { return false };
+        let plain = serde_json::to_vec(payload).unwrap_or_default();
+        let Some(enc) = c.sealing.crypt.seal_dm(to, &direct_aad(self.me, to), &plain) else { return false };
+        c.send(json!({ "t": "direct", "to": to, "enc": enc }));
+        true
+    }
+
+    /// The direct messages that came since last asked.
+    pub fn take_directs(&mut self) -> Vec<(u16, Value)> {
+        std::mem::take(&mut self.directs)
+    }
+
+    /// Whether the room passes direct messages (its host has 0.21.2 or newer).
+    pub fn direct_ok(&self) -> bool {
+        self.direct_ok
+    }
+
+    /// Our id in the room (0 when not in one).
+    pub fn me(&self) -> u16 {
+        self.me
+    }
+
+    /// A member's name, if they're in the room.
+    pub fn member_name(&self, id: u16) -> Option<String> {
+        self.members.iter().find(|m| m["id"] == id).map(|m| m["name"].as_str().unwrap_or("Someone").to_string())
+    }
+
+    /// Whether a member is sharing their screen (any kind).
+    pub fn member_sharing(&self, id: u16) -> bool {
+        self.members.iter().any(|m| m["id"] == id && !m["screen"].is_null())
+    }
+
+    /// Our native share's source while it's going: "screen:<n>" or "window:<n>".
+    /// (A share from the page's own picker isn't one: None, and `sharing_any` says so.)
+    pub fn native_source(&self) -> Option<&str> {
+        self.native.as_ref().map(|n| n.source.as_str())
+    }
+
+    pub fn sharing_any(&self) -> bool {
+        self.native.is_some() || self.sharing.is_some()
+    }
+
+    /// The shares we're watching.
+    pub fn watching(&self) -> &[u16] {
+        &self.watching
     }
 
     // --------------------------------------------------- Discord chat & rooms
@@ -1257,7 +1328,7 @@ impl Voip {
                     std::thread::spawn(move || share_thumbs(&id, &ctl, &tx, &se));
                 }
                 self.out.lock().unwrap().new_share();
-                self.native = Some(NativeShare { share, info: None, label, audio: false, paused: false, max: bitrate, preview });
+                self.native = Some(NativeShare { share, source: source_id.clone(), info: None, label, audio: false, paused: false, max: bitrate, preview });
             }
             Err(e) => self.share_error = e,
         }
@@ -1622,6 +1693,7 @@ impl Voip {
                 self.my_key = w["key"].as_str().unwrap_or("").to_string();
                 self.room = w["room"].as_str().unwrap_or("Room").to_string();
                 self.is_host = w["host"] == true;
+                self.direct_ok = w["direct"] == true;
                 self.channels = w["channels"].as_array().cloned().unwrap_or_default();
                 self.text_channels = w["textChannels"].as_array().cloned().unwrap_or_default();
                 self.active = client::Tgt::Channel(server::TEXT_GENERAL);
@@ -1655,6 +1727,19 @@ impl Voip {
                         if let (Some(port), Some(addr)) = (m["port"].as_u64(), m["addr"].as_str()) {
                             self.start_join_media(port as u16, addr.to_string());
                         }
+                    }
+                    "direct" => {
+                        let from = m["from"].as_u64().unwrap_or(0) as u16;
+                        let opened = self.conn.as_ref().zip(m["enc"].as_str()).and_then(|(c, enc)| {
+                            c.sealing.crypt.open_dm(from, &direct_aad(from, self.me), enc)
+                        });
+                        if let Some(v) = opened.and_then(|b| serde_json::from_slice::<Value>(&b).ok()).filter(Value::is_object) {
+                            if self.directs.len() < 256 {
+                                self.directs.push((from, v));
+                            }
+                        }
+                        // Not a change to the room: whoever handles it says what changed.
+                        return Some(Value::Null);
                     }
                     "media.err" => {
                         self.media_error = m["error"].as_str().unwrap_or("").to_string();

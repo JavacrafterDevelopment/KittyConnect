@@ -26,6 +26,7 @@ mod mount;
 mod overlay;
 mod peers;
 mod portable;
+mod remote;
 mod roomhist;
 mod share;
 mod tailcat;
@@ -69,6 +70,11 @@ pub enum UserEvent {
     Ipc(String),
     /// A message from the overlay window's page.
     OverlayIpc(String),
+    /// A message from one of remote control's windows (the request, the glow, the stop pill).
+    RemoteIpc(String),
+    /// The remote control stop shortcut was pressed on this computer's keyboard.
+    #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
+    RemoteStop,
     /// The overlay's hotkey was pressed.
     #[cfg_attr(not(any(windows, target_os = "macos")), allow(dead_code))]
     OverlayHotkey,
@@ -92,6 +98,8 @@ pub enum UserEvent {
     Firewall(Result<usize, String>),
     /// Whether something is listening on each port checked (see `App::probe`).
     Probed(Vec<(u16, bool)>),
+    /// Our own drive for a Swap Folder we made (in memory) came up, or didn't.
+    SwapMounted(Result<mount::Mounted, String>),
     /// A joined mount, by key: what the host said about it.
     MountInfo(u64, Result<mount::Info, String>),
     /// A joined mount was mounted (Some) or unmounted (None), or couldn't be.
@@ -552,6 +560,9 @@ struct App {
     mount_join_error: String,
     /// Windows' WebDAV file size limit (None on a Mac, or unknown).
     webdav_limit: Option<u64>,
+    /// A Swap Folder with someone in the room (see `app::swap`), and what to tell the person about the last one.
+    swap: Option<app::swap::Swap>,
+    swap_notice: String,
     next_xfer: u64,
 }
 
@@ -658,6 +669,7 @@ fn main() {
     std::thread::spawn(move || {
         tailcat::sweep_leftovers();
         mount::sweep_leftovers();
+        app::swap::sweep_leftovers();
         let _ = tailcat::prepare();
         let _ = limits.send_event(UserEvent::WebdavLimit(mount::size_limit()));
     });
@@ -675,6 +687,7 @@ fn main() {
     });
 
     let mut overlay = overlay::Overlay::new(proxy.clone());
+    let mut remote = remote::Remote::new(proxy.clone());
     let mut app = App::new(proxy);
     // The name from last time, so nobody is asked again.
     let name = saved_name();
@@ -697,6 +710,22 @@ fn main() {
                 false
             }
             Event::WindowEvent { window_id, .. } if overlay.is_window(window_id) => false,
+            // Alt+F4 on the request is a No; the glow and the pill stay until it ends.
+            Event::WindowEvent { window_id, event: WindowEvent::CloseRequested, .. } if remote.is_window(window_id) => {
+                remote.on_window(&json!({ "cmd": "decline" }), &app.voip, target, &mut web_context);
+                false
+            }
+            Event::WindowEvent { window_id, .. } if remote.is_window(window_id) => false,
+            Event::UserEvent(UserEvent::RemoteIpc(body)) => {
+                if let Ok(msg) = serde_json::from_str::<Value>(&body) {
+                    remote.on_window(&msg, &app.voip, target, &mut web_context);
+                }
+                false
+            }
+            Event::UserEvent(UserEvent::RemoteStop) => {
+                remote.on_stop_key(&app.voip);
+                false
+            }
             Event::UserEvent(UserEvent::OverlayHotkey) => {
                 overlay.toggle_edit();
                 send(&webview, overlay.config_json());
@@ -726,12 +755,14 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Menu(id)) => {
                 if id == MENU_QUIT {
+                    remote.shutdown(&app.voip);
                     app.shutdown();
                     *flow = ControlFlow::Exit;
                 }
                 false
             }
             Event::WindowEvent { event: WindowEvent::CloseRequested, .. } => {
+                remote.shutdown(&app.voip);
                 app.shutdown();
                 *flow = ControlFlow::Exit;
                 false
@@ -749,8 +780,21 @@ fn main() {
                 false
             }
             Event::UserEvent(UserEvent::Ipc(body)) => match serde_json::from_str::<Value>(&body) {
+                Ok(msg) if msg["cmd"].as_str().is_some_and(|c| c.starts_with("remote.")) => {
+                    remote.on_page(&msg, &app.voip, target, &mut web_context);
+                    // Input goes many times a second and changes nothing shown.
+                    msg["cmd"] == "remote.config"
+                }
+                Ok(msg) if msg["cmd"].as_str().is_some_and(|c| c.starts_with("swap.")) => {
+                    app.swap_page(&msg, &remote.config);
+                    true
+                }
                 Ok(msg) => {
+                    if msg["cmd"] == "ready" {
+                        send(&webview, remote.page_json(&app.voip));
+                    }
                     if app.on_message(&msg, &window, &webview) {
+                        remote.shutdown(&app.voip);
                         app.shutdown();
                         *flow = ControlFlow::Exit;
                     }
@@ -777,12 +821,16 @@ fn main() {
                 app.set_status(format!("Added {n} file{} to share", plural(n)), "ok");
                 true
             }
-            Event::UserEvent(UserEvent::Tick) => app.on_tick(),
+            Event::UserEvent(UserEvent::Tick) => {
+                remote.tick(&app.voip);
+                app.on_tick()
+            }
             Event::UserEvent(UserEvent::Ping(target, result)) => app.on_ping(target, result),
             Event::UserEvent(UserEvent::Heard { share, heard }) => app.on_heard(share, heard),
             Event::UserEvent(UserEvent::Lan(key, result)) => app.on_lan(key, result),
             Event::UserEvent(UserEvent::Probed(found)) => app.on_probed(found),
             Event::UserEvent(UserEvent::MountInfo(key, r)) => app.on_mount_info(key, r),
+            Event::UserEvent(UserEvent::SwapMounted(r)) => app.on_swap_mounted(r),
             Event::UserEvent(UserEvent::MountDone(key, r)) => app.on_mount_done(key, r),
             Event::UserEvent(UserEvent::MountList(key, path, r)) => app.on_mount_list(key, path, r),
             Event::UserEvent(UserEvent::MountXfer(key, id, x)) => app.on_mount_xfer(key, id, x),
@@ -850,6 +898,20 @@ fn main() {
                 let was_live = app.voip.is_live();
                 let prev_err = app.voip.status_error().map(str::to_string);
                 let dirty = match app.voip.on_event(gen, ev) {
+                    // A direct message: remote control or a Swap Folder.
+                    Some(v) if v.is_null() => {
+                        let mut swap = false;
+                        for (from, m) in app.voip.take_directs() {
+                            let k = m["k"].as_str().unwrap_or("");
+                            if k.starts_with("rc.") {
+                                remote.on_direct(from, &m, &app.voip, target, &mut web_context);
+                            } else if k.starts_with("swap.") {
+                                app.on_swap_direct(from, &m, &remote.config);
+                                swap = true;
+                            }
+                        }
+                        swap
+                    }
                     // Talking lights and the mic meter go on their own, many times a second.
                     Some(live) => {
                         if live["type"] == "voipLive" {
@@ -878,6 +940,12 @@ fn main() {
             }
             _ => false,
         };
+        // What no longer holds (a share ended, someone left) ends remote control.
+        remote.check(&app.voip);
+        app.swap_check(&remote.config);
+        if remote.take_dirty() {
+            send(&webview, remote.page_json(&app.voip));
+        }
         if changed {
             app.api_push();
             send(&webview, app.snapshot());
@@ -1246,6 +1314,8 @@ impl App {
             probe_at: Instant::now(),
             mount_pick: None,
             mount_host_error: String::new(),
+            swap: None,
+            swap_notice: String::new(),
             mount_join_error: String::new(),
             webdav_limit: None,
             next_xfer: 1,
@@ -1894,6 +1964,7 @@ impl App {
                 "log": self.recv.log.json(),
             },
             "voip": self.voip.json(),
+            "swap": self.swap_json(),
             "hub": self.hub.json(),
             "gameApi": self.api.json(),
             "invitables": self.invitables().iter().map(|i| json!({ "what": i.what, "kind": i.kind, "title": i.title })).collect::<Vec<_>>(),

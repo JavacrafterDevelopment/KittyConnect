@@ -931,6 +931,10 @@
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="10" rx="1.6" stroke="currentColor" stroke-width="1.4"/><rect x="3.5" y="4.5" width="4" height="3" rx=".6" fill="currentColor"/></svg>
                 Overlay
               </button>
+              <button class="set-tab" data-set="remote">
+                <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="2.5" width="13" height="9" rx="1.5" stroke="currentColor" stroke-width="1.4"/><path d="M5.5 14h5M8 11.5V14" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="m7 5 3 2.2-1.4.3.8 1.6-.8.4-.8-1.6-.8 1z" fill="currentColor"/></svg>
+                Remote control
+              </button>
               <button class="set-tab" data-set="games">
                 <svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><rect x="1.5" y="4.5" width="13" height="8" rx="3.2" stroke="currentColor" stroke-width="1.4"/><path d="M5 7v3M3.5 8.5h3" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><circle cx="10.6" cy="7.6" r=".9" fill="currentColor"/><circle cx="12" cy="9.6" r=".9" fill="currentColor"/></svg>
                 Game API
@@ -1076,6 +1080,66 @@
                 <div class="card hide" id="api-sess-card">
                   <div class="card-head"><h3>Game sessions</h3></div>
                   <div class="peers" id="api-sessions"></div>
+                </div>
+              </div>
+
+              <div class="set-pane" id="set-remote">
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Remote control</h3>
+                  </div>
+                  <p class="set-desc ov-lead">When you share your whole screen in a voice room, someone watching can
+                    ask to control your computer, for tech support. You'll hear a sound and Portside asks you for a
+                    4-digit code: they read it out to you, and nothing starts until you type it. While they're in
+                    control, the edges of your screen glow blue (they don't see that).</p>
+                  <div class="ov-safe">
+                    <svg width="18" height="18" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 1.5 2.5 3.6v4c0 3.3 2.3 5.9 5.5 6.9 3.2-1 5.5-3.6 5.5-6.9v-4z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/><path d="m5.6 8 1.7 1.7 3.2-3.4" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+                    <span><b>Only you can let someone in.</b> Requests and every click and key are encrypted end to
+                      end between the two of you, so the room's host can't read or fake them. Only a whole-screen
+                      share can be controlled, and the stop keys below always work on your own keyboard (keys they
+                      type never count).</span>
+                  </div>
+                  <p class="set-desc ov-unsupported hide" id="rc-unsupported">This computer can't be controlled
+                    (only Windows and macOS can), but you can still ask to control someone else's.</p>
+                  <div class="ov-rows">
+                    <div class="set-row">
+                      <span class="set-text">
+                        <span class="set-title">Stop keys</span>
+                        <span class="set-desc">Press these together to take control back at once. Use one to four keys, with at least one that isn't Ctrl, Shift, Alt or Win.</span>
+                        <span class="err" id="rc-keys-err"></span>
+                      </span>
+                      <span class="rc-keys-set">
+                        <span class="rc-keys" id="rc-keys"></span>
+                        <button class="btn small" id="rc-record">Change</button>
+                        <button class="btn small ghost" id="rc-reset" title="Back to Ctrl + C">Reset</button>
+                      </span>
+                    </div>
+                    <div class="set-row">
+                      <label class="set-text" for="rc-allow">
+                        <span class="set-title">Let people ask to control my computer</span>
+                        <span class="set-desc">Off: requests are turned down without asking you.</span>
+                      </label>
+                      <input type="checkbox" id="rc-allow" class="switch">
+                    </div>
+                  </div>
+                </div>
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Swap Folder</h3>
+                  </div>
+                  <p class="set-desc ov-lead">A temporary folder for you and someone whose screen you're watching,
+                    to move files over. Make one from the arrow under their stream. It opens as a drive on both
+                    computers, and everything in it is deleted when it closes.</p>
+                  <div class="ov-rows">
+                    <div class="set-row last">
+                      <label class="set-text" for="rc-disk">
+                        <span class="set-title">Keep Swap Folders on disk</span>
+                        <span class="set-desc">Off: in memory (up to 2 GB, or half the memory free), and nothing is
+                          written to disk. On: in Portside's own folder, for bigger files, deleted when it closes.</span>
+                      </label>
+                      <input type="checkbox" id="rc-disk" class="switch">
+                    </div>
+                  </div>
                 </div>
               </div>
 
@@ -1586,6 +1650,48 @@
     <span class="dc-lightbox-cap" id="voip-lightbox-cap"></span>
   </div>
 
+
+  <!-- Remote control and Swap Folder, on any tab. -->
+  <div class="float-cards">
+    <div class="float-card hide" id="rc-float" role="alertdialog" aria-live="assertive">
+      <div id="rc-inc" class="hide">
+        <div class="fc-title"><b id="rc-inc-name"></b> wants to control your computer</div>
+        <p class="fc-sub">Only allow this if you're talking to them and you trust them. Type the code they read out to you,
+          here or in the box that opened on your screen.</p>
+        <div class="fc-row">
+          <input class="input rc-inc-code" id="rc-inc-code" inputmode="numeric" maxlength="4" placeholder="0000" autocomplete="off" aria-label="Code">
+          <button class="btn small primary" id="rc-inc-allow" disabled>Allow</button>
+          <button class="btn small" id="rc-inc-no">Decline</button>
+          <span class="grow"></span>
+          <button class="btn small ghost" id="rc-inc-show">Show the box</button>
+        </div>
+        <div class="err" id="rc-inc-err"></div>
+      </div>
+      <div id="rc-live" class="hide">
+        <div class="fc-title"><span class="rc-dot"></span><b id="rc-live-name"></b> is controlling your computer</div>
+        <p class="fc-sub">Press <span id="rc-live-keys"></span> to stop, or click Stop.</p>
+        <div class="fc-row"><span class="grow"></span><button class="btn small danger" id="rc-live-stop">Stop</button></div>
+      </div>
+    </div>
+    <div class="float-card hide" id="swap-float">
+      <div id="swap-card" class="hide">
+        <div class="fc-title fc-swap"><svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M1.8 4.3c0-.7.5-1.2 1.2-1.2h3l1.4 1.5H13c.7 0 1.2.5 1.2 1.2v6.1c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg><span id="swap-title"></span></div>
+        <p class="fc-sub" id="swap-sub"></p>
+        <div class="err" id="swap-err"></div>
+        <div class="fc-row">
+          <span class="grow"></span>
+          <button class="btn small" id="swap-decline">No thanks</button>
+          <button class="btn small primary" id="swap-accept">Open</button>
+          <button class="btn small" id="swap-show">Open folder</button>
+          <button class="btn small danger" id="swap-close">Close and delete</button>
+        </div>
+      </div>
+      <div id="swap-note" class="fc-row hide">
+        <span class="fc-sub grow" id="swap-note-text"></span>
+        <button class="sbtn light" id="swap-note-x" title="Dismiss"><svg width="14" height="14" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg></button>
+      </div>
+    </div>
+  </div>
 
   <!-- The webview fills the window, so these strips hand resizing back to it. -->
   <div class="grips">

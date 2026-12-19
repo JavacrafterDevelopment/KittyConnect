@@ -3156,3 +3156,100 @@ select.input { padding: 7px 9px; }
 
 /* The last run crashed. */
 .crash-banner { position: fixed; left: 50%; bottom: 44px; transform: translateX(-50%); z-index: 60; display: flex; align-items: center; gap: 10px; max-width: 640px; padding: 10px 14px; border-radius: 12px; background: var(--card); border: 1px solid var(--rule); box-shadow: 0 6px 24px var(--shadow-drop); font-size: 13px; }
+
+/* ------------------------------------------- actions under a stream you watch */
+
+/* An arrow tab with a row of actions under it, bottom centre. It slides down
+   out of sight (only the arrow stays, pointing up) and back up again. */
+.stream-acts {
+  position: absolute; left: 50%; bottom: 54px; transform: translateX(-50%); z-index: 3;
+  display: flex; flex-direction: column; align-items: center; pointer-events: none;
+}
+.stream-acts > * { pointer-events: auto; }
+.acts-tab {
+  display: grid; place-items: center; width: 44px; height: 20px; border: 0; border-radius: 10px 10px 0 0;
+  background: rgba(16, 18, 22, .78); color: #EEF1F5; cursor: pointer; padding: 0;
+  backdrop-filter: blur(6px);
+}
+.acts-tab:hover { background: rgba(30, 34, 42, .9); }
+.acts-tab svg { transition: transform .24s ease; transform: rotate(180deg); }
+.stream-acts.open .acts-tab svg { transform: rotate(0deg); }
+.acts-body { display: grid; grid-template-rows: 0fr; transition: grid-template-rows .24s ease; }
+.stream-acts.open .acts-body { grid-template-rows: 1fr; }
+.acts-inner { overflow: hidden; min-height: 0; }
+.acts-row {
+  display: flex; gap: 6px; padding: 6px; border-radius: 12px; background: rgba(16, 18, 22, .78);
+  backdrop-filter: blur(6px); transform: translateY(100%); opacity: 0; transition: transform .24s ease, opacity .2s ease;
+}
+.stream-acts.open .acts-row { transform: translateY(0); opacity: 1; }
+.sact {
+  display: inline-flex; align-items: center; gap: 7px; padding: 7px 12px; border: 0; border-radius: 9px;
+  background: rgba(255, 255, 255, .1); color: #EEF1F5; font: inherit; font-size: 12.5px; font-weight: 600; cursor: pointer; white-space: nowrap;
+}
+.sact:hover:not(:disabled) { background: rgba(255, 255, 255, .2); }
+.sact:disabled { opacity: .5; cursor: default; }
+.sact.on { background: #3D7DFF; color: #fff; opacity: 1; }
+/* Full screen: the tray sits where the bar is. */
+:root.theater .stream.full .stream-acts { bottom: 58px; }
+
+/* Asking: the code to read out, over their stream. */
+.rc-card {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); z-index: 4;
+  display: flex; flex-direction: column; align-items: center; gap: 8px; text-align: center;
+  background: rgba(18, 20, 25, .94); color: #EEF1F5; padding: 18px 22px 16px; border-radius: 14px;
+  border: 1px solid rgba(255, 255, 255, .12); box-shadow: 0 18px 50px rgba(0, 0, 0, .5); max-width: min(380px, 90%);
+}
+.rc-card-title { font-weight: 650; font-size: 14px; }
+.rc-code { display: flex; gap: 8px; }
+.rc-code span {
+  display: grid; place-items: center; width: 46px; height: 56px; border-radius: 10px; font-size: 28px; font-weight: 700;
+  background: rgba(61, 125, 255, .18); border: 1px solid rgba(61, 125, 255, .55); font-variant-numeric: tabular-nums;
+}
+.rc-card-sub { color: #B9C0CC; font-size: 12px; line-height: 1.4; }
+.rc-card .btn { background: rgba(255, 255, 255, .1); color: #EEF1F5; border-color: rgba(255, 255, 255, .15); }
+.rc-note {
+  position: absolute; left: 50%; top: 44px; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 8px;
+  background: rgba(18, 20, 25, .92); color: #EEF1F5; font-size: 12.5px; padding: 6px 6px 6px 12px; border-radius: 10px; max-width: 90%;
+}
+.rc-note .sbtn { width: 26px; height: 26px; }
+/* Controlling: a blue outline and a banner (their glow is theirs only). */
+.stream.controlling { box-shadow: 0 0 0 2px #3D7DFF; outline: none; }
+.stream.controlling canvas { cursor: default; }
+.rc-banner {
+  position: absolute; left: 50%; top: 10px; transform: translateX(-50%); z-index: 4; display: flex; align-items: center; gap: 10px;
+  background: rgba(30, 72, 160, .92); color: #fff; font-size: 12.5px; padding: 5px 6px 5px 12px; border-radius: 10px; max-width: 92%;
+}
+.rc-banner-text { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.stream.controlling .stream-top { display: none; }
+.rc-dot { width: 8px; height: 8px; border-radius: 50%; background: #7FB0FF; box-shadow: 0 0 0 3px rgba(127, 176, 255, .3); flex: 0 0 auto; display: inline-block; }
+
+/* Cards at the bottom right, on any tab. */
+.float-cards { position: fixed; right: 16px; bottom: 40px; z-index: 90; display: flex; flex-direction: column; gap: 10px; width: min(400px, calc(100vw - 32px)); pointer-events: none; }
+.float-card {
+  pointer-events: auto; background: var(--card); color: var(--ink); border: 1px solid var(--rule-strong);
+  border-radius: 14px; padding: 14px 14px 12px; box-shadow: 0 16px 40px rgba(0, 0, 0, .18);
+}
+#rc-float { border-color: #3D7DFF; box-shadow: 0 16px 40px rgba(0, 0, 0, .18), 0 0 0 3px rgba(61, 125, 255, .18); }
+.fc-title { font-size: 13.5px; font-weight: 600; line-height: 1.35; }
+.fc-title .rc-dot { margin-right: 6px; vertical-align: 1px; }
+.fc-swap { display: flex; align-items: center; gap: 8px; }
+.fc-title b { font-weight: 700; }
+.fc-swap svg { color: var(--ink-soft); flex: 0 0 auto; }
+.fc-sub { margin: 6px 0 10px; color: var(--ink-soft); font-size: 12.5px; line-height: 1.45; }
+.fc-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.fc-row .grow { flex: 1; }
+#swap-note .fc-sub { margin: 0; }
+.float-card .err { margin-top: 8px; }
+.rc-inc-code { width: 92px; text-align: center; font-size: 18px; letter-spacing: .3em; font-variant-numeric: tabular-nums; padding: 5px 8px; }
+.sbtn.light { background: transparent; color: var(--ink-soft); }
+.sbtn.light:hover { background: var(--paper-deep); }
+.kbd {
+  display: inline-block; padding: 1px 7px; border: 1px solid var(--rule-strong); border-bottom-width: 2px; border-radius: 6px;
+  font-size: 11.5px; font-weight: 600; color: var(--ink); background: var(--paper-deep); line-height: 1.5;
+}
+
+/* Settings: the stop keys. */
+.rc-keys-set { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; justify-content: flex-end; }
+.rc-keys { display: inline-flex; align-items: center; gap: 4px; min-height: 28px; padding: 2px 8px; border-radius: 8px; border: 1px dashed transparent; }
+.rc-keys.recording { border-color: var(--blue); background: var(--blue-wash); }
+.rc-keys-hint { font-size: 12px; color: var(--ink-faint); }
