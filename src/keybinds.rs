@@ -138,6 +138,10 @@ impl Matcher {
         Matcher { config, ..Matcher::default() }
     }
 
+    pub fn uses_mouse(&self) -> bool {
+        [&self.config.ptt, &self.config.mute, &self.config.deafen].iter().any(|c| c.iter().any(|k| is_mouse(k)))
+    }
+
     /// A key or button went down (true) or up: what that does.
     pub fn key(&mut self, name: &'static str, down: bool) -> Vec<Action> {
         let mut out = Vec::new();
@@ -347,6 +351,8 @@ mod os {
 
     impl Watch {
         pub fn start(m: Matcher, fire: Fire) -> Result<Watch, String> {
+            // The mouse is only watched when a keybind uses one of its buttons.
+            let mouse_too = m.uses_mouse();
             *STATE.lock().unwrap() = Some((m, fire));
             let (tx, rx) = std::sync::mpsc::channel::<Result<u32, String>>();
             std::thread::Builder::new()
@@ -355,7 +361,7 @@ mod os {
                     // Low-level hooks are called on the thread that set them, which needs a message loop.
                     let module = GetModuleHandleW(std::ptr::null());
                     let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard), module, 0);
-                    let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0);
+                    let ms = if mouse_too { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse), module, 0) } else { std::ptr::null_mut() };
                     if kb.is_null() {
                         if !ms.is_null() {
                             UnhookWindowsHookEx(ms);
@@ -634,6 +640,8 @@ mod tests {
         // A modifier on its own.
         assert_eq!(m.key("AltRight", true), vec![Action::Deafen]);
         assert_eq!(m.key("AltRight", false), vec![]);
+        assert!(m.uses_mouse());
+        assert!(!Matcher::new(Config { mute: s(&["KeyM"]), ..Config::default() }).uses_mouse());
     }
 
     #[test]

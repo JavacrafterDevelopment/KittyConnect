@@ -367,6 +367,11 @@ pub enum RecvEvent {
 static RESUME: AtomicBool = AtomicBool::new(true);
 static RETRY_FOR: AtomicU64 = AtomicU64::new(15 * 60);
 
+/// Settings → Downloads: carry on after a drop (room downloads too).
+pub fn resume_on() -> bool {
+    RESUME.load(Ordering::Relaxed)
+}
+
 pub fn set_resume(on: bool, retry_for_secs: u64) {
     RESUME.store(on, Ordering::Relaxed);
     RETRY_FOR.store(retry_for_secs.clamp(30, 24 * 3600), Ordering::Relaxed);

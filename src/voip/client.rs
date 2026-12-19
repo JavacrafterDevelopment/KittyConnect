@@ -10,7 +10,7 @@
 
 use std::collections::HashMap;
 use std::fs::File;
-use std::io::{ErrorKind, Read, Write};
+use std::io::{ErrorKind, Read, Write, Seek};
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,6 +34,17 @@ pub struct Fetch {
     pub dir: PathBuf,
     pub preview: bool,
     key: FileKey,
+    /// Whole blocks already saved from an earlier try (0: from the start).
+    from: u64,
+}
+
+/// A download's part file: beside where it'll be saved, named after the
+/// file's key, so a later try (even after a restart) finds it and carries on.
+fn part_path(dir: &std::path::Path, key: &FileKey) -> PathBuf {
+    use sha2::{Digest, Sha256};
+    let fp: String = Sha256::digest(key.key)[..6].iter().map(|b| format!("{b:02x}")).collect();
+    let rel = crate::share::safe_relative(&key.name).and_then(|p| p.file_name().map(PathBuf::from)).unwrap_or_else(|| PathBuf::from("attachment"));
+    dir.join(format!("{}.{fp}.kcpart", rel.to_string_lossy()))
 }
 
 /// A file's own key and real name and size: they travel sealed inside its
@@ -326,9 +337,32 @@ impl Conn {
     /// message hasn't opened).
     pub fn fetch(&self, aid: u32, dir: PathBuf, preview: bool) -> bool {
         let Some(key) = self.sealing.files.lock().unwrap().get(&aid).cloned() else { return false };
-        self.fetches.lock().unwrap().insert(aid, Fetch { dir, preview, key });
-        self.send(json!({ "t": "attach.get", "aid": aid }));
+        // Part of it saved before: ask for the rest, in whole blocks.
+        let from = if preview || !super::super::share::resume_on() {
+            0
+        } else {
+            std::fs::metadata(part_path(&dir, &key)).map(|m| m.len() / super::crypt::BLOCK as u64).unwrap_or(0)
+        };
+        self.fetches.lock().unwrap().insert(aid, Fetch { dir, preview, key, from });
+        let mut get = json!({ "t": "attach.get", "aid": aid });
+        if from > 0 {
+            get["from"] = json!(from);
+        }
+        self.send(get);
         true
+    }
+
+    /// A short fingerprint of a file's key, to know it again after reconnecting.
+    pub fn file_id(&self, aid: u32) -> Option<String> {
+        use sha2::{Digest, Sha256};
+        let k = self.sealing.files.lock().unwrap().get(&aid)?.key;
+        Some(Sha256::digest(k)[..8].iter().map(|b| format!("{b:02x}")).collect())
+    }
+
+    /// Every file in the room's chat that we know the key of, by fingerprint.
+    pub fn file_ids(&self) -> Vec<(u32, String)> {
+        let aids: Vec<u32> = self.sealing.files.lock().unwrap().keys().copied().collect();
+        aids.into_iter().filter_map(|a| self.file_id(a).map(|f| (a, f))).collect()
     }
 
     /// Sends a file into chat from its own thread, waiting for room in the
@@ -381,7 +415,8 @@ impl Conn {
                 // (sealed) when someone downloads it.
                 drop(f);
                 offers.files.lock().unwrap().insert(tid, (path.clone(), size, key));
-                let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": stand_in(&name), "size": sealed, "enc": enc });
+                // "resume": this Portside can send it from part way, for a download that dropped.
+                let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": stand_in(&name), "size": sealed, "enc": enc, "resume": true });
                 to.put(&mut offer);
                 if let Some(rid) = reply_to {
                     offer["replyTo"] = json!(rid);
@@ -424,9 +459,15 @@ impl Conn {
 
 /// Reads `size` bytes of `f` in blocks, seals each with `key`, and hands them
 /// to `out` (false from `out` stops it).
-fn seal_file(f: &mut impl Read, size: u64, key: &[u8; 32], mut out: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
+fn seal_file(f: &mut impl Read, size: u64, key: &[u8; 32], out: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
+    seal_file_from(f, size, key, 0, out)
+}
+
+/// The same from block `start` on (`f` already there), for a download
+/// carrying on where it stopped.
+fn seal_file_from(f: &mut impl Read, size: u64, key: &[u8; 32], start: u64, mut out: impl FnMut(&[u8]) -> bool) -> Result<(), String> {
     let mut buf = vec![0u8; super::crypt::BLOCK];
-    let (mut done, mut idx) = (0u64, 0u64);
+    let (mut done, mut idx) = ((start * super::crypt::BLOCK as u64).min(size), start);
     while done < size {
         let want = (size - done).min(super::crypt::BLOCK as u64) as usize;
         let mut got = 0;
@@ -481,6 +522,13 @@ impl Sink {
         }
     }
 
+    /// Keeps what arrived of a download (closing the file), for later.
+    fn keep(self) {
+        if let Sink::Disk { file, .. } = self {
+            let _ = file.sync_all();
+        }
+    }
+
     /// Throws away what arrived.
     fn discard(self) {
         if let Sink::Disk { file, part, .. } = self {
@@ -491,7 +539,7 @@ impl Sink {
 }
 
 /// Streams a file kept on this PC to the room, sealed, for download `rid`.
-fn push_offer(file: Option<(PathBuf, u64, [u8; 32])>, rid: u32, out: SyncSender<Out>, offers: Arc<Offers>) {
+fn push_offer(file: Option<(PathBuf, u64, [u8; 32])>, rid: u32, from: u64, out: SyncSender<Out>, offers: Arc<Offers>) {
     let fail = |out: &SyncSender<Out>| {
         let _ = out.send(Out::Frame(wire::json(&json!({ "t": "attach.push.err", "rid": rid }))));
     };
@@ -501,9 +549,17 @@ fn push_offer(file: Option<(PathBuf, u64, [u8; 32])>, rid: u32, out: SyncSender<
         // Gone, or changed since it was posted.
         _ => return fail(&out),
     };
-    let mut f = f.take(size);
+    let skip = from.saturating_mul(super::crypt::BLOCK as u64);
+    if skip >= size {
+        return fail(&out);
+    }
+    let mut f = f;
+    if skip > 0 && f.seek(std::io::SeekFrom::Start(skip)).is_err() {
+        return fail(&out);
+    }
+    let mut f = f.take(size - skip);
     let mut cancelled = false;
-    let r = seal_file(&mut f, size, &key, |block| {
+    let r = seal_file_from(&mut f, size, &key, from, |block| {
         if offers.cancelled.lock().unwrap().remove(&rid) {
             cancelled = true;
             return false;
@@ -615,7 +671,13 @@ struct Reader {
 impl Drop for Reader {
     fn drop(&mut self) {
         for inc in self.incoming.drain().map(|(_, i)| i) {
-            inc.sink.discard();
+            // The connection went: a download's part stays, to carry on
+            // from next time (see `part_path`); a preview just goes.
+            if super::super::share::resume_on() {
+                inc.sink.keep();
+            } else {
+                inc.sink.discard();
+            }
         }
     }
 }
@@ -662,8 +724,17 @@ impl Reader {
                             self.emit(VoipEvent::Fetched { aid, result: Err("That file isn't the one that was sent.".into()), preview: to.preview });
                             return true;
                         }
-                        let opener = super::crypt::FileOpener::new(to.key.key, size);
-                        let new = |sink| Incoming { sink, size, got: 0, preview: to.preview, last: Instant::now(), opener };
+                        // Carrying on from an earlier try, if the room sends from there.
+                        let from = v["from"].as_u64().unwrap_or(0);
+                        let resumed = if !to.preview && from > 0 && from == to.from {
+                            super::crypt::FileOpener::starting_at(to.key.key, size, from)
+                        } else {
+                            None
+                        };
+                        let got = if resumed.is_some() { from * super::crypt::SEALED_BLOCK } else { 0 };
+                        let saved = if resumed.is_some() { from * super::crypt::BLOCK as u64 } else { 0 };
+                        let opener = resumed.unwrap_or_else(|| super::crypt::FileOpener::new(to.key.key, size));
+                        let new = |sink| Incoming { sink, size, got, preview: to.preview, last: Instant::now(), opener };
                         if to.preview {
                             if size > super::server::MAX_ATTACHMENT {
                                 self.emit(VoipEvent::Fetched { aid, result: Err("Too big to show in chat.".into()), preview: true });
@@ -673,11 +744,20 @@ impl Reader {
                             return true;
                         }
                         let rel = crate::share::safe_relative(&name).and_then(|p| p.file_name().map(PathBuf::from));
-                        let target = crate::share::unique(&to.dir.join(rel.unwrap_or_else(|| PathBuf::from("attachment"))));
+                        // The name it's saved under is picked when it's all there.
+                        let target = to.dir.join(rel.unwrap_or_else(|| PathBuf::from("attachment")));
                         let _ = std::fs::create_dir_all(&to.dir);
-                        let part = target.with_extension("kcpart");
-                        match File::create(&part) {
+                        let part = part_path(&to.dir, &to.key);
+                        let opened = std::fs::OpenOptions::new().write(true).create(true).truncate(saved == 0).open(&part).and_then(|mut f| {
+                            f.set_len(saved)?;
+                            f.seek(std::io::SeekFrom::Start(saved))?;
+                            Ok(f)
+                        });
+                        match opened {
                             Ok(file) => {
+                                if saved > 0 {
+                                    self.emit(VoipEvent::Fetching { aid, got, size });
+                                }
                                 self.incoming.insert(aid, new(Sink::Disk { file, part, target }));
                             }
                             Err(e) => self.emit(VoipEvent::Fetched { aid, result: Err(format!("Couldn't save: {e}")), preview: false }),
@@ -693,6 +773,7 @@ impl Reader {
                                 match inc.sink {
                                     Sink::Disk { file, part, target } => {
                                         drop(file);
+                                        let target = crate::share::unique(&target);
                                         std::fs::rename(&part, &target).map(|_| target).map_err(|e| e.to_string())
                                     }
                                     Sink::Memory(data) => {
@@ -714,10 +795,12 @@ impl Reader {
                         // Someone is downloading a file kept on this PC.
                         let tid = v["tid"].as_u64().unwrap_or(0) as u32;
                         let rid = v["rid"].as_u64().unwrap_or(0) as u32;
+                        // From part way: they already have this many blocks.
+                        let from = v["from"].as_u64().unwrap_or(0);
                         let file = self.offers.files.lock().unwrap().get(&tid).cloned();
                         let out = self.sides.files.lock().unwrap().clone().unwrap_or_else(|| self.main.clone());
                         let offers = self.offers.clone();
-                        std::thread::spawn(move || push_offer(file, rid, out, offers));
+                        std::thread::spawn(move || push_offer(file, rid, from, out, offers));
                     }
                     "attach.cancel" => {
                         let rid = v["rid"].as_u64().unwrap_or(0) as u32;
@@ -1714,7 +1797,7 @@ mod tests {
         let offers: Arc<Offers> = Arc::default();
         let (tx, rx) = sync_channel::<Out>(1024);
         let key = super::super::crypt::file_key();
-        push_offer(Some((path.clone(), data.len() as u64, key)), 9, tx.clone(), offers.clone());
+        push_offer(Some((path.clone(), data.len() as u64, key)), 9, 0, tx.clone(), offers.clone());
         let mut got = Vec::new();
         let mut done = false;
         while let Ok(Out::Frame(f)) = rx.try_recv() {
@@ -1734,15 +1817,75 @@ mod tests {
         assert_eq!(o.push(&got).unwrap(), data);
 
         // Changed since it was posted: refused rather than sent.
-        push_offer(Some((path.clone(), 5, key)), 10, tx.clone(), offers.clone());
+        push_offer(Some((path.clone(), 5, key)), 10, 0, tx.clone(), offers.clone());
         let Ok(Out::Frame(f)) = rx.try_recv() else { panic!("a reply") };
         assert_eq!(serde_json::from_slice::<Value>(&f[5..]).unwrap()["t"], "attach.push.err");
 
         // Called off: nothing more is sent.
         offers.cancelled.lock().unwrap().insert(11);
-        push_offer(Some((path.clone(), data.len() as u64, key)), 11, tx, offers);
+        push_offer(Some((path.clone(), data.len() as u64, key)), 11, 0, tx.clone(), offers.clone());
         assert!(rx.try_recv().is_err());
+
+        // From part way (a download that dropped after one block): the rest,
+        // sealed as block 1 on, opens to exactly the rest of the file.
+        push_offer(Some((path.clone(), data.len() as u64, key)), 12, 1, tx, offers);
+        let mut rest = Vec::new();
+        while let Ok(Out::Frame(f)) = rx.try_recv() {
+            if f[0] == wire::RELAY {
+                rest.extend_from_slice(&f[9..]);
+            }
+        }
+        let sealed = super::super::crypt::sealed_size(data.len() as u64);
+        assert_eq!(rest.len() as u64, sealed - super::super::crypt::SEALED_BLOCK);
+        let mut o = super::super::crypt::FileOpener::starting_at(key, sealed, 1).unwrap();
+        assert_eq!(o.push(&rest).unwrap(), data[super::super::crypt::BLOCK..]);
+        assert!(o.done());
+        // Block 0's opener can't open them: the position is sealed in.
+        assert!(super::super::crypt::FileOpener::new(key, sealed - super::super::crypt::SEALED_BLOCK).push(&rest).is_none());
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A download that dropped asks for the rest: the room passes "from" on
+    /// to a sender who can, and starts over for one who can't (older apps).
+    #[test]
+    fn room_downloads_carry_on_from_part_way() {
+        let room = RoomServer::start("Test").unwrap();
+        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, room.port));
+        let (_ann, wa) = try_join(addr, &hello("Ann", None)).unwrap();
+        let (mut bo, wb) = try_join(addr, &hello("Bo", None)).unwrap();
+        let ann_id = wa["you"].as_u64().unwrap();
+        let bo_id = wb["you"].as_u64().unwrap();
+        let mut ann_files = open_side(addr, ann_id, wa["key"].as_str().unwrap(), "files").unwrap();
+        let mut bo_files = open_side(addr, bo_id, wb["key"].as_str().unwrap(), "files").unwrap();
+        let size = super::super::server::MAX_ATTACHMENT + 1;
+        let mut aids = Vec::new();
+        for (tid, resume) in [(7, true), (8, false)] {
+            let mut offer = json!({ "t": "attach.offer", "tid": tid, "name": "file", "size": size, "enc": "bW92aWU=" });
+            if resume {
+                offer["resume"] = json!(true);
+            }
+            ann_files.write_all_frame(&offer).unwrap();
+            assert_eq!(next_json(&mut ann_files, "attach.ok")["tid"], tid);
+            let mut msg = next_json(&mut bo, "chat");
+            while msg["file"].is_null() {
+                msg = next_json(&mut bo, "chat");
+            }
+            aids.push(msg["file"]["aid"].as_u64().unwrap());
+        }
+        // Can resume: both sides hear "from".
+        bo.write_all_frame(&json!({ "t": "attach.get", "aid": aids[0], "from": 3 })).unwrap();
+        assert_eq!(next_json(&mut bo_files, "attach.start")["from"], 3);
+        let pull = next_json(&mut ann_files, "attach.pull");
+        assert_eq!((pull["tid"].clone(), pull["from"].clone()), (json!(7), json!(3)));
+        // An older sender: from the start.
+        bo.write_all_frame(&json!({ "t": "attach.get", "aid": aids[1], "from": 3 })).unwrap();
+        assert!(next_json(&mut bo_files, "attach.start")["from"].is_null());
+        let pull = next_json(&mut ann_files, "attach.pull");
+        assert_eq!(pull["tid"], 8);
+        assert!(pull["from"].is_null());
+        // Past the end: from the start.
+        bo.write_all_frame(&json!({ "t": "attach.get", "aid": aids[0], "from": size })).unwrap();
+        assert!(next_json(&mut bo_files, "attach.start")["from"].is_null());
     }
 
     /// Discord-style text channels, replies, edits, deletes, reactions, pins,

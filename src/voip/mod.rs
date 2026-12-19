@@ -332,6 +332,11 @@ pub struct Voip {
     next_tid: u32,
     uploads: Vec<UploadState>,
     downloads: HashMap<u32, DownloadState>,
+    /// Where each download is going.
+    download_dirs: HashMap<u32, std::path::PathBuf>,
+    /// Downloads cut off when the room connection went, by the file's
+    /// fingerprint: they carry on by themselves once back in the room.
+    resume_wanted: HashMap<String, std::path::PathBuf>,
     previews: HashMap<u32, bool>,
     /// Photos and videos being fetched into memory because they were clicked
     /// (to show or play in chat).
@@ -420,6 +425,8 @@ impl Default for Voip {
             next_tid: 1,
             uploads: Vec::new(),
             downloads: HashMap::new(),
+            download_dirs: HashMap::new(),
+            resume_wanted: HashMap::new(),
             previews: HashMap::new(),
             loads: HashMap::new(),
             gains: HashMap::new(),
@@ -492,6 +499,17 @@ impl Voip {
     }
 
     fn reset(&mut self) {
+        // Downloads under way carry on when we're back in this room.
+        if let (Some(c), true) = (&self.conn, crate::share::resume_on()) {
+            for (aid, d) in &self.downloads {
+                if d.st == "downloading" {
+                    if let (Some(fp), Some(dir)) = (c.file_id(*aid), self.download_dirs.get(aid)) {
+                        self.resume_wanted.insert(fp, dir.clone());
+                    }
+                }
+            }
+        }
+        self.download_dirs.clear();
         self.hist.leave_room();
         self.mv.reset();
         self.stop_voice();
@@ -1268,8 +1286,8 @@ impl Voip {
             return false;
         }
         let Some(engine) = &self.engine else { return false };
-        let mic_ok = self.input_device.as_ref().is_none_or(|i| *i == engine.mic_name);
-        let out_ok = self.output_device.as_ref().is_none_or(|o| *o == engine.speaker_name);
+        let mic_ok = self.input_device.as_ref().is_none_or(|i| i == engine.mic_name.trim());
+        let out_ok = self.output_device.as_ref().is_none_or(|o| o == engine.speaker_name.trim());
         if mic_ok && out_ok {
             self.device_check = None;
             return false;
@@ -1662,10 +1680,11 @@ impl Voip {
         if self.downloads.get(&aid).is_some_and(|d| d.st == "downloading") || self.loads.get(&aid).is_some_and(|d| d.st == "downloading") {
             return;
         }
-        if !c.fetch(aid, dir, false) {
+        if !c.fetch(aid, dir.clone(), false) {
             self.downloads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into() });
             return;
         }
+        self.download_dirs.insert(aid, dir);
         self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
     }
 
@@ -2272,6 +2291,24 @@ impl Voip {
         let mut changed = false;
         if let Some(p) = self.proxy.clone() {
             changed |= self.check_devices(&p);
+        }
+        // Back in the room after a drop: downloads that were cut off carry on.
+        if !self.resume_wanted.is_empty() {
+            let found: Vec<(u32, std::path::PathBuf)> = self
+                .conn
+                .as_ref()
+                .map(|c| c.file_ids().into_iter().filter_map(|(aid, fp)| self.resume_wanted.get(&fp).map(|d| (aid, fp, d.clone()))).collect::<Vec<_>>())
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(aid, fp, d)| {
+                    self.resume_wanted.remove(&fp);
+                    (aid, d)
+                })
+                .collect();
+            for (aid, dir) in found {
+                self.download(aid, dir);
+                changed = true;
+            }
         }
         let stale: Vec<u64> = self.pings.iter().filter(|(_, t)| t.elapsed() > Duration::from_secs(15)).map(|(n, _)| *n).collect();
         for n in stale {
