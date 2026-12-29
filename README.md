@@ -124,12 +124,19 @@ each thing.
 **File Share**
 - *Send files*: drop files or folders in, press **Start sharing**, then **Copy code**.
   Everyone who connects is listed by name, each with **Direct** or **Relay**.
+  **1-to-1 mode** (on by default) removes each file from the share once a peer
+  finishes verifying and saving it; turn it off to keep sharing with multiple friends.
+  Both sides show a live progress bar with percentage, speed, ETA, stream count,
+  and a **Cancel** button.
 - *Receive files*: paste the code, press **Connect**, then download what you want.
-  Files go to your Downloads folder unless you pick another one (folders keep
-  their layout inside it). If the connection drops, a download keeps what it
-  has (`name.part`) and carries on from there when it comes back, still
-  through the same encrypted tunnel; once it's all there it's checked
-  against the sharer's SHA-256 (Settings → **Downloads**).
+  Files go to your Downloads folder unless you pick another one (remembered across
+  restarts; folders keep their layout inside it). Larger files download over multiple
+  parallel encrypted TCP connections (up to 8, configurable in Settings → **Downloads**),
+  checking every chunk's SHA-256 as it arrives. If the connection drops, downloads keep
+  their partial data (`name.<id>.part` + chunk bitmap) and keep retrying automatically
+  until either user cancels (or until the optional time limit in Settings → **Downloads**).
+  Finished files leave the downloadable list and move into a **Downloaded** strip with
+  **Show in folder**.
 
 **Port Forward** opens on two choices:
 

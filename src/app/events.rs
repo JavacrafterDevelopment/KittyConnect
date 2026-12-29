@@ -3,6 +3,13 @@
 
 use crate::*;
 
+fn calc_eta(done: u64, total: u64, bps: f64) -> Option<u64> {
+    if bps <= 1.0 || done >= total {
+        return None;
+    }
+    Some(((total - done) as f64 / bps).ceil() as u64)
+}
+
 impl App {
     pub(crate) fn on_tailcat(&mut self, role: Role, id: u64, ev: TcEvent) -> bool {
         // --verbose networking chatter changes nothing; drop it before it costs a redraw.
@@ -102,99 +109,240 @@ impl App {
         true
     }
 
-    pub(crate) fn on_share(&mut self, ev: ShareEvent) -> bool {
+    /// Returns `(needs_full_snapshot, optional_lightweight_progress_msg)`.
+    pub(crate) fn on_share(&mut self, ev: ShareEvent) -> (bool, Option<Value>) {
         match ev {
-            ShareEvent::Sending { conn, name, done, total } => {
-                let s = self.share.sending.entry(conn).or_insert_with(|| Sending {
+            ShareEvent::Progress { xfer, file_id, name, peer_name, done, total, conns, retrying } => {
+                let existed = self.share.sending.contains_key(&xfer);
+                let prev_retrying = self.share.sending.get(&xfer).map(|s| s.retrying);
+                let s = self.share.sending.entry(xfer).or_insert_with(|| Sending {
+                    xfer,
+                    file_id,
                     name: name.clone(),
+                    peer_name: peer_name.clone(),
                     done,
                     total,
+                    conns,
+                    retrying,
                     speed: Speed::new(done),
                 });
+                if !retrying {
+                    if s.retrying {
+                        s.speed = Speed::new(done);
+                    } else {
+                        s.speed.update(done);
+                    }
+                } else {
+                    s.speed.bps = 0.0;
+                }
                 s.name = name;
+                if !peer_name.is_empty() {
+                    s.peer_name = peer_name;
+                }
                 s.done = done;
                 s.total = total;
-                s.speed.update(done);
-            }
-            ShareEvent::Sent { conn, name, ok } => {
-                self.share.sending.remove(&conn);
-                if ok {
-                    self.share.sent += 1;
-                    self.share.log.push(format!("Portside: sent {name}"));
-                } else {
-                    self.share.log.push(format!("Portside: transfer of {name} was interrupted"));
+                s.conns = conns;
+                s.retrying = retrying;
+                let bps = if retrying { 0.0 } else { s.speed.bps };
+                let eta = if retrying { None } else { calc_eta(done, total, bps) };
+                if existed && prev_retrying == Some(retrying) {
+                    let msg = json!({
+                        "type": "fileProgress",
+                        "side": "share",
+                        "xfer": xfer,
+                        "done": done,
+                        "total": total,
+                        "speed": bps as u64,
+                        "conns": conns,
+                        "eta": eta,
+                        "retrying": retrying,
+                    });
+                    return (false, Some(msg));
                 }
+                (true, None)
+            }
+            ShareEvent::Completed { xfer, file_id, name, size, peer_name, removed } => {
+                self.share.sending.remove(&xfer);
+                self.share.sent += 1;
+                self.share.completed.insert(0, ShareDone { id: file_id, name: name.clone(), size, peer_name: peer_name.clone() });
+                self.share.completed.truncate(100);
+                let who = if peer_name.is_empty() { String::new() } else { format!(" to {peer_name}") };
+                let note = if removed { " (removed from share)" } else { "" };
+                self.share.log.push(format!("Portside: sent {name}{who}{note}"));
+                (true, None)
+            }
+            ShareEvent::Cancelled { xfer, name, by_peer } => {
+                let removed = self.share.sending.remove(&xfer);
+                let label = if !name.is_empty() { name } else { removed.map(|s| s.name).unwrap_or_default() };
+                if !label.is_empty() {
+                    let who = if by_peer { "the receiver" } else { "you" };
+                    self.share.log.push(format!("Portside: transfer of {label} was cancelled by {who}"));
+                }
+                (true, None)
+            }
+            ShareEvent::Interrupted { xfer, name } => {
+                self.share.sending.remove(&xfer);
+                self.share.log.push(format!("Portside: transfer of {name} was interrupted"));
+                (true, None)
             }
         }
-        true
     }
 
-    pub(crate) fn on_recv(&mut self, ev: RecvEvent) -> bool {
+    /// Returns `(needs_full_snapshot, optional_lightweight_progress_msg)`.
+    pub(crate) fn on_recv(&mut self, ev: RecvEvent) -> (bool, Option<Value>) {
         if self.recv.jobs.is_none() {
-            return false;
+            return (false, None);
         }
         match ev {
-            RecvEvent::List(Ok(files)) => {
+            RecvEvent::List { result: Ok(data), background } => {
                 self.recv.st = St::Live;
+                self.recv.proto_v = data.v;
+                self.recv.rev = data.rev;
+                self.recv.refreshing = false;
+                self.recv.reconnecting = false;
+                self.recv.idle_ping_fails = 0;
                 // The list arriving proves the tunnel; keep checking every 30 seconds.
                 if !self.recv.link.ok_once {
                     self.recv.link.ok_once = true;
                     self.recv.link.peer_seen = true;
                     self.recv.link.next_ping = Some(Instant::now());
                 }
+                let files: Vec<Remote> = data
+                    .files
+                    .into_iter()
+                    .filter(|f| !self.recv.completed_ids.contains(&f.id))
+                    .collect();
+                let keep_ids: std::collections::HashSet<u64> = files.iter().map(|f| f.id).collect();
+                self.recv.states.retain(|id, st| {
+                    keep_ids.contains(id) || matches!(st.st, "queued" | "downloading" | "retrying" | "checking")
+                });
                 let n = files.len();
                 self.recv.files = files;
-                self.set_status(format!("Connected. {n} file{} shared with you.", plural(n)), "ok");
+                if !background {
+                    self.set_status(format!("Connected. {n} file{} shared with you.", plural(n)), "ok");
+                }
+                (true, None)
             }
-            RecvEvent::List(Err(e)) => {
+            RecvEvent::List { result: Err(e), background } => {
+                self.recv.refreshing = false;
+                if background {
+                    if e.contains("stopped sharing") {
+                        self.fail_recv(e);
+                    }
+                    return (true, None);
+                }
                 let why = last_words(&self.recv.log);
                 self.fail_recv(if why.is_empty() { e } else { format!("{e} (TailCat: {why})") });
+                (true, None)
             }
-            RecvEvent::Progress { id, done, total } => {
+            RecvEvent::Progress { id, done, total, conns } => {
                 if let Some(s) = self.recv.states.get_mut(&id) {
-                    if s.st != "downloading" {
+                    let was_dl = s.st == "downloading";
+                    if !was_dl {
                         s.speed = Speed::new(done);
+                    } else {
+                        s.speed.update(done);
                     }
                     s.st = "downloading";
                     s.done = done;
                     s.total = total;
-                    s.speed.update(done);
+                    s.conns = conns;
+                    s.error.clear();
+                    let bps = s.speed.bps;
+                    s.eta = calc_eta(done, total, bps);
+                    if was_dl {
+                        let msg = json!({
+                            "type": "fileProgress",
+                            "side": "recv",
+                            "id": id,
+                            "done": done,
+                            "total": total,
+                            "speed": bps as u64,
+                            "conns": conns,
+                            "eta": s.eta,
+                        });
+                        return (false, Some(msg));
+                    }
+                    return (true, None);
                 }
+                (false, None)
             }
-            RecvEvent::Retrying { id, done, total, wait } => {
+            RecvEvent::Retrying { id, done, total, wait, reason } => {
                 if let Some(s) = self.recv.states.get_mut(&id) {
                     s.st = "retrying";
                     s.done = done;
                     s.total = total;
-                    s.error = format!("Connection dropped. Trying again in {wait} s, from {}%.", (done * 100).checked_div(total).unwrap_or(0));
+                    s.conns = 0;
+                    s.speed.bps = 0.0;
+                    s.eta = None;
+                    let pct = (done * 100).checked_div(total).unwrap_or(0);
+                    s.error = if reason.is_empty() {
+                        format!("Connection dropped. Retrying in {wait} s from {pct}% until cancelled…")
+                    } else {
+                        format!("Connection lost — retrying in {wait} s from {pct}%…")
+                    };
+                    return (true, None);
                 }
+                (false, None)
             }
             RecvEvent::Checking { id } => {
                 if let Some(s) = self.recv.states.get_mut(&id) {
                     s.st = "checking";
                     s.done = s.total;
+                    s.conns = 0;
+                    s.eta = None;
+                    return (true, None);
                 }
+                (false, None)
             }
-            RecvEvent::Done { id, result } => {
-                let name = self.recv.files.iter().find(|f| f.id == id).map(|f| f.name.clone()).unwrap_or_default();
-                if let Some(s) = self.recv.states.get_mut(&id) {
-                    match result {
-                        Ok(path) => {
-                            s.st = "done";
-                            s.done = s.total;
-                            s.path = Some(path);
-                            self.status = (format!("Saved {name}"), "ok");
-                        }
-                        Err(e) => {
-                            s.st = "error";
-                            s.error = e.clone();
-                            self.status = (format!("{name}: {e}"), "bad");
+            RecvEvent::NeedReconnect => {
+                let can_retry = self.recv.last_auto_retry.is_none_or(|t| t.elapsed() >= Duration::from_secs(45));
+                if can_retry && self.recv.st == St::Live {
+                    self.recv.last_auto_retry = Some(Instant::now());
+                    self.recv.reconnecting = true;
+                    self.recv.log.push("Portside: tunnel stalled while retrying; reconnecting tunnel");
+                    self.retry_recv();
+                    return (true, None);
+                }
+                (false, None)
+            }
+            RecvEvent::Done { id, result, cancelled, host_stopped } => {
+                let file_info = self.recv.files.iter().find(|f| f.id == id).cloned();
+                let name = file_info.as_ref().map(|f| f.name.clone()).unwrap_or_default();
+                let size = file_info.as_ref().map(|f| f.size).unwrap_or(0);
+                if host_stopped {
+                    self.fail_recv("The sharer stopped sharing.".into());
+                    return (true, None);
+                }
+                match result {
+                    Ok(path) => {
+                        self.recv.files.retain(|f| f.id != id);
+                        self.recv.states.remove(&id);
+                        self.recv.completed_ids.insert(id);
+                        self.recv.saved.insert(0, RecvSaved { id, name: name.clone(), size, path });
+                        self.recv.saved.truncate(200);
+                        self.status = (format!("Downloaded {name}"), "ok");
+                    }
+                    Err(_) if cancelled => {
+                        self.recv.states.remove(&id);
+                        if !name.is_empty() {
+                            self.status = (format!("Cancelled {name}"), "idle");
                         }
                     }
+                    Err(e) => {
+                        if let Some(s) = self.recv.states.get_mut(&id) {
+                            s.st = "error";
+                            s.conns = 0;
+                            s.eta = None;
+                            s.speed.bps = 0.0;
+                            s.error = e.clone();
+                        }
+                        self.status = (format!("{name}: {e}"), "bad");
+                    }
                 }
+                (true, None)
             }
         }
-        true
     }
 
     pub(crate) fn on_tick(&mut self) -> bool {
@@ -455,20 +603,55 @@ impl App {
         let name = result.as_ref().ok().and_then(|p| p.name.clone());
         let retry = result.as_ref().is_ok_and(|p| p.retry);
         let ports = result.as_ref().ok().map(|p| p.ports);
+        let rev = result.as_ref().ok().and_then(|p| p.rev);
+        let stopped = result.as_ref().is_ok_and(|p| p.stopped);
         let result = result.map(|p| p.rtt);
         match target {
             PingTarget::Recv(port) => {
                 if self.recv.port != port || self.recv.st != St::Live {
                     return false;
                 }
+                if stopped {
+                    self.fail_recv("The sharer stopped sharing.".into());
+                    return true;
+                }
                 if name.is_some() {
                     self.recv.host_name = name;
                 }
-                if self.recv.link.ping_result(result) {
-                    self.fail_recv("The sharer stopped sharing or went offline.".into());
-                } else if retry && self.recv.link.path() == "relay" {
-                    self.recv.log.push("Portside: the sharer asked to retry a direct connection");
-                    self.retry_recv();
+                let has_active_downloads = self
+                    .recv
+                    .states
+                    .values()
+                    .any(|s| matches!(s.st, "queued" | "downloading" | "retrying" | "checking"));
+                if result.is_ok() {
+                    self.recv.reconnecting = false;
+                    self.recv.idle_ping_fails = 0;
+                    self.recv.link.ping_result(result);
+                    // Auto-sync file list when the sharer adds or removes files.
+                    if let Some(r) = rev {
+                        if r != self.recv.rev && !self.recv.refreshing {
+                            self.recv.refreshing = true;
+                            share::fetch_list_bg(self.recv.port, self.recv.cancel.clone(), self.proxy.clone());
+                        }
+                    }
+                    if retry && self.recv.link.path() == "relay" && !has_active_downloads {
+                        self.recv.log.push("Portside: the sharer asked to retry a direct connection");
+                        self.retry_recv();
+                    }
+                } else {
+                    self.recv.link.ping_result(result);
+                    if has_active_downloads {
+                        // Never tear down the tunnel while downloads are retrying.
+                        self.recv.reconnecting = true;
+                        self.recv.link.mark_reconnecting();
+                    } else {
+                        self.recv.idle_ping_fails = self.recv.idle_ping_fails.saturating_add(1);
+                        self.recv.reconnecting = true;
+                        self.recv.link.mark_reconnecting();
+                        if self.recv.idle_ping_fails >= 5 {
+                            self.fail_recv("The sharer stopped sharing or went offline.".into());
+                        }
+                    }
                 }
             }
             PingTarget::Join(key) => {
@@ -498,8 +681,7 @@ impl App {
     }
 
     /// Restarts our end of a file-share tunnel to try for a direct path from
-    /// scratch. The file list stays; a download in progress fails and can be
-    /// started again.
+    /// scratch (or recover from a stale tunnel while retrying downloads).
     pub(crate) fn retry_recv(&mut self) {
         if self.recv.st != St::Live || self.recv.args.is_empty() {
             return;

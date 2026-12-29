@@ -1214,9 +1214,15 @@ $('share-add-folder').addEventListener('click', () => post({ cmd: 'share.addFold
 $('share-clear').addEventListener('click', () => post({ cmd: 'share.clear' }));
 $('share-start').addEventListener('click', () => post({ cmd: 'share.start' }));
 $('share-stop').addEventListener('click', () => post({ cmd: 'share.stop' }));
+$('share-one-to-one').addEventListener('change', () => post({ cmd: 'share.oneToOne', on: $('share-one-to-one').checked }));
+$('share-done-clear').addEventListener('click', () => post({ cmd: 'share.clearDone' }));
 $('share-files').addEventListener('click', (e) => {
   const b = e.target.closest('[data-remove]');
   if (b) post({ cmd: 'share.remove', id: Number(b.dataset.remove) });
+});
+$('share-activity').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-cancel-xfer]');
+  if (b) post({ cmd: 'share.cancelXfer', xfer: Number(b.dataset.cancelXfer) });
 });
 
 // The host receives the actual dropped paths; this only lights up the zone.
@@ -1226,7 +1232,9 @@ const clearDropHot = () => {
   drop.classList.remove('hot');
   document.querySelector('.dc-app')?.classList.remove('drag-hot');
 };
+const isFileDrag = (e) => !!(e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files'));
 window.addEventListener('dragenter', (e) => {
+  if (!isFileDrag(e)) return;
   e.preventDefault();
   dragDepth++;
   if (curPage === 'voip' && voipState && (voipState.st === 'starting' || voipState.st === 'live')) {
@@ -1237,7 +1245,7 @@ window.addEventListener('dragenter', (e) => {
   }
 });
 window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth = 0; clearDropHot(); } });
-window.addEventListener('dragover', (e) => e.preventDefault());
+window.addEventListener('dragover', (e) => { if (isFileDrag(e)) e.preventDefault(); });
 window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; clearDropHot(); });
 
 $('recv-connect').addEventListener('click', () => post({ cmd: 'recv.connect', code: $('recv-code').value }));
@@ -1247,11 +1255,18 @@ $('recv-refresh').addEventListener('click', () => post({ cmd: 'recv.refresh' }))
 $('recv-all').addEventListener('click', () => post({ cmd: 'recv.getAll' }));
 $('recv-pick').addEventListener('click', () => post({ cmd: 'recv.pickInbox' }));
 $('recv-inbox').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
+$('recv-saved-clear').addEventListener('click', () => post({ cmd: 'recv.clearSaved' }));
 $('recv-files').addEventListener('click', (e) => {
   const g = e.target.closest('[data-get]');
   if (g) post({ cmd: 'recv.get', id: Number(g.dataset.get) });
+  const c = e.target.closest('[data-cancel-recv]');
+  if (c) post({ cmd: 'recv.cancel', id: Number(c.dataset.cancelRecv) });
   const r = e.target.closest('[data-reveal]');
   if (r) post({ cmd: 'recv.reveal', id: Number(r.dataset.reveal) });
+});
+$('recv-saved').addEventListener('click', (e) => {
+  const r = e.target.closest('[data-reveal-saved]');
+  if (r) post({ cmd: 'recv.revealSaved', id: Number(r.dataset.revealSaved) });
 });
 
 const ICON_X = '<svg width="11" height="11" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
@@ -1259,22 +1274,78 @@ const ICON_DL = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><pa
 const ICON_PLAY = '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4L13 8z"/></svg>';
 const ICON_FOLDER = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6.4c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
+function fmtEta(secs) {
+  if (secs == null || !isFinite(secs) || secs <= 0) return '';
+  if (secs < 60) return `${secs}s left`;
+  const m = Math.floor(secs / 60), s = secs % 60;
+  if (m < 60) return s > 0 ? `${m}m ${s}s left` : `${m}m left`;
+  const h = Math.floor(m / 60);
+  return `${h}h ${m % 60}m left`;
+}
+
+function fmtStreams(conns) {
+  return conns > 1 ? `${conns} streams` : '';
+}
+
+function xferMeta(done, total, spd, conns, eta) {
+  const parts = [`${size(done)} of ${size(total)}`];
+  if (spd) parts.push(speed(spd));
+  const st = fmtStreams(conns);
+  if (st) parts.push(st);
+  const et = fmtEta(eta);
+  if (et) parts.push(et);
+  return parts.join(' · ');
+}
+
+function barRowHtml(done, total, retrying = false) {
+  const p = pct(done, total);
+  return `<div class="bar-row"><div class="bar-wrap live-bar${retrying ? ' retrying' : ''}"><div class="bar" style="width:${p}%"></div></div><span class="xfer-pct">${p}%</span></div>`;
+}
+
+function patchFileProgress(msg) {
+  const p = pct(msg.done, msg.total);
+  if (msg.side === 'share') {
+    const row = document.querySelector(`#share-activity [data-xfer="${msg.xfer}"]`);
+    if (!row) return;
+    const bar = row.querySelector('.bar');
+    const wrap = row.querySelector('.bar-wrap');
+    const pctEl = row.querySelector('.xfer-pct');
+    const metaEl = row.querySelector('.xfer-meta');
+    if (bar) bar.style.width = `${p}%`;
+    if (wrap) wrap.classList.toggle('retrying', !!msg.retrying);
+    if (pctEl) pctEl.textContent = `${p}%`;
+    if (metaEl && !msg.retrying) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta);
+  } else if (msg.side === 'recv') {
+    const row = document.querySelector(`#recv-files [data-file-id="${msg.id}"]`);
+    if (!row) return;
+    const bar = row.querySelector('.bar');
+    const wrap = row.querySelector('.bar-wrap');
+    const pctEl = row.querySelector('.xfer-pct');
+    const metaEl = row.querySelector('.file-meta');
+    if (bar) bar.style.width = `${p}%`;
+    if (wrap) wrap.classList.remove('retrying');
+    if (pctEl) pctEl.textContent = `${p}%`;
+    if (metaEl) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta);
+  }
+}
+
 function renderShare(s) {
   const live = s.st === 'live';
   const busy = s.st === 'starting' || live;
   pill('share-pill', 'share', s.st);
   $('share-card').classList.toggle('live', live);
+  $('share-one-to-one').checked = s.oneToOne !== false;
   setHtml($('share-peers'), live ? peersHtml(s.peers, 'Nobody yet. They show up here when they connect.') : '');
 
   setHtml($('share-files'), s.files.map((f) => `
-    <div class="file">
+    <div class="file" data-key="sf-${f.id}">
       <span class="file-ico">${esc(ext(f.name).slice(0, 4))}</span>
       <div class="file-main">
         <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}</span>
         <span class="file-meta">${size(f.size)}</span>
       </div>
       <button class="iconbtn danger" data-remove="${f.id}" title="Stop sharing this file">${ICON_X}</button>
-    </div>`).join(''));
+    </div>`).join(''), true);
   show($('share-files'), s.files.length);
   show($('share-foot'), s.files.length);
   $('share-summary').textContent = `${s.files.length} file${s.files.length === 1 ? '' : 's'} · ${size(s.totalSize)}`;
@@ -1282,11 +1353,35 @@ function renderShare(s) {
   $('share-code').textContent = s.code || '';
   show($('share-codebox'), live && s.code);
 
-  setHtml($('share-activity'), s.sending.map((t) => `
-    <div class="act">
-      <div class="act-row"><span>Sending <b>${esc(t.name.split('/').pop())}</b></span><span class="meta">${size(t.done)} of ${size(t.total)}${t.speed ? ` · ${speed(t.speed)}` : ''}</span></div>
-      <div class="bar-wrap"><div class="bar" style="width:${pct(t.done, t.total)}%"></div></div>
-    </div>`).join(''));
+  setHtml($('share-activity'), s.sending.map((t) => {
+    const label = t.name.split('/').pop();
+    const who = t.peerName ? ` to <b>${esc(t.peerName)}</b>` : '';
+    const meta = t.retrying
+      ? `Waiting${t.peerName ? ` for ${esc(t.peerName)}` : ''} to reconnect… ${size(t.done)} of ${size(t.total)}`
+      : xferMeta(t.done, t.total, t.speed, t.conns, t.eta);
+    return `
+      <div class="act" data-key="sx-${t.xfer}" data-xfer="${t.xfer}">
+        <div class="act-row">
+          <span class="act-title">${t.retrying ? 'Paused' : 'Sending'} <b>${esc(label)}</b>${who}</span>
+          <span class="grow"></span>
+          <button class="iconbtn danger" data-cancel-xfer="${t.xfer}" title="Cancel transfer">${ICON_X}</button>
+        </div>
+        ${barRowHtml(t.done, t.total, t.retrying)}
+        <span class="meta xfer-meta${t.retrying ? ' warn-text' : ''}">${meta}</span>
+      </div>`;
+  }).join(''), true);
+
+  const completed = s.completed || [];
+  hide($('share-done-wrap'), !completed.length);
+  $('share-done-count').textContent = completed.length ? `${completed.length}` : '';
+  setHtml($('share-done'), completed.map((c, idx) => `
+    <div class="file" data-key="sd-${c.id}-${idx}">
+      <span class="file-ico ok">${esc(ext(c.name).slice(0, 4))}</span>
+      <div class="file-main">
+        <span class="file-name" title="${esc(c.name)}">${nameHtml(c.name)}</span>
+        <span class="file-meta ok">Downloaded${c.peerName ? ` by ${esc(c.peerName)}` : ''} · ${size(c.size)}</span>
+      </div>
+    </div>`).join(''), true);
 
   $('share-error').textContent = s.error;
   show($('share-error'), s.st === 'error' && s.error);
@@ -1298,7 +1393,11 @@ function renderShare(s) {
 
 function renderRecv(r) {
   const on = r.st === 'starting' || r.st === 'live';
-  pill('recv-pill', 'recv', r.st);
+  const saved = r.saved || [];
+  pill('recv-pill', 'recv', r.reconnecting ? 'starting' : r.st);
+  if (r.reconnecting && r.st === 'live') {
+    $('recv-pill').querySelector('.pill-text').textContent = 'Reconnecting';
+  }
   $('recv-card').classList.toggle('live', r.st === 'live');
   const downloading = r.files.some((f) => ['downloading', 'queued', 'retrying', 'checking'].includes(f.st));
   setHtml($('recv-link'), r.st === 'live'
@@ -1308,6 +1407,7 @@ function renderRecv(r) {
   hide($('recv-connect'), on);
   hide($('recv-stop'), !on);
   hide($('recv-refresh'), r.st !== 'live');
+  $('recv-refresh').disabled = !!r.refreshing;
   $('recv-error').textContent = r.error;
   show($('recv-error'), r.st === 'error' && r.error);
   $('recv-inbox').textContent = r.inbox;
@@ -1316,40 +1416,63 @@ function renderRecv(r) {
 
   let html = '';
   if (r.st === 'starting') {
-    html = '<div class="empty">Reaching your friend through TailCat…<br>The first connection can take a few seconds.</div>';
+    html = '<div class="empty" data-key="re-start">Reaching your friend through TailCat…<br>The first connection can take a few seconds.</div>';
   } else if (r.st === 'live' && !r.files.length) {
-    html = '<div class="empty">Connected, but nothing is shared yet.<br>Ask your friend to add files, then press Refresh list.</div>';
+    html = saved.length
+      ? '<div class="empty" data-key="re-all">All files downloaded.</div>'
+      : '<div class="empty" data-key="re-empty">Connected, but nothing is shared yet.<br>Ask your friend to add files, then press Refresh list.</div>';
   } else {
     html = r.files.map((f) => {
       let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="Download">${ICON_DL}</button>`, bar = '';
-      if (f.st === 'queued') { meta = 'Waiting…'; btn = ''; }
+      if (f.st === 'queued') {
+        meta = 'Waiting…';
+        btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
+      }
       if (f.st === 'downloading') {
-        meta = `${size(f.done)} of ${size(f.total)} · ${pct(f.done, f.total)}%${f.speed ? ` · ${speed(f.speed)}` : ''}`; btn = '';
-        bar = `<div class="bar-wrap"><div class="bar" style="width:${pct(f.done, f.total)}%"></div></div>`;
+        meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta);
+        btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
+        bar = barRowHtml(f.done, f.total, false);
       }
       if (f.st === 'retrying') {
-        meta = f.error || 'Connection dropped. Trying again…'; btn = '';
-        bar = `<div class="bar-wrap"><div class="bar" style="width:${pct(f.done, f.total)}%"></div></div>`;
+        meta = f.error || 'Connection dropped. Retrying until cancelled…';
+        cls = 'warn-text';
+        btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
+        bar = barRowHtml(f.done, f.total, true);
       }
-      if (f.st === 'checking') { meta = 'Checking it matches the sharer\'s copy…'; btn = ''; }
-      if (f.st === 'done') { meta = `Saved · ${size(f.size)}`; cls = 'ok'; btn = `<button class="iconbtn" data-reveal="${f.id}" title="Show in folder">${ICON_FOLDER}</button>`; }
+      if (f.st === 'checking') {
+        meta = 'Checking it matches the sharer\'s copy…';
+        btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
+      }
       if (f.st === 'error') { meta = f.error; cls = 'bad'; }
       return `
-        <div class="file">
+        <div class="file" data-key="rf-${f.id}" data-file-id="${f.id}">
           <span class="file-ico">${esc(ext(f.name).slice(0, 4))}</span>
           <div class="file-main">
             <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}</span>
-            <span class="file-meta ${cls}">${esc(meta)}</span>${bar}
+            ${bar}
+            <span class="file-meta ${cls}">${esc(meta)}</span>
           </div>
           ${btn}
         </div>`;
     }).join('');
   }
-  setHtml($('recv-files'), html);
+  setHtml($('recv-files'), html, true);
   show($('recv-files'), html);
   show($('recv-foot'), r.st === 'live' && r.files.length);
   const total = r.files.reduce((a, f) => a + f.size, 0);
   $('recv-summary').textContent = `${r.files.length} file${r.files.length === 1 ? '' : 's'} · ${size(total)}`;
+
+  hide($('recv-saved-wrap'), !saved.length);
+  $('recv-saved-count').textContent = saved.length ? `${saved.length}` : '';
+  setHtml($('recv-saved'), saved.map((f) => `
+    <div class="file" data-key="rs-${f.id}">
+      <span class="file-ico ok">${esc(ext(f.name).slice(0, 4))}</span>
+      <div class="file-main">
+        <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}</span>
+        <span class="file-meta ok">Downloaded · ${size(f.size)}</span>
+      </div>
+      <button class="iconbtn" data-reveal-saved="${f.id}" title="Show in folder">${ICON_FOLDER}</button>
+    </div>`).join(''), true);
   renderLog('recv', r.log);
 }
 
@@ -4786,6 +4909,9 @@ window.onHost = (msg) => {
       dl = msg;
       renderDownloads();
       break;
+    case 'fileProgress':
+      patchFileProgress(msg);
+      break;
     case 'voipTyping':
       onVoipTyping(msg);
       break;
@@ -5569,14 +5695,17 @@ function openNotified(tag) {
 }
 
 // ---- Settings: downloads
-let dl = { resume: true, retryMins: 15 };
+let dl = { resume: true, retryMins: 0, conns: 6 };
 function renderDownloads() {
   $('dl-resume').checked = dl.resume !== false;
-  $('dl-retry').value = String(dl.retryMins || 15);
+  const rm = dl.retryMins != null ? dl.retryMins : 0;
+  $('dl-retry').value = String(rm);
   $('dl-retry').disabled = dl.resume === false;
+  $('dl-conns').value = String(dl.conns || 6);
 }
 $('dl-resume').addEventListener('change', () => post({ cmd: 'downloads.config', config: { resume: $('dl-resume').checked } }));
 $('dl-retry').addEventListener('change', () => post({ cmd: 'downloads.config', config: { retryMins: Number($('dl-retry').value) } }));
+$('dl-conns').addEventListener('change', () => post({ cmd: 'downloads.config', config: { conns: Number($('dl-conns').value) } }));
 $('dl-pick').addEventListener('click', () => post({ cmd: 'recv.pickInbox' }));
 $('dl-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 renderDownloads();
@@ -5753,14 +5882,15 @@ if (window.ipc) {
     type: 'state',
     status: { text: 'Sharing is live. Send the code to your friend.', kind: 'ok' },
     share: {
-      st: 'live', error: '', code: `kitty:file:51234:${addr}`, totalSize: 734003200, sent: 2,
+      st: 'live', error: '', code: `kitty:file:51234:${addr}`, totalSize: 734003200, sent: 1, oneToOne: true,
       files: [
         { id: 1, name: 'world-backup.zip', size: 524288000 },
         { id: 2, name: 'Screenshots/2026-11-10 raid.png', size: 3145728 },
         { id: 3, name: 'Screenshots/2026-11-11 base.png', size: 2883584 },
         { id: 4, name: 'modpack.mrpack', size: 203685888 },
       ],
-      sending: [{ name: 'world-backup.zip', done: 199229440, total: 524288000, speed: 6815744 }],
+      sending: [{ xfer: 101, fileId: 1, name: 'world-backup.zip', peerName: 'Alex Rivera', done: 199229440, total: 524288000, conns: 6, retrying: false, speed: 6815744, eta: 48 }],
+      completed: [{ id: 10, name: 'notes.txt', size: 2048, peerName: 'Alex Rivera' }],
       peers: [
         { id: '1', name: 'Alex Rivera', path: 'direct', rtt: 24, checkedAgo: 8 },
         { id: '2', name: 'Jo', path: 'relay', rtt: 91, checkedAgo: 20 },
@@ -5768,12 +5898,14 @@ if (window.ipc) {
       log: ['# Selected bootstrap relay region 302, San Francisco', `# 🐈 Server listening with new address: ${addr}`],
     },
     recv: {
-      st: 'live', error: '', inbox: 'C:\\Users\\you\\Downloads', hostName: 'Sam',
+      st: 'live', error: '', refreshing: false, reconnecting: false, inbox: 'C:\\Users\\you\\Downloads', hostName: 'Sam',
       link: { path: 'direct', endpoint: '198.51.100.4:41641', rtt: 23, checkedAgo: 12 },
       files: [
-        { id: 7, name: 'song.mp3', size: 8388608, st: 'done', done: 8388608, total: 8388608, error: '' },
-        { id: 8, name: 'clips/funny.mp4', size: 94371840, st: 'downloading', done: 40000000, total: 94371840, speed: 5452595, error: '' },
-        { id: 9, name: 'notes.txt', size: 2048, st: 'idle', done: 0, total: 2048, error: '' },
+        { id: 8, name: 'clips/funny.mp4', size: 94371840, st: 'downloading', done: 40000000, total: 94371840, speed: 5452595, conns: 6, eta: 10, error: '' },
+        { id: 9, name: 'notes.txt', size: 2048, st: 'idle', done: 0, total: 2048, conns: 0, eta: null, error: '' },
+      ],
+      saved: [
+        { id: 7, name: 'song.mp3', size: 8388608 },
       ],
       log: [],
     },

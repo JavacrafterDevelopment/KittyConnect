@@ -35,11 +35,10 @@ mod share;
 mod tailcat;
 mod voip;
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::net::{Ipv4Addr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::Sender;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -178,10 +177,32 @@ impl Speed {
 }
 
 struct Sending {
+    xfer: u64,
+    #[allow(dead_code)]
+    file_id: u64,
     name: String,
+    peer_name: String,
     done: u64,
     total: u64,
+    conns: usize,
+    retrying: bool,
     speed: Speed,
+}
+
+#[derive(Clone)]
+struct ShareDone {
+    id: u64,
+    name: String,
+    size: u64,
+    peer_name: String,
+}
+
+#[derive(Clone)]
+struct RecvSaved {
+    id: u64,
+    name: String,
+    size: u64,
+    path: PathBuf,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -232,11 +253,15 @@ struct ShareHost {
     st: St,
     error: String,
     lib: Library,
+    rev: Arc<AtomicU64>,
+    one_to_one: Arc<AtomicBool>,
     server: Option<Server>,
     proc: Option<Proc>,
     addr: Option<String>,
-    /// Downloads in progress, by connection.
+    /// Downloads in progress, aggregated by transfer ID across all parallel streams.
     sending: BTreeMap<u64, Sending>,
+    /// Files confirmed downloaded in this share session.
+    completed: Vec<ShareDone>,
     sent: u64,
     link: Link,
     /// Everyone receiving from us, with how each is connected.
@@ -250,6 +275,9 @@ struct FileState {
     done: u64,
     total: u64,
     speed: Speed,
+    conns: usize,
+    eta: Option<u64>,
+    #[allow(dead_code)]
     path: Option<PathBuf>,
     error: String,
 }
@@ -261,7 +289,15 @@ struct Recv {
     proc: Option<Proc>,
     port: u16,
     cancel: Arc<AtomicBool>,
-    jobs: Option<Sender<share::Job>>,
+    jobs: Option<share::DownloadQueue>,
+    proto_v: u8,
+    rev: u64,
+    refreshing: bool,
+    reconnecting: bool,
+    idle_ping_fails: u8,
+    last_auto_retry: Option<Instant>,
+    completed_ids: HashSet<u64>,
+    saved: Vec<RecvSaved>,
     files: Vec<Remote>,
     states: BTreeMap<u64, FileState>,
     inbox: PathBuf,
@@ -850,8 +886,20 @@ fn main() {
                 Err(_) => false,
             },
             Event::UserEvent(UserEvent::Tc(role, id, ev)) => app.on_tailcat(role, id, ev),
-            Event::UserEvent(UserEvent::Share(ev)) => app.on_share(ev),
-            Event::UserEvent(UserEvent::Recv(ev)) => app.on_recv(ev),
+            Event::UserEvent(UserEvent::Share(ev)) => {
+                let (dirty, live_msg) = app.on_share(ev);
+                if let Some(m) = live_msg {
+                    send(&webview, m);
+                }
+                dirty
+            }
+            Event::UserEvent(UserEvent::Recv(ev)) => {
+                let (dirty, live_msg) = app.on_recv(ev);
+                if let Some(m) = live_msg {
+                    send(&webview, m);
+                }
+                dirty
+            }
             Event::UserEvent(UserEvent::Dropped(paths)) if app.page == "voip" && app.voip.is_live() => {
                 // Dropped on a room: send them into the active text channel.
                 let to = app.voip.active_target();
@@ -860,6 +908,9 @@ fn main() {
             }
             Event::UserEvent(UserEvent::Dropped(paths)) => {
                 let n = share::add_paths(&app.share.lib, &paths);
+                if n > 0 {
+                    app.share.rev.fetch_add(1, Ordering::Relaxed);
+                }
                 send(&webview, json!({ "type": "dropped", "count": n }));
                 app.set_status(format!("Added {n} file{} to share", plural(n)), "ok");
                 true
@@ -1318,10 +1369,13 @@ impl App {
                 st: St::Off,
                 error: String::new(),
                 lib: Arc::new(Mutex::new(Vec::new())),
+                rev: Arc::new(AtomicU64::new(1)),
+                one_to_one: Arc::new(AtomicBool::new(share::load_one_to_one())),
                 server: None,
                 proc: None,
                 addr: None,
                 sending: BTreeMap::new(),
+                completed: Vec::new(),
                 sent: 0,
                 link: Link::default(),
                 peers: Peers::default(),
@@ -1334,9 +1388,17 @@ impl App {
                 port: 0,
                 cancel: Arc::new(AtomicBool::new(false)),
                 jobs: None,
+                proto_v: 1,
+                rev: 0,
+                refreshing: false,
+                reconnecting: false,
+                idle_ping_fails: 0,
+                last_auto_retry: None,
+                completed_ids: HashSet::new(),
+                saved: Vec::new(),
                 files: Vec::new(),
                 states: BTreeMap::new(),
-                inbox: portable::default_inbox(),
+                inbox: share::saved_inbox(),
                 link: Link::default(),
                 args: Vec::new(),
                 peer: 0,
@@ -1500,20 +1562,60 @@ impl App {
             "share.addFiles" => {
                 if let Some(files) = rfd::FileDialog::new().set_title("Choose files to share").set_parent(window).pick_files() {
                     let n = share::add_paths(&self.share.lib, &files);
+                    if n > 0 {
+                        self.share.rev.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.set_status(format!("Added {n} file{}", plural(n)), "ok");
                 }
             }
             "share.addFolder" => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder to share").set_parent(window).pick_folder() {
                     let n = share::add_paths(&self.share.lib, &[dir]);
+                    if n > 0 {
+                        self.share.rev.fetch_add(1, Ordering::Relaxed);
+                    }
                     self.set_status(format!("Added {n} file{} from the folder", plural(n)), "ok");
                 }
             }
             "share.remove" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
-                self.share.lib.lock().unwrap().retain(|f| f.id != id);
+                let mut lib = self.share.lib.lock().unwrap();
+                let before = lib.len();
+                lib.retain(|f| f.id != id);
+                let changed = lib.len() != before;
+                drop(lib);
+                if changed {
+                    self.share.rev.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(srv) = &self.share.server {
+                    srv.cancel_file(id);
+                }
             }
-            "share.clear" => self.share.lib.lock().unwrap().clear(),
+            "share.clear" => {
+                let mut lib = self.share.lib.lock().unwrap();
+                let changed = !lib.is_empty();
+                lib.clear();
+                drop(lib);
+                if changed {
+                    self.share.rev.fetch_add(1, Ordering::Relaxed);
+                }
+                if let Some(srv) = &self.share.server {
+                    srv.cancel_all_xfers();
+                }
+            }
+            "share.oneToOne" => {
+                let on = msg["on"].as_bool().unwrap_or(true);
+                self.share.one_to_one.store(on, Ordering::Relaxed);
+                share::save_one_to_one(on);
+                self.share.rev.fetch_add(1, Ordering::Relaxed);
+            }
+            "share.cancelXfer" => {
+                let xfer = msg["xfer"].as_u64().unwrap_or(0);
+                if let Some(srv) = &self.share.server {
+                    srv.cancel_xfer(xfer);
+                }
+            }
+            "share.clearDone" => self.share.completed.clear(),
             "share.start" => self.start_share(),
             "share.stop" => {
                 self.stop_share();
@@ -1528,9 +1630,9 @@ impl App {
                 self.set_status("Disconnected", "idle");
             }
             "recv.refresh" => {
-                if self.recv.st == St::Live {
-                    self.recv.st = St::Starting;
-                    share::fetch_list(self.recv.port, self.recv.cancel.clone(), self.proxy.clone());
+                if self.recv.st == St::Live && !self.recv.refreshing {
+                    self.recv.refreshing = true;
+                    share::fetch_list_bg(self.recv.port, self.recv.cancel.clone(), self.proxy.clone());
                 }
             }
             "downloads.config" => {
@@ -1542,8 +1644,18 @@ impl App {
                 self.queue(&[id]);
             }
             "recv.getAll" => {
-                let ids: Vec<u64> = self.recv.files.iter().map(|f| f.id).collect();
+                let ids: Vec<u64> = self
+                    .recv
+                    .files
+                    .iter()
+                    .filter(|f| !self.recv.completed_ids.contains(&f.id))
+                    .map(|f| f.id)
+                    .collect();
                 self.queue(&ids);
+            }
+            "recv.cancel" => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                self.cancel_recv_file(id);
             }
             "recv.pickInbox" => {
                 if let Some(dir) = rfd::FileDialog::new()
@@ -1552,6 +1664,7 @@ impl App {
                     .set_parent(window)
                     .pick_folder()
                 {
+                    share::save_inbox(&dir);
                     self.recv.inbox = dir;
                 }
             }
@@ -1561,10 +1674,24 @@ impl App {
             }
             "recv.reveal" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
-                if let Some(path) = self.recv.states.get(&id).and_then(|s| s.path.clone()) {
+                if let Some(path) = self
+                    .recv
+                    .saved
+                    .iter()
+                    .find(|s| s.id == id)
+                    .map(|s| s.path.clone())
+                    .or_else(|| self.recv.states.get(&id).and_then(|s| s.path.clone()))
+                {
                     reveal_in_shell(&path);
                 }
             }
+            "recv.revealSaved" => {
+                let id = msg["id"].as_u64().unwrap_or(0);
+                if let Some(saved) = self.recv.saved.iter().find(|s| s.id == id) {
+                    reveal_in_shell(&saved.path);
+                }
+            }
+            "recv.clearSaved" => self.recv.saved.clear(),
 
             // ------------------------------------------------------ ports
             "port.host" => self.start_port_host(&s("ports"), None),
@@ -2009,7 +2136,46 @@ impl App {
                     "done": s.map(|s| s.done).unwrap_or(0),
                     "total": s.map(|s| s.total).unwrap_or(f.size),
                     "speed": s.map(|s| s.speed.bps as u64).unwrap_or(0),
+                    "conns": s.map(|s| s.conns).unwrap_or(0),
+                    "eta": s.and_then(|s| s.eta),
                     "error": s.map(|s| s.error.clone()).unwrap_or_default(),
+                })
+            })
+            .collect();
+        let recv_saved: Vec<Value> = self
+            .recv
+            .saved
+            .iter()
+            .map(|s| json!({ "id": s.id, "name": s.name, "size": s.size }))
+            .collect();
+        let share_completed: Vec<Value> = self
+            .share
+            .completed
+            .iter()
+            .map(|c| json!({ "id": c.id, "name": c.name, "size": c.size, "peerName": c.peer_name }))
+            .collect();
+        let share_sending: Vec<Value> = self
+            .share
+            .sending
+            .values()
+            .map(|s| {
+                let bps = if s.retrying { 0.0 } else { s.speed.bps };
+                let eta = if !s.retrying && bps > 1.0 && s.done < s.total {
+                    Some(((s.total - s.done) as f64 / bps).ceil() as u64)
+                } else {
+                    None
+                };
+                json!({
+                    "xfer": s.xfer,
+                    "fileId": s.file_id,
+                    "name": s.name,
+                    "peerName": s.peer_name,
+                    "done": s.done,
+                    "total": s.total,
+                    "conns": s.conns,
+                    "retrying": s.retrying,
+                    "speed": bps as u64,
+                    "eta": eta,
                 })
             })
             .collect();
@@ -2024,9 +2190,9 @@ impl App {
                 "code": share_code,
                 "files": files,
                 "totalSize": total,
-                "sending": self.share.sending.values().map(|s| json!({
-                    "name": s.name, "done": s.done, "total": s.total, "speed": s.speed.bps as u64,
-                })).collect::<Vec<_>>(),
+                "oneToOne": self.share.one_to_one.load(Ordering::Relaxed),
+                "sending": share_sending,
+                "completed": share_completed,
                 "sent": self.share.sent,
                 "peers": self.share.peers.json(),
                 "log": self.share.log.json(),
@@ -2034,7 +2200,10 @@ impl App {
             "recv": {
                 "st": self.recv.st.name(),
                 "error": self.recv.error,
+                "refreshing": self.recv.refreshing,
+                "reconnecting": self.recv.reconnecting,
                 "files": recv_files,
+                "saved": recv_saved,
                 "inbox": self.recv.inbox.display().to_string(),
                 "link": self.recv.link.json(),
                 "hostName": self.recv.host_name,

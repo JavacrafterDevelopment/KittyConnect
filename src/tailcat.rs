@@ -940,6 +940,14 @@ impl Link {
         }
     }
 
+    /// Keeps the session alive while downloads retry after a drop: clears RTT
+    /// and schedules the next probe quickly without marking the peer as gone.
+    pub fn mark_reconnecting(&mut self) {
+        self.rtt_ms = None;
+        self.fails = 0;
+        self.next_ping = Some(std::time::Instant::now() + PING_RETRY);
+    }
+
     /// "direct", "relay", or "unknown" until the far end has been seen.
     pub fn path(&self) -> &'static str {
         match (&self.direct, self.peer_seen) {
@@ -974,6 +982,10 @@ pub struct Pong {
     pub retry: bool,
     /// The port check's answer, if we asked (an older host never says).
     pub ports: Option<crate::peers::PortCheck>,
+    /// File Share library revision, if answered by a v2 file sharer.
+    pub rev: Option<u64>,
+    /// The sharer explicitly stopped sharing.
+    pub stopped: bool,
 }
 
 /// One request/reply check through a forwarded port: `request` (a
@@ -995,7 +1007,9 @@ pub fn ping_port(port: u16, request: &str, timeout: std::time::Duration) -> Resu
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).unwrap_or_default();
     let name = v["name"].as_str().map(crate::peers::clean_name).filter(|n| !n.is_empty());
     let ports = v["ports"].as_str().and_then(crate::peers::PortCheck::parse);
-    Ok(Pong { rtt: t0.elapsed(), name, retry: v["retry"] == true, ports })
+    let rev = v["rev"].as_u64();
+    let stopped = v["stopped"] == true;
+    Ok(Pong { rtt: t0.elapsed(), name, retry: v["retry"] == true, ports, rev, stopped })
 }
 
 /// Tells the far end we're leaving, so we drop off its list at once. Best
