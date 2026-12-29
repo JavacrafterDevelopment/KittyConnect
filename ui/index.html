@@ -1227,13 +1227,27 @@
                     <div class="set-row">
                       <span class="set-text">
                         <span class="set-title">Keep trying for</span>
-                        <span class="set-desc">Then it stops and keeps the part, so Download carries on from there.</span>
+                        <span class="set-desc">Retries automatically through drops until either side cancels, or stops after this limit and keeps the part.</span>
                       </span>
                       <select class="input ov-select" id="dl-retry">
+                        <option value="0">Until cancelled</option>
                         <option value="1">1 minute</option>
                         <option value="5">5 minutes</option>
                         <option value="15">15 minutes</option>
                         <option value="60">1 hour</option>
+                      </select>
+                    </div>
+                    <div class="set-row">
+                      <span class="set-text">
+                        <span class="set-title">Connections per download</span>
+                        <span class="set-desc">Parallel encrypted streams used to pull chunks of larger files.</span>
+                      </span>
+                      <select class="input ov-select" id="dl-conns">
+                        <option value="1">1</option>
+                        <option value="2">2</option>
+                        <option value="4">4</option>
+                        <option value="6">6</option>
+                        <option value="8">8</option>
                       </select>
                     </div>
                     <div class="set-row last">

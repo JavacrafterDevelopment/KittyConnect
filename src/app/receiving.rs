@@ -9,6 +9,14 @@ impl App {
         self.recv.log = Log::default();
         self.recv.link = Link::default();
         self.recv.host_name = None;
+        self.recv.proto_v = 1;
+        self.recv.rev = 0;
+        self.recv.refreshing = false;
+        self.recv.reconnecting = false;
+        self.recv.idle_ping_fails = 0;
+        self.recv.last_auto_retry = None;
+        self.recv.completed_ids.clear();
+        self.recv.saved.clear();
         let c = match code::parse(input) {
             Ok(c) if c.kind == Kind::File => c,
             Ok(c) if c.kind == Kind::Port => return self.fail_recv("That's a port code. Paste it in the Port Forward tab.".into()),
@@ -30,13 +38,14 @@ impl App {
         match tailcat::spawn(Role::RecvForward, &args, &self.proxy) {
             Ok(p) => {
                 let cancel = Arc::new(AtomicBool::new(false));
+                let peer = peers::new_id();
                 self.recv.proc = Some(p);
                 self.recv.port = local;
                 self.recv.args = args;
-                self.recv.peer = peers::new_id();
+                self.recv.peer = peer;
                 self.recv.addr = c.addr.clone();
                 self.recv.cancel = cancel.clone();
-                self.recv.jobs = Some(share::downloader(local, cancel.clone(), self.proxy.clone()));
+                self.recv.jobs = Some(share::DownloadQueue::start(local, peer, cancel.clone(), self.proxy.clone()));
                 self.recv.st = St::Starting;
                 share::fetch_list(local, cancel, self.proxy.clone());
                 self.set_status("Connecting through TailCat… the first connection can take a few seconds", "busy");
@@ -54,9 +63,14 @@ impl App {
 
     pub(crate) fn stop_recv(&mut self) {
         self.recv.cancel.store(true, Ordering::Relaxed);
-        self.recv.jobs = None;
+        if let Some(q) = self.recv.jobs.take() {
+            q.stop();
+        }
         self.recv.proc = None;
         self.recv.st = St::Off;
+        self.recv.refreshing = false;
+        self.recv.reconnecting = false;
+        self.recv.idle_ping_fails = 0;
         self.recv.files.clear();
         self.recv.states.clear();
     }
@@ -65,16 +79,28 @@ impl App {
         let Some(jobs) = &self.recv.jobs else { return };
         let mut n = 0;
         for id in ids {
+            if self.recv.completed_ids.contains(id) {
+                continue;
+            }
             let busy = self.recv.states.get(id).is_some_and(|s| matches!(s.st, "queued" | "downloading" | "retrying" | "checking"));
             if busy {
                 continue;
             }
             if let Some(file) = self.recv.files.iter().find(|f| f.id == *id).cloned() {
                 let total = file.size;
-                if jobs.send(share::Job { file, dest: self.recv.inbox.clone() }).is_ok() {
+                if jobs.enqueue(share::Job { file, dest: self.recv.inbox.clone(), proto_v: self.recv.proto_v }) {
                     self.recv.states.insert(
                         *id,
-                        FileState { st: "queued", done: 0, total, speed: Speed::new(0), path: None, error: String::new() },
+                        FileState {
+                            st: "queued",
+                            done: 0,
+                            total,
+                            speed: Speed::new(0),
+                            conns: 0,
+                            eta: None,
+                            path: None,
+                            error: String::new(),
+                        },
                     );
                     n += 1;
                 }
@@ -82,6 +108,12 @@ impl App {
         }
         if n > 0 {
             self.set_status(format!("Downloading {n} file{}…", plural(n)), "busy");
+        }
+    }
+
+    pub(crate) fn cancel_recv_file(&mut self, id: u64) {
+        if let Some(jobs) = &self.recv.jobs {
+            jobs.cancel_file(id);
         }
     }
 }

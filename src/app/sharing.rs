@@ -16,7 +16,15 @@ impl App {
         self.share.log = Log::default();
         self.share.link = Link::default();
         self.share.peers.clear();
-        let server = match Server::start(self.share.lib.clone(), self.proxy.clone()) {
+        self.share.sending.clear();
+        self.share.completed.clear();
+        self.share.sent = 0;
+        let server = match Server::start(
+            self.share.lib.clone(),
+            self.share.rev.clone(),
+            self.share.one_to_one.clone(),
+            self.proxy.clone(),
+        ) {
             Ok(s) => s,
             Err(e) => return self.fail_share(e),
         };
@@ -41,10 +49,20 @@ impl App {
 
     pub(crate) fn stop_share(&mut self) {
         self.share.st = St::Off;
-        self.share.proc = None;
-        self.share.server = None;
+        let proc = self.share.proc.take();
+        let server = self.share.server.take();
         self.share.addr = None;
         self.share.sending.clear();
         self.share.peers.clear();
+        if let Some(s) = server {
+            s.begin_stop();
+            std::thread::spawn(move || {
+                if proc.is_some() {
+                    std::thread::sleep(Duration::from_millis(400));
+                }
+                drop(s);
+                drop(proc);
+            });
+        }
     }
 }

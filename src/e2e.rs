@@ -512,8 +512,8 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
         let ids: Vec<u64> = a.friend.recv.files.iter().map(|f| f.id).collect();
         a.friend.queue(&ids);
     });
-    d.wait("the download", 60, |a| a.friend.recv.states.values().any(|s| s.st == "done"))?;
-    let got = d.on(|a| a.friend.recv.states.values().find_map(|s| s.path.clone()));
+    d.wait("the download", 60, |a| !a.friend.recv.saved.is_empty())?;
+    let got = d.on(|a| a.friend.recv.saved.first().map(|s| s.path.clone()));
     let got = got.ok_or("no downloaded file")?;
     if std::fs::read_to_string(&got).map_err(|e| e.to_string())? != body {
         return Err("the downloaded file differs".into());

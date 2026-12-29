@@ -143,6 +143,22 @@ pub fn pong(peer: u64, ports: Option<PortCheck>) -> String {
     format!("{v}\n")
 }
 
+/// File Share's ping reply: includes the sharer's current library revision so
+/// receivers silently refresh when files are added or removed.
+pub fn pong_share(peer: u64, rev: u64) -> String {
+    let retry = {
+        let mut r = RETRY.lock().unwrap();
+        let asked = peer != 0 && r.contains(&peer);
+        r.retain(|p| *p != peer);
+        asked
+    };
+    let mut v = json!({ "pong": true, "name": my_name(), "rev": rev });
+    if retry {
+        v["retry"] = json!(true);
+    }
+    format!("{v}\n")
+}
+
 // ---------------------------------------------------------------- port check
 
 /// The most port numbers one check may ask about.
