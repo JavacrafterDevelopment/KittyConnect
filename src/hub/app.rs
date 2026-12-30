@@ -868,6 +868,32 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// Snapshot of all `swarm_id`s currently announced by other members in this hub.
+    pub fn other_member_swarm_ids(&self) -> std::collections::HashSet<String> {
+        if !self.is_live() || !self.swarm_cap {
+            return std::collections::HashSet::new();
+        }
+        self.swarms
+            .iter()
+            .filter(|s| s.peers.iter().any(|p| p.from != self.me))
+            .map(|s| s.id.clone())
+            .collect()
+    }
+
+    /// Hub member id currently advertising a File Share offer with TailCat address `addr`.
+    pub fn file_offer_member_for_addr(&self, addr: &str) -> Option<u64> {
+        if !self.is_live() || addr.is_empty() {
+            return None;
+        }
+        self.offers.iter().find_map(|o| {
+            if o["kind"].as_str() != Some("file") {
+                return None;
+            }
+            let c = crate::code::parse(o["code"].as_str()?).ok()?;
+            (c.addr == addr).then(|| o["from"].as_u64()).flatten()
+        })
+    }
+
     /// Our id in the hub (0 until welcomed).
     pub fn my_id(&self) -> u64 {
         self.me

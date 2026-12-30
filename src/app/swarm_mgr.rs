@@ -6,7 +6,7 @@
 //! - Multi-peer VOIP room downloads saved into `data/downloads/rooms/<room>/` for saved rooms.
 
 use std::collections::{HashMap, HashSet};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
@@ -48,15 +48,21 @@ pub(crate) struct SwarmMgr {
     pub(crate) peer_tunnels: HashMap<String, PeerTunnel>,
     pub(crate) recv_swarms: HashMap<u64, ActiveRecvSwarm>,
     pub(crate) voip_swarms: HashMap<u32, ActiveVoipSwarm>,
+    pub(crate) voip_gen: u64,
     pub(crate) share_hashes: HashMap<PathBuf, (u64, u128, String)>,
     pub(crate) hashing: HashSet<PathBuf>,
     pub(crate) last_hub_id: Option<String>,
+    pub(crate) storage_stats: Arc<Mutex<swarm::StorageStats>>,
+    storage_scanning: Arc<AtomicBool>,
+    last_storage_scan: Instant,
 }
 
 impl Default for SwarmMgr {
     fn default() -> SwarmMgr {
         let index = SwarmIndex::load(portable::swarm_dir());
-        SwarmMgr {
+        let stats = Arc::new(Mutex::new(swarm::StorageStats::default()));
+        let scanning = Arc::new(AtomicBool::new(false));
+        let mgr = SwarmMgr {
             registry: SwarmRegistry::new(index),
             server: None,
             host_proc: None,
@@ -65,14 +71,44 @@ impl Default for SwarmMgr {
             peer_tunnels: HashMap::new(),
             recv_swarms: HashMap::new(),
             voip_swarms: HashMap::new(),
+            voip_gen: 0,
             share_hashes: HashMap::new(),
             hashing: HashSet::new(),
             last_hub_id: None,
-        }
+            storage_stats: stats,
+            storage_scanning: scanning,
+            last_storage_scan: Instant::now() - Duration::from_secs(60),
+        };
+        mgr.spawn_storage_scan();
+        mgr
     }
 }
 
 impl SwarmMgr {
+    pub(crate) fn spawn_storage_scan(&self) {
+        if self.storage_scanning.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let out = self.storage_stats.clone();
+        let flag = self.storage_scanning.clone();
+        std::thread::spawn(move || {
+            let s = swarm::storage_stats(&portable::downloads_dir(), &portable::swarm_dir());
+            *out.lock().unwrap() = s;
+            flag.store(false, Ordering::Release);
+        });
+    }
+
+    pub(crate) fn cached_storage_stats(&self) -> swarm::StorageStats {
+        self.storage_stats.lock().unwrap().clone()
+    }
+
+    pub(crate) fn cancel_all_voip_swarms(&mut self) {
+        for v in self.voip_swarms.values() {
+            v.cancel.store(true, Ordering::Relaxed);
+        }
+        self.voip_swarms.clear();
+    }
+
     pub(crate) fn stop_all_network(&mut self) {
         self.host_proc = None;
         self.server = None;
@@ -80,10 +116,8 @@ impl SwarmMgr {
         self.host_link = Link::default();
         self.peer_tunnels.clear();
         self.registry.clear_origins();
-        for v in self.voip_swarms.values() {
-            v.cancel.store(true, Ordering::Relaxed);
-        }
-        self.voip_swarms.clear();
+        self.share_hashes.clear();
+        self.cancel_all_voip_swarms();
     }
 
     fn ensure_server(&mut self, proxy: &EventLoopProxy<UserEvent>) {
@@ -174,6 +208,21 @@ impl SwarmMgr {
 impl App {
     /// Called every tick (~1s) and whenever hub/swarm events arrive.
     pub(crate) fn swarm_tick(&mut self) -> bool {
+        // Cancel any in-flight VOIP swarm downloads if we left or switched rooms.
+        let cur_vgen = self.voip.generation();
+        if !self.voip.is_live() || cur_vgen != self.swarm.voip_gen {
+            if !self.swarm.voip_swarms.is_empty() {
+                self.swarm.cancel_all_voip_swarms();
+            }
+            self.swarm.voip_gen = cur_vgen;
+        }
+
+        // Refresh cached download storage stats in the background at most every 15s.
+        if self.swarm.last_storage_scan.elapsed() >= Duration::from_secs(15) {
+            self.swarm.last_storage_scan = Instant::now();
+            self.swarm.spawn_storage_scan();
+        }
+
         let hub_id = self.hub.has_swarm().then(|| self.hub.hub_id().to_string()).filter(|s| !s.is_empty());
         let enabled = swarm::swarm_enabled();
 
@@ -199,7 +248,7 @@ impl App {
             self.swarm.registry.index().prune_invalid();
         }
 
-        // Lazily hash live ShareHost files so they are advertised in the hub swarm.
+        // Lazily hash live ShareHost files (and prune removed/stopped shares!).
         self.sync_share_origins(&hub_id);
 
         // Compute what we have to seed/share in this hub.
@@ -222,9 +271,13 @@ impl App {
 
     fn sync_share_origins(&mut self, hub_id: &str) {
         if self.share.st != St::Live {
+            self.swarm.share_hashes.clear();
+            self.swarm.registry.retain_share_origins(&HashSet::new());
             return;
         }
         let files = self.share.lib.lock().unwrap().clone();
+        let live_paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
+        self.swarm.share_hashes.retain(|p, _| live_paths.contains(p));
         let mut live_ids: HashSet<String> = HashSet::new();
         for f in files {
             let Ok(meta) = std::fs::metadata(&f.path) else { continue };
@@ -249,14 +302,18 @@ impl App {
                 let _ = proxy.send_event(UserEvent::SwarmOriginHashed { hub_id: hid, path, result: res });
             });
         }
-        // Keep VOIP origins too; only drop stale ShareHost hashes not in live_ids if share is active.
-        let _ = live_ids;
+        // Drop ShareHost origins that were removed from Send Files, keeping VOIP origins intact.
+        self.swarm.registry.retain_share_origins(&live_ids);
     }
 
     pub(crate) fn on_swarm_origin_hashed(&mut self, hub_id: String, path: PathBuf, result: Option<(Manifest, u64, u128)>) -> bool {
         self.swarm.hashing.remove(&path);
         let Some((manifest, size, mtime_nanos)) = result else { return false };
-        if self.hub.hub_id() != hub_id {
+        if self.hub.hub_id() != hub_id || self.share.st != St::Live {
+            return false;
+        }
+        let still_shared = self.share.lib.lock().unwrap().iter().any(|f| f.path == path);
+        if !still_shared {
             return false;
         }
         self.swarm.share_hashes.insert(path.clone(), (size, mtime_nanos, manifest.swarm_id.clone()));
@@ -269,6 +326,7 @@ impl App {
             path,
             mtime_nanos,
             manifest,
+            from_share: true,
         });
         self.swarm_tick();
         true
@@ -277,22 +335,24 @@ impl App {
     /// Updates `PeerList`s of every active swarm download (File Share + VOIP)
     /// from the latest hub tracker peer list, opening `Role::SwarmPeer` tunnels lazily.
     pub(crate) fn feed_swarm_peers(&mut self) {
-        let mut active_targets: Vec<(String, PeerList)> = Vec::new();
+        // (swarm_id, peer_list, is_recv_job)
+        let mut active_targets: Vec<(String, PeerList, bool)> = Vec::new();
         for s in self.swarm.recv_swarms.values() {
             if let Some(sid) = &s.swarm_id {
-                active_targets.push((sid.clone(), s.peers.clone()));
+                active_targets.push((sid.clone(), s.peers.clone(), true));
             }
         }
         for v in self.swarm.voip_swarms.values() {
-            active_targets.push((v.swarm_id.clone(), v.peers.clone()));
+            active_targets.push((v.swarm_id.clone(), v.peers.clone(), false));
         }
 
         let my_code = self.swarm.host_code.clone();
+        let recv_origin_member = self.hub.file_offer_member_for_addr(&self.recv.addr);
         let recv_origin_addr = self.recv.addr.clone();
 
-        for (swarm_id, peer_list) in active_targets {
+        for (swarm_id, peer_list, is_recv_job) in active_targets {
             let mut hub_peers = self.hub.swarm_peers_for(&swarm_id);
-            // Exclude ourselves and (for File Share) duplicate of the already-connected origin tunnel.
+            // Exclude ourselves.
             hub_peers.retain(|p| my_code.as_deref() != Some(p.code.as_str()));
             // Sort best candidates first: direct path, complete seeds, highest chunk count.
             hub_peers.sort_by(|a, b| {
@@ -306,12 +366,16 @@ impl App {
 
             let mut resolved: Vec<PeerEndpoint> = Vec::new();
             for p in hub_peers {
-                // Skip opening a second tunnel to the File Share host if we already have an "origin" peer for it.
-                let is_recv_origin = !recv_origin_addr.is_empty()
-                    && p.origin
-                    && code::parse(&p.code).ok().is_some_and(|c| c.addr == recv_origin_addr);
-                if is_recv_origin {
-                    continue;
+                // For File Share downloads, skip opening a second redundant TailCat tunnel
+                // to the hub member who is already serving our `"origin"` ShareHost tunnel.
+                if is_recv_job {
+                    let same_member = recv_origin_member.is_some_and(|m| m == p.from);
+                    let same_addr = !recv_origin_addr.is_empty()
+                        && p.origin
+                        && code::parse(&p.code).ok().is_some_and(|c| c.addr == recv_origin_addr);
+                    if same_member || same_addr {
+                        continue;
+                    }
                 }
                 if let Some((local_port, tunnel_direct)) = self.swarm.ensure_peer_tunnel(&p.code, &self.proxy) {
                     let direct = tunnel_direct || p.path == "direct" || p.path == "host";
@@ -344,12 +408,20 @@ impl App {
         let room_id = self.voip.saved_room().map(|(r, _)| r).unwrap_or_default();
 
         // Check if we can pull this room attachment through the hub swarm!
-        if let Some((name, size, Some(swarm_id))) = meta {
-            if self.hub.has_swarm() && swarm::swarm_enabled() && swarm::is_swarm_id(&swarm_id) {
+        // Never use hub swarm for DMs or disappearing-message channels.
+        if let Some((name, size, Some(swarm_id), Some(ch))) = meta {
+            if self.voip.channel_allows_swarm(ch)
+                && self.hub.has_swarm()
+                && swarm::swarm_enabled()
+                && swarm::is_swarm_id(&swarm_id)
+            {
                 let hub_id = self.hub.hub_id().to_string();
                 let hub_peers = self.hub.swarm_peers_for(&swarm_id);
-                let have_local = self.swarm.registry.index().find_valid_file(&swarm_id).is_some();
-                if have_local || !hub_peers.is_empty() {
+                let local_rec = self.swarm.registry.index().find_valid_file(&swarm_id);
+                let local_has_manifest = local_rec.is_some()
+                    && swarm::load_manifest_disk(self.swarm.registry.index().swarm_dir(), &swarm_id).is_some();
+
+                if local_has_manifest || !hub_peers.is_empty() {
                     if self.swarm.voip_swarms.contains_key(&aid) {
                         return;
                     }
@@ -390,10 +462,20 @@ impl App {
                         });
 
                         let Some(manifest) = manifest else {
-                            // No swarm peer could supply the manifest right now -> fall back to room stream!
-                            let _ = proxy.send_event(UserEvent::VoipSwarmFallback { aid, dest: dest_dir });
+                            if !cancel.load(Ordering::Relaxed) {
+                                // No swarm peer could supply the manifest right now -> fall back to room stream!
+                                let _ = proxy.send_event(UserEvent::VoipSwarmFallback { aid, gen, dest: dest_dir });
+                            }
                             return;
                         };
+
+                        // If we entered only because of a local copy and it vanished while no hub peers exist, fall back!
+                        if registry.index().find_valid_file(&swarm_id).is_none() && peers.lock().unwrap().is_empty() {
+                            if !cancel.load(Ordering::Relaxed) {
+                                let _ = proxy.send_event(UserEvent::VoipSwarmFallback { aid, gen, dest: dest_dir });
+                            }
+                            return;
+                        }
 
                         let sockets = Arc::new(Mutex::new(Vec::new()));
                         let wake = Arc::new((Mutex::new(()), Condvar::new()));
@@ -414,6 +496,7 @@ impl App {
                             &|p| {
                                 let _ = proxy.send_event(UserEvent::VoipSwarmProgress {
                                     aid,
+                                    gen,
                                     got: p.done,
                                     size: p.total,
                                     peers: p.peers,
@@ -473,31 +556,17 @@ impl App {
         });
     }
 
-    /// Registers an attached VOIP channel file as an origin swarm seed (for non-DM channels in a live hub).
-    pub(crate) fn prepare_voip_attach_swarm(&self, path: &Path, is_channel: bool) -> Option<String> {
-        if !is_channel || !self.hub.has_swarm() || !swarm::swarm_enabled() {
+    /// Swarm origin context passed to `Voip::attach_with_swarm_ctx` so VOIP
+    /// channel attachments hash and register off the UI thread.
+    pub(crate) fn voip_attach_swarm_ctx(&self) -> Option<(String, Arc<SwarmRegistry>)> {
+        if !self.hub.has_swarm() || !swarm::swarm_enabled() {
             return None;
         }
         let hub_id = self.hub.hub_id().to_string();
         if hub_id.is_empty() {
             return None;
         }
-        let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
-        let meta = std::fs::metadata(path).ok()?;
-        let stop = AtomicBool::new(false);
-        let manifest = swarm::get_or_build_manifest(path, &name, &stop).ok()?;
-        let sid = manifest.swarm_id.clone();
-        self.swarm.registry.register_origin(OriginSource {
-            swarm_id: sid.clone(),
-            hub_id,
-            name,
-            size: meta.len(),
-            chunk_size: manifest.chunk_size,
-            path: path.to_path_buf(),
-            mtime_nanos: swarm::mtime_nanos(&meta),
-            manifest,
-        });
-        Some(sid)
+        Some((hub_id, self.swarm.registry.clone()))
     }
 
     /// Pause/resume or remove one seeded file from our persistent hub seed index.
@@ -511,11 +580,28 @@ impl App {
 
     /// Clears leftover unfinished `.part` files not belonging to any active download.
     pub(crate) fn clear_unfinished_downloads(&mut self) -> usize {
-        let active = self.swarm.registry.active_part_ids();
-        swarm::clear_unfinished_parts(self.swarm.registry.index().swarm_dir(), &active)
+        let mut active = self.swarm.registry.active_part_ids();
+        // Also protect any active non-hub File Share download's `.part` file.
+        for (id, st) in &self.recv.states {
+            if matches!(st.st, "queued" | "downloading" | "retrying" | "checking") {
+                if let Some(f) = self.recv.files.iter().find(|f| f.id == *id) {
+                    if let Some(rel) = share::safe_relative(&f.name) {
+                        let (p, _) = share::part_paths_v2(&self.recv.inbox, &rel, &f.name);
+                        if let Some(stem) = p.file_name().and_then(|n| n.to_str()).and_then(|s| s.strip_suffix(".part")) {
+                            active.insert(stem.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        let removed = swarm::clear_unfinished_parts(self.swarm.registry.index().swarm_dir(), &active);
+        let s = swarm::storage_stats(&portable::downloads_dir(), &portable::swarm_dir());
+        *self.swarm.storage_stats.lock().unwrap() = s;
+        removed
     }
 
-    /// Builds the UI snapshot for the Hub swarm / seeding panel.
+    /// Builds the UI snapshot for the Hub swarm / seeding panel (non-blocking:
+    /// uses cached in-memory index & background-scanned storage stats).
     pub(crate) fn swarm_json(&self) -> Value {
         let hub_id = self.hub.has_swarm().then(|| self.hub.hub_id().to_string()).unwrap_or_default();
         let active = !hub_id.is_empty() && swarm::swarm_enabled();
@@ -523,7 +609,7 @@ impl App {
         let mut seeds: Vec<Value> = Vec::new();
 
         if !hub_id.is_empty() {
-            for rec in self.swarm.registry.index().for_hub(&hub_id) {
+            for rec in self.swarm.registry.index().for_hub_cached(&hub_id) {
                 let up = self.swarm.registry.upload_stat(&rec.swarm_id);
                 let peer_count = self.hub.swarm_peers_for(&rec.swarm_id).len();
                 seeds.push(json!({
@@ -541,7 +627,7 @@ impl App {
             }
         }
 
-        let stats = swarm::storage_stats(&portable::downloads_dir(), &portable::swarm_dir());
+        let stats = self.swarm.cached_storage_stats();
         json!({
             "active": active,
             "enabled": swarm::swarm_enabled(),

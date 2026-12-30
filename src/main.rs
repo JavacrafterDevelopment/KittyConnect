@@ -140,11 +140,13 @@ pub enum UserEvent {
     /// Lazy background hashing of a locally shared file finished for the hub swarm.
     SwarmOriginHashed { hub_id: String, path: PathBuf, result: Option<(swarm::Manifest, u64, u128)> },
     /// Live progress of a VOIP room attachment downloading through the hub swarm.
-    VoipSwarmProgress { aid: u32, got: u64, size: u64, peers: usize, direct_peers: usize },
+    VoipSwarmProgress { aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize },
     /// A VOIP room attachment swarm download finished.
     VoipSwarmDone { aid: u32, gen: u64, result: Result<PathBuf, String> },
     /// No hub peer could supply the manifest for a VOIP attachment: fall back to room stream.
-    VoipSwarmFallback { aid: u32, dest: PathBuf },
+    VoipSwarmFallback { aid: u32, gen: u64, dest: PathBuf },
+    /// Background "Copy to…" operation completed.
+    CopyDone { name: String, error: Option<String> },
 }
 
 pub enum Xfer {
@@ -321,6 +323,8 @@ struct Recv {
     peer: u64,
     addr: String,
     host_name: Option<String>,
+    from_hub: Option<String>,
+    host_stopped_logged: bool,
     log: Log,
 }
 
@@ -945,13 +949,11 @@ fn main() {
                 dirty
             }
             Event::UserEvent(UserEvent::Dropped(paths)) if app.page == "voip" && app.voip.is_live() => {
-                // Dropped on a room: send them into the active text channel (and register with hub swarm for channels).
+                // Dropped on a room: send them into the active text channel (manifest hashing runs off the UI thread).
                 let to = app.voip.active_target();
-                let is_channel = matches!(to, voip::client::Tgt::Channel(_));
                 let files: Vec<PathBuf> = paths.into_iter().filter(|p| p.is_file()).collect();
-                let swarms: Vec<Option<String>> = files.iter().map(|p| app.prepare_voip_attach_swarm(p, is_channel)).collect();
-                app.voip.attach_with_swarms(files, swarms, to, String::new(), None, &app.proxy);
-                app.swarm_tick();
+                let swarm_ctx = app.voip_attach_swarm_ctx();
+                app.voip.attach_with_swarm_ctx(files, swarm_ctx, to, String::new(), None, &app.proxy);
                 true
             }
             Event::UserEvent(UserEvent::Dropped(paths)) => {
@@ -1005,12 +1007,14 @@ fn main() {
             Event::UserEvent(UserEvent::SwarmOriginHashed { hub_id, path, result }) => {
                 app.on_swarm_origin_hashed(hub_id, path, result)
             }
-            Event::UserEvent(UserEvent::VoipSwarmProgress { aid, got, size, peers, direct_peers }) => {
-                if let Some(v) = app.swarm.voip_swarms.get_mut(&aid) {
-                    v.peers_count = peers;
-                    v.direct_peers = direct_peers;
+            Event::UserEvent(UserEvent::VoipSwarmProgress { aid, gen, got, size, peers, direct_peers }) => {
+                if gen == app.voip.generation() {
+                    if let Some(v) = app.swarm.voip_swarms.get_mut(&aid) {
+                        v.peers_count = peers;
+                        v.direct_peers = direct_peers;
+                    }
+                    app.voip.on_swarm_progress(aid, gen, got, size, peers, direct_peers);
                 }
-                app.voip.on_swarm_progress(aid, got, size, peers, direct_peers);
                 true
             }
             Event::UserEvent(UserEvent::VoipSwarmDone { aid, gen, result }) => {
@@ -1020,13 +1024,24 @@ fn main() {
                     app.set_status(format!("Downloaded {name}"), "ok");
                 }
                 app.voip.on_swarm_done(aid, gen, result);
+                app.swarm.spawn_storage_scan();
                 app.swarm_tick();
-                send(&webview, share::download_prefs_json());
+                let stats = app.swarm.cached_storage_stats();
+                send(&webview, share::download_prefs_json_with_stats(&stats));
                 true
             }
-            Event::UserEvent(UserEvent::VoipSwarmFallback { aid, dest }) => {
+            Event::UserEvent(UserEvent::VoipSwarmFallback { aid, gen, dest }) => {
                 app.swarm.voip_swarms.remove(&aid);
-                app.voip.download(aid, dest);
+                if app.voip.clear_swarm_downloading(aid, gen) {
+                    app.voip.download(aid, dest);
+                }
+                true
+            }
+            Event::UserEvent(UserEvent::CopyDone { name, error }) => {
+                match error {
+                    None => app.set_status(format!("Saved a copy of {name}."), "ok"),
+                    Some(e) => app.set_status(format!("Couldn't copy {name}: {e}"), "bad"),
+                }
                 true
             }
             Event::UserEvent(UserEvent::Hist(r, then)) => {
@@ -1068,9 +1083,10 @@ fn main() {
                 let was_live = app.voip.is_live();
                 let prev_err = app.voip.status_error().map(str::to_string);
                 let finished_room_file = match &ev {
-                    VoipEvent::Fetched { result: Ok(path), preview: false, .. } => Some(path.clone()),
+                    VoipEvent::Fetched { aid, result: Ok(path), preview: false } => Some((*aid, path.clone())),
                     _ => None,
                 };
+                let upload_finished = matches!(&ev, VoipEvent::Upload { error: None, .. });
                 let dirty = match app.voip.on_event(gen, ev) {
                     // A direct message: remote control or a Swap Folder.
                     Some(v) if v.is_null() => {
@@ -1099,12 +1115,17 @@ fn main() {
                     }
                     None => true,
                 };
-                if let Some(path) = finished_room_file {
-                    let room_id = app.voip.saved_room().map(|(r, _)| r).unwrap_or_default();
-                    if matches!(app.voip.active_target(), voip::client::Tgt::Channel(_)) {
+                if upload_finished {
+                    app.swarm_tick();
+                }
+                if let Some((aid, path)) = finished_room_file {
+                    if gen == app.voip.generation() && app.voip.attachment_allows_swarm(aid) {
+                        let room_id = app.voip.saved_room().map(|(r, _)| r).unwrap_or_default();
                         app.index_voip_finished(path, room_id);
                     }
-                    send(&webview, share::download_prefs_json());
+                    app.swarm.spawn_storage_scan();
+                    let stats = app.swarm.cached_storage_stats();
+                    send(&webview, share::download_prefs_json_with_stats(&stats));
                 }
                 if !was_live && app.voip.is_live() {
                     if app.voip.has_code() && !app.voip.is_host() {
@@ -1513,6 +1534,8 @@ impl App {
                 peer: 0,
                 addr: String::new(),
                 host_name: None,
+                from_hub: None,
+                host_stopped_logged: false,
                 log: Log::default(),
             },
             hosts: Vec::new(),
@@ -1743,11 +1766,13 @@ impl App {
             "downloads.config" => {
                 share::set_download_prefs(&msg["config"]);
                 self.swarm_tick();
-                send(webview, share::download_prefs_json());
+                let stats = self.swarm.cached_storage_stats();
+                send(webview, share::download_prefs_json_with_stats(&stats));
             }
             "downloads.clearParts" => {
                 let n = self.clear_unfinished_downloads();
-                send(webview, share::download_prefs_json());
+                let stats = self.swarm.cached_storage_stats();
+                send(webview, share::download_prefs_json_with_stats(&stats));
                 if n > 0 {
                     self.set_status(format!("Cleared {n} unfinished download{}.", plural(n)), "ok");
                 } else {
@@ -2070,10 +2095,8 @@ impl App {
                 let reply_to = msg["replyTo"].as_u64();
                 if let Some(files) = rfd::FileDialog::new().set_title("Send files in chat").set_parent(window).pick_files() {
                     if !files.is_empty() && self.voip.is_live() {
-                        let is_channel = matches!(ch, voip::client::Tgt::Channel(_));
-                        let swarms: Vec<Option<String>> = files.iter().map(|p| self.prepare_voip_attach_swarm(p, is_channel)).collect();
-                        self.voip.attach_with_swarms(files, swarms, ch, s("text"), reply_to, &self.proxy);
-                        self.swarm_tick();
+                        let swarm_ctx = self.voip_attach_swarm_ctx();
+                        self.voip.attach_with_swarm_ctx(files, swarm_ctx, ch, s("text"), reply_to, &self.proxy);
                         send(webview, json!({ "type": "voipAttached" }));
                     }
                 }
@@ -2262,10 +2285,22 @@ impl App {
             .set_parent(window)
             .save_file()
         {
-            match std::fs::copy(src, &dest) {
-                Ok(_) => self.set_status(format!("Saved a copy of {fname}."), "ok"),
-                Err(e) => self.set_status(format!("Couldn't copy {fname}: {e}"), "bad"),
+            let same = std::fs::canonicalize(src)
+                .ok()
+                .zip(std::fs::canonicalize(&dest).ok())
+                .is_some_and(|(a, b)| a == b)
+                || src == dest;
+            if same {
+                self.set_status(format!("{fname} is already saved there."), "ok");
+                return;
             }
+            let src_path = src.to_path_buf();
+            let proxy = self.proxy.clone();
+            self.set_status(format!("Copying {fname}…"), "busy");
+            std::thread::spawn(move || {
+                let error = std::fs::copy(&src_path, &dest).err().map(|e| e.to_string());
+                let _ = proxy.send_event(UserEvent::CopyDone { name: fname, error });
+            });
         }
     }
 
@@ -2278,7 +2313,7 @@ impl App {
         };
         let hub_id = self.hub.has_swarm().then(|| self.hub.hub_id().to_string()).unwrap_or_default();
         let hub_seeds: HashMap<String, bool> = if !hub_id.is_empty() {
-            self.swarm.registry.index().for_hub(&hub_id).into_iter().map(|r| (r.swarm_id, r.paused)).collect()
+            self.swarm.registry.index().for_hub_cached(&hub_id).into_iter().map(|r| (r.swarm_id, r.paused)).collect()
         } else {
             HashMap::new()
         };

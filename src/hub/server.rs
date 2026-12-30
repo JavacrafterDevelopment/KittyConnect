@@ -165,13 +165,24 @@ impl State {
                 "origin": s.origin,
             }));
         }
-        let list: Vec<Value> = order
-            .into_iter()
-            .filter_map(|id| {
-                let (name, size, chunk_size, peers) = groups.remove(&id)?;
-                Some(json!({ "id": id, "name": name, "size": size, "chunkSize": chunk_size, "peers": peers }))
-            })
-            .collect();
+        // Keep active multi-peer swarms and origins first if we ever hit the wire budget.
+        order.sort_by(|a, b| {
+            let ga = groups.get(a).map(|g| g.3.len()).unwrap_or(0);
+            let gb = groups.get(b).map(|g| g.3.len()).unwrap_or(0);
+            gb.cmp(&ga)
+        });
+        let mut list: Vec<Value> = Vec::new();
+        let mut bytes = 32usize; // {"op":"swarms","list":[]}
+        for id in order {
+            let Some((name, size, chunk_size, peers)) = groups.remove(&id) else { continue };
+            let item = json!({ "id": id, "name": name, "size": size, "chunkSize": chunk_size, "peers": peers });
+            let item_len = item.to_string().len() + 1;
+            if bytes + item_len > MAX_SWARMS_LINE_BYTES {
+                break;
+            }
+            bytes += item_len;
+            list.push(item);
+        }
         json!({ "op": "swarms", "list": list })
     }
 
@@ -445,10 +456,14 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     continue;
                 }
                 let (path, rtt) = (path_of(&msg), rtt_of(&msg));
-                if m.path != path || m.rtt != rtt {
+                let path_changed = m.path != path;
+                if path_changed || m.rtt != rtt {
                     m.path = path;
                     m.rtt = rtt;
                     st.broadcast_members();
+                    if path_changed && st.swarms.iter().any(|s| s.from == id) {
+                        st.broadcast(&st.swarms_msg());
+                    }
                 }
             }
             "name" => {
@@ -458,6 +473,9 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     m.name = name.clone();
                     let code = m.code.clone();
                     st.broadcast_members();
+                    if st.swarms.iter().any(|s| s.from == id) {
+                        st.broadcast(&st.swarms_msg());
+                    }
                     // A saved hub's book has their new name, as of now.
                     if let (Some(code), true) = (code, st.meta.expires.is_some()) {
                         let st = &mut *st;

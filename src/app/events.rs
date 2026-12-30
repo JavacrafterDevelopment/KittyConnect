@@ -365,6 +365,7 @@ impl App {
                         self.status = (format!("{name}: {e}"), "bad");
                     }
                 }
+                self.swarm.spawn_storage_scan();
                 self.swarm_tick();
                 (true, None)
             }
@@ -647,10 +648,14 @@ impl App {
                 if stopped {
                     if self.swarm.recv_swarms.is_empty() {
                         self.fail_recv("The sharer stopped sharing.".into());
-                    } else {
-                        self.recv.log.push("Portside: the sharer stopped sharing — continuing from hub peers");
+                        return true;
                     }
-                    return true;
+                    if !self.recv.host_stopped_logged {
+                        self.recv.host_stopped_logged = true;
+                        self.recv.log.push("Portside: the sharer stopped sharing — continuing from hub peers");
+                        return true;
+                    }
+                    return false;
                 }
                 if name.is_some() {
                     self.recv.host_name = name;

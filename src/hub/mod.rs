@@ -122,6 +122,9 @@ const GAMES: u64 = 1;
 const SWARM: u64 = 1;
 /// Max active/seeded swarms one member may advertise in a hub at once.
 const MAX_SWARMS_EACH: usize = 64;
+/// Hard serialized byte ceiling for `swarms` broadcasts so lines always fit
+/// safely inside every client's `MAX_LINE` (including pre-0.22.0 clients).
+const MAX_SWARMS_LINE_BYTES: usize = 56 * 1024;
 /// Invites one person may send a minute; more are refused.
 const INVITES_PER_MINUTE: usize = 12;
 /// Each side pings every this often, and gives up after a few missed.

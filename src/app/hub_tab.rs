@@ -55,6 +55,7 @@ impl App {
             "file" => {
                 self.recv_bye();
                 self.start_recv(&a.code);
+                self.recv.from_hub = self.hub.active_hub_id().map(str::to_string);
                 ("files", "")
             }
             "mount" => {

@@ -718,3 +718,50 @@ fn hub_swarm_tracker_announces_merges_and_cleans_up() {
     kit.send(json!({ "op": "swarm.clear" }));
     assert_eq!(kit.wait("swarms")["list"], json!([]));
 }
+
+#[test]
+fn hub_swarms_msg_stays_under_max_line_cap_and_updates_on_rename() {
+    let hub = temporary("Big Swarm Hub");
+    let mut kit = Raw::join(hub.port, json!({ "op": "hello", "v": PROTOCOL, "peer": 1, "name": "Kit", "host": hub.host_token }));
+    kit.wait("welcome");
+    kit.wait("swarms");
+
+    // 4 members each announce 64 swarms with long filenames — raw uncapped JSON would exceed 64 KiB!
+    let mut peers = Vec::new();
+    for m in 0..4u64 {
+        let mut c = Raw::join(hub.port, hello(&format!("Peer{m}"), 10 + m));
+        c.wait("welcome");
+        let _ = c.wait("swarms");
+        let my_code = code::file(42000 + m as u16, &hubstore::test_addr(20 + m as u8, true));
+        let swarms: Vec<Value> = (0..64)
+            .map(|i| {
+                let sid = format!("{:064x}", (m as u128) * 1000 + i as u128 + 1);
+                json!({
+                    "id": sid,
+                    "name": format!("very-long-archive-filename-{m}-{i}-0123456789abcdef.tar.zst"),
+                    "size": 100_000_000,
+                    "chunkSize": 4_194_304,
+                    "have": 24,
+                    "total": 24,
+                    "complete": true,
+                    "origin": true
+                })
+            })
+            .collect();
+        c.send(json!({ "op": "swarm.announce", "code": my_code, "swarms": swarms }));
+        let sw = kit.wait("swarms");
+        assert!(sw.to_string().len() < MAX_LINE as usize, "swarms line exceeded MAX_LINE");
+        peers.push(c);
+    }
+
+    // Renaming a seeding peer rebroadcasts swarms with the updated peer name.
+    peers[0].send(json!({ "op": "name", "name": "RenamedPeer" }));
+    let sw = kit.wait("swarms");
+    assert!(sw.to_string().len() < MAX_LINE as usize);
+    assert!(sw["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["peers"].as_array().into_iter().flatten())
+        .any(|p| p["name"] == "RenamedPeer"));
+}

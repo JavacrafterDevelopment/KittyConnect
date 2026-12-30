@@ -1171,6 +1171,11 @@ pub fn resume_on() -> bool {
     RESUME.load(Ordering::Relaxed)
 }
 
+/// Retry window in seconds (0 = retry until cancelled).
+pub fn retry_for_secs() -> u64 {
+    RETRY_FOR.load(Ordering::Relaxed)
+}
+
 pub fn set_resume(on: bool, retry_for_secs: u64) {
     RESUME.store(on, Ordering::Relaxed);
     let secs = if retry_for_secs == 0 { 0 } else { retry_for_secs.clamp(30, 24 * 3600) };
@@ -1246,8 +1251,7 @@ pub fn set_download_prefs(v: &serde_json::Value) {
     crate::prefs::save("downloads", cur);
 }
 
-pub fn download_prefs_json() -> serde_json::Value {
-    let stats = crate::swarm::storage_stats(&crate::portable::downloads_dir(), &crate::portable::swarm_dir());
+pub fn download_prefs_json_with_stats(stats: &crate::swarm::StorageStats) -> serde_json::Value {
     json!({
         "type": "downloads",
         "resume": RESUME.load(Ordering::Relaxed),
@@ -1264,6 +1268,11 @@ pub fn download_prefs_json() -> serde_json::Value {
             "partialFiles": stats.partial_files,
         },
     })
+}
+
+pub fn download_prefs_json() -> serde_json::Value {
+    let stats = crate::swarm::storage_stats(&crate::portable::downloads_dir(), &crate::portable::swarm_dir());
+    download_prefs_json_with_stats(&stats)
 }
 
 /// Waits between tries: 1, 2, 5, 10, 15 seconds, then 15.
@@ -1343,6 +1352,12 @@ pub struct SwarmJobCtx {
     pub hub_id: String,
     pub registry: Arc<crate::swarm::SwarmRegistry>,
     pub peers: crate::swarm::PeerList,
+    /// True if this File Share came from the active hub (offer/invite).
+    pub from_hub: bool,
+    /// Swarms currently announced by other members in the active hub (so manually
+    /// pasted codes from hub friends still join the hub swarm, while private
+    /// shares from outsiders stay completely private).
+    pub known_hub_swarms: HashSet<String>,
 }
 
 pub struct Job {
@@ -1530,8 +1545,30 @@ fn try_download_swarm(
     emit: &dyn Fn(RecvEvent),
 ) -> Option<crate::swarm::SwarmDownloadOutcome> {
     let ctx = job.swarm_ctx.as_ref()?;
+    if !crate::swarm::swarm_enabled() {
+        return None;
+    }
     let rel = safe_relative(&job.file.name)?;
-    let (manifest, ver) = crate::swarm::fetch_manifest_from_share(port, job.file.id).ok()?;
+    let (manifest, ver) = match crate::swarm::fetch_manifest_from_share_cancellable(port, job.file.id, job_cancel, sockets) {
+        Ok(pair) => pair,
+        Err(_) => {
+            if job_cancel.load(Ordering::Relaxed) || session_cancel.load(Ordering::Relaxed) {
+                return Some(crate::swarm::SwarmDownloadOutcome {
+                    result: Err("Cancelled.".into()),
+                    cancelled: true,
+                    host_stopped: false,
+                    swarm_id: String::new(),
+                });
+            }
+            return None;
+        }
+    };
+
+    // Privacy guard: if the user manually pasted a File Share code from someone
+    // outside their Hub, do not leak or announce it to the Hub swarm.
+    if !ctx.from_hub && !ctx.known_hub_swarms.contains(&manifest.swarm_id) {
+        return None;
+    }
 
     // Tell App our manifest swarm_id so it immediately feeds other hub peers into `ctx.peers`.
     emit(RecvEvent::SwarmStarted { id: job.file.id, swarm_id: manifest.swarm_id.clone() });
@@ -1605,13 +1642,15 @@ struct DlOutcome {
     host_stopped: bool,
 }
 
-/// Computes disambiguated `.part` and `.part.json` paths using a hash of the
-/// display name so two files with colliding names can't clobber each other.
+/// Computes disambiguated `.part` and `.part.json` paths inside `<dest>/.swarm/parts/`
+/// so unfinished non-hub downloads stay out of the main downloads folder and are
+/// included in storage stats and "Clear unfinished".
 pub fn part_paths_v2(dest: &Path, rel: &Path, display_name: &str) -> (PathBuf, PathBuf) {
-    let base = dest.join(rel);
-    let name = base.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let parts_dir = dest.join(".swarm").join("parts");
+    let _ = std::fs::create_dir_all(&parts_dir);
+    let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
     let fp = hex(&Sha256::digest(display_name.as_bytes())[..4]);
-    (base.with_file_name(format!("{name}.{fp}.part")), base.with_file_name(format!("{name}.{fp}.part.json")))
+    (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
 }
 
 // --------------------------------------------------------- chunk bitset v2

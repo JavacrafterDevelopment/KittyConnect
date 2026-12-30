@@ -1757,14 +1757,13 @@ impl Voip {
         reply_to: Option<u64>,
         proxy: &EventLoopProxy<UserEvent>,
     ) {
-        let swarms = vec![None; paths.len()];
-        self.attach_with_swarms(paths, swarms, to, text, reply_to, proxy);
+        self.attach_with_swarm_ctx(paths, None, to, text, reply_to, proxy);
     }
 
-    pub fn attach_with_swarms(
+    pub fn attach_with_swarm_ctx(
         &mut self,
         paths: Vec<std::path::PathBuf>,
-        swarms: Vec<Option<String>>,
+        swarm_ctx: Option<(String, Arc<crate::swarm::SwarmRegistry>)>,
         to: client::Tgt,
         text: String,
         reply_to: Option<u64>,
@@ -1776,6 +1775,12 @@ impl Voip {
         if self.conn.is_none() {
             return;
         }
+        // Only register with the hub swarm for non-DM, non-disappearing channels.
+        let allow_swarm = match to {
+            client::Tgt::Channel(ch) => self.channel_allows_swarm(ch),
+            client::Tgt::Dm(_) => false,
+        };
+        let swarm_ctx = if allow_swarm { swarm_ctx } else { None };
         for (i, p) in paths.into_iter().enumerate() {
             let tid = self.next_tid;
             self.next_tid += 1;
@@ -1788,13 +1793,26 @@ impl Voip {
             if let Some(h) = self.hist_record(to, &said, kind, if i == 0 { reply_to } else { None }) {
                 payload["h"] = h;
             }
-            if let Some(Some(sw)) = swarms.get(i) {
-                payload["_swarm"] = json!(sw);
-            }
             self.uploads.push(UploadState { tid, name, sent: 0, size: 0, error: None, done: false });
             let Some(c) = &self.conn else { return };
-            c.upload(tid, p, to, payload, if i == 0 { reply_to } else { None }, self.gen, proxy.clone());
+            c.upload(tid, p, to, payload, if i == 0 { reply_to } else { None }, swarm_ctx.clone(), self.gen, proxy.clone());
         }
+    }
+
+    /// True if text channel `ch` exists and does NOT have disappearing messages enabled.
+    pub fn channel_allows_swarm(&self, ch: u16) -> bool {
+        self.text_channels
+            .iter()
+            .find(|c| c["id"].as_u64() == Some(ch as u64))
+            .is_some_and(|tc| tc["ttl"].as_u64().unwrap_or(0) == 0)
+    }
+
+    /// True if decrypted attachment `aid` belongs to a non-DM, non-disappearing text channel.
+    pub fn attachment_allows_swarm(&self, aid: u32) -> bool {
+        let Some((_, _, _, Some(ch))) = self.attachment_meta(aid) else {
+            return false;
+        };
+        self.channel_allows_swarm(ch)
     }
 
     pub fn generation(&self) -> u64 {
@@ -1806,7 +1824,7 @@ impl Voip {
         Some((room_id, self.room.clone()))
     }
 
-    pub fn attachment_meta(&self, aid: u32) -> Option<(String, u64, Option<String>)> {
+    pub fn attachment_meta(&self, aid: u32) -> Option<(String, u64, Option<String>, Option<u16>)> {
         self.conn.as_ref()?.file_meta(aid)
     }
 
@@ -1817,7 +1835,23 @@ impl Voip {
         );
     }
 
-    pub fn on_swarm_progress(&mut self, aid: u32, got: u64, size: u64, peers: usize, direct_peers: usize) {
+    /// Clears the swarm `"downloading"` marker so `download()` can fall back to the
+    /// normal room stream when no hub peer supplied the manifest. Returns `false` if
+    /// the room generation changed (user left/switched rooms).
+    pub fn clear_swarm_downloading(&mut self, aid: u32, gen: u64) -> bool {
+        if gen != self.gen {
+            return false;
+        }
+        if self.downloads.get(&aid).is_some_and(|d| d.st == "downloading") {
+            self.downloads.remove(&aid);
+        }
+        true
+    }
+
+    pub fn on_swarm_progress(&mut self, aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize) {
+        if gen != self.gen {
+            return;
+        }
         if let Some(d) = self.downloads.get_mut(&aid) {
             d.st = "downloading";
             d.got = got;

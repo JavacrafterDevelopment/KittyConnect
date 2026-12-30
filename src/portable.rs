@@ -114,12 +114,27 @@ pub fn room_folder_name(room_name: &str, room_id: &str) -> String {
     let clean: String = clean.chars().take(48).collect();
     let clean = clean.trim().trim_matches('.').trim();
     let short_id: String = room_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
-    match (clean.is_empty(), short_id.is_empty()) {
+    let name = match (clean.is_empty(), short_id.is_empty()) {
         (false, false) => format!("{clean}-{short_id}"),
         (false, true) => clean.to_string(),
         (true, false) => short_id,
         (true, true) => "room".to_string(),
+    };
+    if is_windows_reserved(&name) {
+        format!("room-{name}")
+    } else {
+        name
     }
+}
+
+fn is_windows_reserved(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or(name).to_ascii_uppercase();
+    matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL"
+            | "COM1" | "COM2" | "COM3" | "COM4" | "COM5" | "COM6" | "COM7" | "COM8" | "COM9"
+            | "LPT1" | "LPT2" | "LPT3" | "LPT4" | "LPT5" | "LPT6" | "LPT7" | "LPT8" | "LPT9"
+    )
 }
 
 /// Fixed inbox folder for all KittyConnect downloads (`<data_dir>/downloads`).
@@ -171,5 +186,7 @@ mod tests {
         assert_eq!(super::swarm_dir(), d.join(".swarm"));
         assert_eq!(super::room_folder_name("Raid Night / Squad?", "abcdef123456"), "Raid Night  Squad-abcdef12");
         assert_eq!(super::room_folder_name("...", "1234567890"), "12345678");
+        assert_eq!(super::room_folder_name("CON", ""), "room-CON");
+        assert_eq!(super::room_folder_name("nul.txt", ""), "room-nul.txt");
     }
 }

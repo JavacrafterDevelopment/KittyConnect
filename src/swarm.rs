@@ -329,23 +329,32 @@ pub fn get_or_build_manifest(path: &Path, name: &str, stop: &AtomicBool) -> std:
     Ok(m)
 }
 
+fn atomic_write(path: &Path, bytes: &[u8]) {
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let fname = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "tmp".into());
+    let tmp = path.with_file_name(format!(".{fname}.{}.tmp", rand_u64()));
+    if std::fs::write(&tmp, bytes).is_ok() {
+        if std::fs::rename(&tmp, path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        }
+    } else {
+        let _ = std::fs::remove_file(&tmp);
+    }
+}
+
 pub fn manifest_path(swarm_dir: &Path, swarm_id: &str) -> Option<PathBuf> {
     is_swarm_id(swarm_id).then(|| swarm_dir.join("manifests").join(format!("{swarm_id}.json")))
 }
 
 pub fn save_manifest_disk(swarm_dir: &Path, m: &Manifest) {
     let Some(p) = manifest_path(swarm_dir, &m.swarm_id) else { return };
-    if let Some(parent) = p.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
     if p.exists() {
         return;
     }
-    let tmp = p.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(m) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, &p);
-        }
+        atomic_write(&p, &bytes);
     }
 }
 
@@ -376,36 +385,40 @@ fn limiter_state() -> &'static Mutex<LimiterState> {
 }
 
 /// Smooth token-bucket rate limiter shared across all upload connections.
+/// Consumes tokens incrementally so multi-threaded uploaders never discard
+/// accumulated tokens or deadlock when `bytes > burst`.
 pub fn throttle_upload(bytes: usize, stop: &AtomicBool) {
-    let limit_mbs = upload_limit_mbs();
-    if limit_mbs == 0 || bytes == 0 {
+    if bytes == 0 {
         return;
     }
-    let rate = (limit_mbs as f64) * 1024.0 * 1024.0;
-    let burst = (rate * 0.25).clamp(64.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
-    let want = bytes as f64;
-    loop {
+    let mut remaining = bytes as f64;
+    while remaining > 0.0 {
         if stop.load(Ordering::Relaxed) {
             return;
         }
+        let limit_mbs = upload_limit_mbs();
+        if limit_mbs == 0 {
+            return;
+        }
+        let rate = (limit_mbs as f64) * 1024.0 * 1024.0;
+        let burst = (rate * 0.25).clamp(64.0 * 1024.0, 2.0 * 1024.0 * 1024.0);
         let wait = {
             let mut st = limiter_state().lock().unwrap();
             let now = Instant::now();
             let dt = now.duration_since(st.last).as_secs_f64();
             st.last = now;
             st.tokens = (st.tokens + dt * rate).min(burst);
-            if st.tokens >= want {
-                st.tokens -= want;
+            let take = st.tokens.min(remaining);
+            st.tokens -= take;
+            remaining -= take;
+            if remaining <= 0.0 {
                 None
             } else {
-                let deficit = want - st.tokens;
-                st.tokens = 0.0;
-                Some(Duration::from_secs_f64((deficit / rate).min(0.5)))
+                Some(Duration::from_secs_f64((remaining / rate).clamp(0.002, 0.25)))
             }
         };
-        match wait {
-            None => return,
-            Some(d) => std::thread::sleep(d),
+        if let Some(d) = wait {
+            std::thread::sleep(d);
         }
     }
 }
@@ -452,6 +465,7 @@ struct IndexFile {
 pub struct SwarmIndex {
     swarm_dir: PathBuf,
     records: Mutex<Vec<SeedRecord>>,
+    save_lock: Mutex<()>,
 }
 
 impl SwarmIndex {
@@ -465,7 +479,7 @@ impl SwarmIndex {
             .unwrap_or_default();
         let before = records.len();
         records.retain(|r| is_swarm_id(&r.swarm_id) && !r.hub_id.is_empty() && r.file_valid());
-        let idx = Arc::new(SwarmIndex { swarm_dir, records: Mutex::new(records) });
+        let idx = Arc::new(SwarmIndex { swarm_dir, records: Mutex::new(records), save_lock: Mutex::new(()) });
         if idx.records.lock().unwrap().len() != before {
             idx.save();
         }
@@ -473,14 +487,12 @@ impl SwarmIndex {
     }
 
     fn save(&self) {
+        let _g = self.save_lock.lock().unwrap();
         let recs = self.records.lock().unwrap().clone();
         let path = self.swarm_dir.join("index.json");
-        let tmp = path.with_extension("json.tmp");
         let data = IndexFile { v: 1, records: recs };
         if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
-            if std::fs::write(&tmp, bytes).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
-            }
+            atomic_write(&path, &bytes);
         }
     }
 
@@ -552,6 +564,12 @@ impl SwarmIndex {
             self.save();
         }
         out
+    }
+
+    /// Fast in-memory snapshot of records for `hub_id` (no disk `stat()` calls;
+    /// used when rendering UI snapshots while periodic ticks run `for_hub`).
+    pub fn for_hub_cached(&self, hub_id: &str) -> Vec<SeedRecord> {
+        self.records.lock().unwrap().iter().filter(|r| r.hub_id == hub_id).cloned().collect()
     }
 
     pub fn find_valid_file(&self, swarm_id: &str) -> Option<SeedRecord> {
@@ -727,6 +745,30 @@ impl UploadMeter {
 
 // ------------------------------------------------------ Local Swarm Sources
 
+/// Counts active `SwarmServer` file readers on an in-progress `.part` file so
+/// `download_swarm` can wait for open handles to close before renaming on Windows.
+pub type PartReaders = Arc<(Mutex<usize>, Condvar)>;
+
+struct PartReadGuard(PartReaders);
+
+impl PartReadGuard {
+    fn acquire(r: &PartReaders) -> PartReadGuard {
+        let mut n = r.0.lock().unwrap();
+        *n += 1;
+        PartReadGuard(r.clone())
+    }
+}
+
+impl Drop for PartReadGuard {
+    fn drop(&mut self) {
+        let mut n = self.0 .0.lock().unwrap();
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            self.0 .1.notify_all();
+        }
+    }
+}
+
 pub struct ActivePartSource {
     pub swarm_id: String,
     pub hub_id: String,
@@ -736,6 +778,7 @@ pub struct ActivePartSource {
     pub part_path: PathBuf,
     pub bits: Arc<Mutex<BitSet>>,
     pub manifest: Manifest,
+    pub readers: PartReaders,
 }
 
 #[derive(Clone)]
@@ -748,6 +791,8 @@ pub struct OriginSource {
     pub path: PathBuf,
     pub mtime_nanos: u128,
     pub manifest: Manifest,
+    /// True if registered by `ShareHost` (Send Files), false for VOIP chat attachments.
+    pub from_share: bool,
 }
 
 /// Shared registry of everything this client can currently upload to peers in
@@ -769,6 +814,7 @@ enum ResolvedSource {
         chunk_size: u64,
         bits: Arc<Mutex<BitSet>>,
         manifest: Manifest,
+        _guard: PartReadGuard,
     },
     Complete {
         path: PathBuf,
@@ -811,8 +857,10 @@ impl SwarmRegistry {
         self.active_parts.lock().unwrap().insert(src.swarm_id.clone(), src);
     }
 
-    pub fn unregister_part(&self, swarm_id: &str) {
-        self.active_parts.lock().unwrap().remove(swarm_id);
+    /// Unregisters an active `.part` source and returns its reader counter so the
+    /// caller can wait for any in-flight `SwarmServer` reads to close their handle.
+    pub fn unregister_part(&self, swarm_id: &str) -> Option<PartReaders> {
+        self.active_parts.lock().unwrap().remove(swarm_id).map(|p| p.readers)
     }
 
     pub fn active_part_ids(&self) -> HashSet<String> {
@@ -822,6 +870,12 @@ impl SwarmRegistry {
     pub fn register_origin(&self, src: OriginSource) {
         save_manifest_disk(self.index.swarm_dir(), &src.manifest);
         self.origins.lock().unwrap().insert(src.swarm_id.clone(), src);
+    }
+
+    /// Drops `ShareHost` origins that are no longer in `live_ids` (or all of them
+    /// when `live_ids` is empty because sharing stopped), preserving VOIP origins.
+    pub fn retain_share_origins(&self, live_ids: &HashSet<String>) {
+        self.origins.lock().unwrap().retain(|sid, o| !o.from_share || live_ids.contains(sid));
     }
 
     pub fn clear_origins(&self) {
@@ -952,20 +1006,8 @@ impl SwarmRegistry {
         }
         let hub_id = self.active_hub.lock().unwrap().clone()?;
 
-        // Active partial download?
-        if let Some(p) = self.active_parts.lock().unwrap().get(swarm_id) {
-            if p.hub_id == hub_id {
-                return Some(ResolvedSource::Partial {
-                    path: p.part_path.clone(),
-                    size: p.size,
-                    chunk_size: p.chunk_size,
-                    bits: p.bits.clone(),
-                    manifest: p.manifest.clone(),
-                });
-            }
-        }
-
-        // Origin share in this hub?
+        // Same priority order as `announcements_for_hub`:
+        // 1. Origin share in this hub (complete file)
         if let Some(o) = self.origins.lock().unwrap().get(swarm_id) {
             if o.hub_id == hub_id {
                 return Some(ResolvedSource::Complete {
@@ -979,7 +1021,7 @@ impl SwarmRegistry {
             }
         }
 
-        // Completed indexed download in this hub?
+        // 2. Completed indexed download in this hub
         if seed_after() {
             let recs = self.index.for_hub(&hub_id);
             if let Some(r) = recs.into_iter().find(|r| r.swarm_id == swarm_id && !r.paused) {
@@ -991,6 +1033,21 @@ impl SwarmRegistry {
                     mtime_nanos: r.mtime_nanos,
                     manifest,
                     indexed_hub: Some(hub_id),
+                });
+            }
+        }
+
+        // 3. Active partial download (acquires reader guard before releasing lock)
+        if let Some(p) = self.active_parts.lock().unwrap().get(swarm_id) {
+            if p.hub_id == hub_id {
+                let guard = PartReadGuard::acquire(&p.readers);
+                return Some(ResolvedSource::Partial {
+                    path: p.part_path.clone(),
+                    size: p.size,
+                    chunk_size: p.chunk_size,
+                    bits: p.bits.clone(),
+                    manifest: p.manifest.clone(),
+                    _guard: guard,
                 });
             }
         }
@@ -1119,7 +1176,11 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                     ResolvedSource::Complete { manifest: Some(m), .. } => Some(m),
                     ResolvedSource::Complete { path, .. } => {
                         let name = path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-                        get_or_build_manifest(&path, &name, &stop).ok().filter(|m| m.swarm_id == req.swarm)
+                        let built = get_or_build_manifest(&path, &name, &stop).ok().filter(|m| m.swarm_id == req.swarm);
+                        if let Some(ref m) = built {
+                            save_manifest_disk(registry.index.swarm_dir(), m);
+                        }
+                        built
                     }
                 };
                 match manifest {
@@ -1138,15 +1199,15 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                     writer.flush()?;
                     continue;
                 };
-                let (path, size, chunk_size, expected_mtime, indexed_hub) = match src {
-                    ResolvedSource::Partial { path, size, chunk_size, bits, .. } => {
+                let (path, size, chunk_size, expected_mtime, indexed_hub, part_guard) = match src {
+                    ResolvedSource::Partial { path, size, chunk_size, bits, _guard, .. } => {
                         let has = bits.lock().unwrap().get(req.idx);
                         if !has {
                             write_json(&mut writer, &json!({ "ok": false, "noChunk": true }))?;
                             writer.flush()?;
                             continue;
                         }
-                        (path, size, chunk_size, None, None)
+                        (path, size, chunk_size, None, None, Some(_guard))
                     }
                     ResolvedSource::Complete { path, size, chunk_size, mtime_nanos, indexed_hub, .. } => {
                         let total_chunks = if size == 0 { 1 } else { size.div_ceil(chunk_size.max(1)) as usize };
@@ -1155,7 +1216,7 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                             writer.flush()?;
                             continue;
                         }
-                        (path, size, chunk_size, Some(mtime_nanos), indexed_hub)
+                        (path, size, chunk_size, Some(mtime_nanos), indexed_hub, None)
                     }
                 };
 
@@ -1217,6 +1278,9 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                     sent += n as u64;
                     registry.note_upload_bytes(&req.swarm, n as u64);
                 }
+                // Close file handle before releasing part_guard so Windows rename can proceed.
+                drop(file);
+                drop(part_guard);
                 registry.note_upload_end(&req.swarm);
                 if aborted || writer.flush().is_err() {
                     break;
@@ -1231,16 +1295,41 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
 // --------------------------------------------------- Manifest client fetchers
 
 /// Fetches and verifies a manifest from a `share::Server` (by `file_id`).
+#[allow(dead_code)]
 pub fn fetch_manifest_from_share(port: u16, file_id: u64) -> Result<(Manifest, String), String> {
+    let cancel = AtomicBool::new(false);
+    let sockets = Mutex::new(Vec::new());
+    fetch_manifest_from_share_cancellable(port, file_id, &cancel, &sockets)
+}
+
+/// Fetches and verifies a manifest from a `share::Server`, registering the socket
+/// in `sockets` so a user cancel interrupts a long initial hash immediately.
+pub fn fetch_manifest_from_share_cancellable(
+    port: u16,
+    file_id: u64,
+    cancel: &AtomicBool,
+    sockets: &Mutex<Vec<TcpStream>>,
+) -> Result<(Manifest, String), String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
     let mut s = TcpStream::connect_timeout(&local(port), CLIENT_CONNECT_TIMEOUT)
         .map_err(|e| format!("Couldn't connect for manifest: {e}"))?;
     s.set_nodelay(true).ok();
     s.set_read_timeout(Some(Duration::from_secs(60))).ok();
     s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)).ok();
+    if let Ok(c) = s.try_clone() {
+        sockets.lock().unwrap().push(c);
+    }
+    if cancel.load(Ordering::Relaxed) {
+        let _ = s.shutdown(Shutdown::Both);
+        return Err("Cancelled.".into());
+    }
     write_json(&mut s, &json!({ "op": "manifest", "id": file_id })).map_err(|e| e.to_string())?;
     s.flush().ok();
     let mut r = BufReader::new(s);
     let line = read_line_bounded(&mut r, MAX_MANIFEST_LINE).map_err(|e| e.to_string())?;
+    sockets.lock().unwrap().clear();
     if line.trim().is_empty() {
         return Err("No manifest reply.".into());
     }
@@ -1334,11 +1423,8 @@ struct SwarmPartInfo {
 }
 
 fn save_swarm_part_info(path: &Path, info: &SwarmPartInfo) {
-    let tmp = path.with_extension("json.tmp");
     if let Ok(bytes) = serde_json::to_vec(info) {
-        if std::fs::write(&tmp, bytes).is_ok() {
-            let _ = std::fs::rename(&tmp, path);
-        }
+        atomic_write(path, &bytes);
     }
 }
 
@@ -1346,6 +1432,7 @@ struct PeerState {
     endpoint: PeerEndpoint,
     bits: Option<BitSet>,
     bits_at: Instant,
+    bits_fetching: bool,
     bps: f64,
     active_workers: usize,
     failures: u32,
@@ -1361,6 +1448,7 @@ impl PeerState {
             endpoint: ep,
             bits,
             bits_at: Instant::now() - BITFIELD_REFRESH,
+            bits_fetching: false,
             // Optimistic starting score so newly discovered peers get tried quickly.
             bps: 8.0 * 1024.0 * 1024.0,
             active_workers: 0,
@@ -1406,6 +1494,7 @@ struct SwarmDlState {
     retrying_workers: usize,
     next_wait: u64,
     last_err: String,
+    retry_started: Option<Instant>,
     last_progress_at: Instant,
     last_save: Instant,
     dirty_info: bool,
@@ -1421,8 +1510,19 @@ impl SwarmDlState {
         self.peers.retain(|k, p| live_keys.contains(k.as_str()) || p.active_workers > 0);
         for ep in eps {
             if let Some(p) = self.peers.get_mut(&ep.key) {
+                let port_changed = p.endpoint.port != ep.port;
                 p.endpoint.port = ep.port;
                 p.endpoint.direct = ep.direct;
+                if port_changed {
+                    p.endpoint.kind = ep.kind.clone();
+                    p.stopped = false;
+                    p.failures = 0;
+                    p.backoff_until = None;
+                    p.bits_fetching = false;
+                    if !ep.complete {
+                        p.bits_at = Instant::now() - BITFIELD_REFRESH;
+                    }
+                }
                 if ep.complete && !p.endpoint.complete {
                     p.endpoint.complete = true;
                     p.bits = Some(BitSet::full(self.n_chunks));
@@ -1556,13 +1656,15 @@ impl SwarmDlState {
         Some((chosen_idx, ep))
     }
 
-    fn peer_needing_bitfield(&self, now: Instant) -> Option<(String, u16)> {
-        for p in self.peers.values() {
+    fn peer_needing_bitfield(&mut self, now: Instant) -> Option<(String, u16)> {
+        for p in self.peers.values_mut() {
             if p.available(now)
+                && !p.bits_fetching
                 && matches!(p.endpoint.kind, PeerKind::SwarmPeer)
                 && !p.endpoint.complete
                 && (p.bits.is_none() || now.duration_since(p.bits_at) >= BITFIELD_REFRESH)
             {
+                p.bits_fetching = true;
                 return Some((p.endpoint.key.clone(), p.endpoint.port));
             }
         }
@@ -1592,18 +1694,32 @@ fn fetch_peer_bitfield(port: u16, swarm_id: &str, n_chunks: usize) -> Result<(bo
     Ok((false, bs))
 }
 
+fn wait_part_readers(readers: &PartReaders) {
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut n = readers.0.lock().unwrap();
+    while *n > 0 {
+        let Some(rem) = deadline.checked_duration_since(Instant::now()) else { break };
+        let (guard, _) = readers.1.wait_timeout(n, rem).unwrap();
+        n = guard;
+    }
+}
+
 fn finalize_file(part_path: &Path, target: &Path) -> Result<(), String> {
     if let Some(parent) = target.parent() {
         std::fs::create_dir_all(parent).map_err(|e| format!("Couldn't create {}: {e}", parent.display()))?;
     }
-    match std::fs::rename(part_path, target) {
-        Ok(()) => Ok(()),
-        Err(_) => {
-            std::fs::copy(part_path, target).map_err(|e| format!("Couldn't finish saving: {e}"))?;
-            let _ = std::fs::remove_file(part_path);
-            Ok(())
+    for attempt in 0..5 {
+        match std::fs::rename(part_path, target) {
+            Ok(()) => return Ok(()),
+            Err(_) if attempt < 4 => std::thread::sleep(Duration::from_millis(40 * (attempt + 1))),
+            Err(_) => {
+                std::fs::copy(part_path, target).map_err(|e| format!("Couldn't finish saving: {e}"))?;
+                let _ = std::fs::remove_file(part_path);
+                return Ok(());
+            }
         }
     }
+    Ok(())
 }
 
 /// Runs a multi-peer, piece-verified swarm download into `<dest>/<rel>`,
@@ -1637,6 +1753,11 @@ pub fn download_swarm(
     }
 
     let base_target = dest_dir.join(rel_path);
+    let local_name = rel_path
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| manifest.name.clone());
     let swarm_dir = registry
         .as_ref()
         .map(|r| r.index().swarm_dir().to_path_buf())
@@ -1663,7 +1784,7 @@ pub fn download_swarm(
                 reg.index().upsert(SeedRecord {
                     swarm_id: swarm_id.clone(),
                     hub_id: hid.to_string(),
-                    name: manifest.name.clone(),
+                    name: local_name.clone(),
                     size: manifest.size,
                     chunk_size: manifest.chunk_size,
                     path: target.clone(),
@@ -1696,16 +1817,18 @@ pub fn download_swarm(
 
     let mut init_bits = BitSet::new(n_chunks);
     let mut keep = false;
-    if let Some(saved) = std::fs::read(&info_path).ok().and_then(|b| serde_json::from_slice::<SwarmPartInfo>(&b).ok()) {
-        if saved.v == SWARM_PROTO
-            && saved.swarm_id == swarm_id
-            && saved.size == total
-            && saved.chunk_size == chunk_size
-            && part_path.exists()
-        {
-            if let Some(b) = BitSet::from_base64(&saved.done_bits, n_chunks) {
-                init_bits = b;
-                keep = true;
+    if crate::share::resume_on() {
+        if let Some(saved) = std::fs::read(&info_path).ok().and_then(|b| serde_json::from_slice::<SwarmPartInfo>(&b).ok()) {
+            if saved.v == SWARM_PROTO
+                && saved.swarm_id == swarm_id
+                && saved.size == total
+                && saved.chunk_size == chunk_size
+                && part_path.exists()
+            {
+                if let Some(b) = BitSet::from_base64(&saved.done_bits, n_chunks) {
+                    init_bits = b;
+                    keep = true;
+                }
             }
         }
     }
@@ -1740,7 +1863,7 @@ pub fn download_swarm(
             reg.index().upsert(SeedRecord {
                 swarm_id: swarm_id.clone(),
                 hub_id: hid.to_string(),
-                name: manifest.name.clone(),
+                name: local_name.clone(),
                 size: total,
                 chunk_size,
                 path: target.clone(),
@@ -1760,12 +1883,13 @@ pub fn download_swarm(
         reg.register_part(ActivePartSource {
             swarm_id: swarm_id.clone(),
             hub_id: hid.to_string(),
-            name: manifest.name.clone(),
+            name: local_name.clone(),
             size: total,
             chunk_size,
             part_path: part_path.clone(),
             bits: bits.clone(),
             manifest: manifest.clone(),
+            readers: Arc::new((Mutex::new(0), Condvar::new())),
         });
     }
 
@@ -1780,6 +1904,7 @@ pub fn download_swarm(
         retrying_workers: 0,
         next_wait: 1,
         last_err: String::new(),
+        retry_started: None,
         last_progress_at: Instant::now(),
         last_save: Instant::now(),
         dirty_info: false,
@@ -1881,19 +2006,26 @@ pub fn download_swarm(
     sockets.lock().unwrap().clear();
 
     if let Some(reg) = &registry {
-        reg.unregister_part(&swarm_id);
+        if let Some(readers) = reg.unregister_part(&swarm_id) {
+            wait_part_readers(&readers);
+        }
     }
 
     let (fatal, all_done, info_opt) = {
         let st = shared.0.lock().unwrap();
         let all_done = st.all_done() && st.fatal.is_none();
-        let info_opt = st.dirty_info.then(|| st.snapshot_info(&swarm_id, &manifest_arc.name));
+        let info_opt = st.dirty_info.then(|| st.snapshot_info(&swarm_id, &local_name));
         (st.fatal.clone(), all_done, info_opt)
     };
 
     if all_done {
         let target = crate::share::unique(&base_target);
         if let Err(e) = finalize_file(&part_path, &target) {
+            if crate::share::resume_on() {
+                if let Some(info) = info_opt {
+                    save_swarm_part_info(&info_path, &info);
+                }
+            }
             return SwarmDownloadOutcome { result: Err(e), cancelled: false, host_stopped: false, swarm_id };
         }
         let _ = std::fs::remove_file(&info_path);
@@ -1902,7 +2034,7 @@ pub fn download_swarm(
             reg.index().upsert(SeedRecord {
                 swarm_id: swarm_id.clone(),
                 hub_id: hid.to_string(),
-                name: manifest_arc.name.clone(),
+                name: local_name,
                 size: total,
                 chunk_size,
                 path: target.clone(),
@@ -1959,8 +2091,13 @@ pub fn download_swarm(
             SwarmDownloadOutcome { result: Err(m), cancelled: false, host_stopped: false, swarm_id }
         }
         None => {
-            if let Some(info) = info_opt {
-                save_swarm_part_info(&info_path, &info);
+            if crate::share::resume_on() {
+                if let Some(info) = info_opt {
+                    save_swarm_part_info(&info_path, &info);
+                }
+            } else {
+                let _ = std::fs::remove_file(&part_path);
+                let _ = std::fs::remove_file(&info_path);
             }
             SwarmDownloadOutcome { result: Err("Download stopped.".into()), cancelled: false, host_stopped: false, swarm_id }
         }
@@ -1970,6 +2107,7 @@ pub fn download_swarm(
 enum SwarmWorkErr {
     Dropped(String),
     NoChunk,
+    AlreadyVerified,
     BadHash,
     PeerStopped(String),
     CancelledByHost(String),
@@ -1989,7 +2127,7 @@ fn run_swarm_worker(
     job_cancel: &Arc<AtomicBool>,
     session_cancel: &Arc<AtomicBool>,
 ) {
-    let mut conns: HashMap<String, BufReader<TcpStream>> = HashMap::new();
+    let mut conns: HashMap<String, (u16, BufReader<TcpStream>)> = HashMap::new();
     let mut file: Option<File> = None;
     let mut io_buf = vec![0u8; STREAM_SLICE];
     let mut chunk_buf: Vec<u8> = Vec::new();
@@ -2028,15 +2166,16 @@ fn run_swarm_worker(
             break;
         }
 
-        // Refresh one peer's bitfield if stale.
+        // Refresh one peer's bitfield if stale (guarded by `bits_fetching` so only one worker fetches).
         let need_bits = {
-            let st = shared.0.lock().unwrap();
+            let mut st = shared.0.lock().unwrap();
             st.peer_needing_bitfield(Instant::now())
         };
         if let Some((pkey, port)) = need_bits {
             let res = fetch_peer_bitfield(port, &manifest.swarm_id, manifest.num_pieces());
             let mut st = shared.0.lock().unwrap();
             if let Some(p) = st.peers.get_mut(&pkey) {
+                p.bits_fetching = false;
                 p.bits_at = Instant::now();
                 match res {
                     Ok((complete, bs)) => {
@@ -2101,18 +2240,30 @@ fn run_swarm_worker(
         let mut pulled = 0u64;
 
         let attempt: Result<Vec<u8>, SwarmWorkErr> = (|| {
-            if !conns.contains_key(&pkey) {
+            // Reconnect if we don't have a cached socket or if the peer's local tunnel port changed.
+            let need_connect = match conns.get(&pkey) {
+                Some((cached_port, _)) => *cached_port != ep.port,
+                None => true,
+            };
+            if need_connect {
+                if let Some((_, old_r)) = conns.remove(&pkey) {
+                    let _ = old_r.get_ref().shutdown(Shutdown::Both);
+                }
                 let s = TcpStream::connect_timeout(&local(ep.port), CLIENT_CONNECT_TIMEOUT)
                     .map_err(|e| SwarmWorkErr::Dropped(format!("Lost peer tunnel: {e}")))?;
                 s.set_nodelay(true).ok();
                 s.set_read_timeout(Some(CLIENT_IO_TIMEOUT)).ok();
                 s.set_write_timeout(Some(CLIENT_IO_TIMEOUT)).ok();
                 if let Ok(c) = s.try_clone() {
-                    sockets.lock().unwrap().push(c);
+                    let mut list = sockets.lock().unwrap();
+                    if list.len() >= 128 {
+                        list.retain(|sock| sock.peer_addr().is_ok());
+                    }
+                    list.push(c);
                 }
-                conns.insert(pkey.clone(), BufReader::with_capacity(STREAM_SLICE, s));
+                conns.insert(pkey.clone(), (ep.port, BufReader::with_capacity(STREAM_SLICE, s)));
             }
-            let r = conns.get_mut(&pkey).unwrap();
+            let (_, r) = conns.get_mut(&pkey).unwrap();
             set_status(true, false, &mut in_active, &mut in_retry);
 
             match &ep.kind {
@@ -2141,6 +2292,9 @@ fn run_swarm_worker(
                     if v["ok"] != true {
                         if v["stopped"] == true {
                             return Err(SwarmWorkErr::PeerStopped(v["error"].as_str().unwrap_or("The sharer stopped sharing.").into()));
+                        }
+                        if v["changed"] == true {
+                            return Err(SwarmWorkErr::PeerStopped(v["error"].as_str().unwrap_or("The file changed on the sharer's PC.").into()));
                         }
                         if v["cancelled"] == true {
                             return Err(SwarmWorkErr::CancelledByHost(v["error"].as_str().unwrap_or("Cancelled by the sharer.").into()));
@@ -2195,9 +2349,10 @@ fn run_swarm_worker(
                     if st.fatal.is_some() {
                         return Err(SwarmWorkErr::OtherFatal);
                     }
-                    // Another endgame racer already verified this chunk!
+                    // Another endgame racer already verified this chunk: abort and close this socket
+                    // (via `AlreadyVerified`) so unread payload bytes cannot desync the keep-alive stream!
                     if st.bits.lock().unwrap().get(idx) {
-                        return Ok(Vec::new());
+                        return Err(SwarmWorkErr::AlreadyVerified);
                     }
                 }
                 let want = io_buf.len().min((len - got) as usize);
@@ -2222,6 +2377,9 @@ fn run_swarm_worker(
                     .map_err(|e| SwarmWorkErr::Dropped(format!("Dropped before trailer: {e}")))?;
                 let tv: Value = serde_json::from_str(&tline).map_err(|_| SwarmWorkErr::Dropped("Bad chunk trailer.".into()))?;
                 if tv["ok"] != true {
+                    if tv["changed"] == true {
+                        return Err(SwarmWorkErr::PeerStopped("The file changed on the sharer's PC.".into()));
+                    }
                     return Err(SwarmWorkErr::Dropped("Sharer reported chunk error.".into()));
                 }
             }
@@ -2314,6 +2472,7 @@ fn run_swarm_worker(
                     if newly_set {
                         st.verified_bytes = st.verified_bytes.saturating_add(len);
                         st.last_progress_at = Instant::now();
+                        st.retry_started = None;
                         st.dirty_info = true;
                     }
                     let done_all = st.all_done();
@@ -2333,7 +2492,7 @@ fn run_swarm_worker(
             }
             Err(err) => {
                 if !matches!(err, SwarmWorkErr::NoChunk) {
-                    if let Some(r) = conns.remove(&pkey) {
+                    if let Some((_, r)) = conns.remove(&pkey) {
                         let _ = r.get_ref().shutdown(Shutdown::Both);
                     }
                 }
@@ -2353,6 +2512,10 @@ fn run_swarm_worker(
                         p.active_workers = p.active_workers.saturating_sub(1);
                     }
                     match err {
+                        SwarmWorkErr::AlreadyVerified => {
+                            // Clean abort after losing an endgame race: socket was closed above,
+                            // and the peer is NOT penalized.
+                        }
                         SwarmWorkErr::CancelledByUs => {
                             if st.fatal.is_none() {
                                 st.fatal = Some(SwarmFatal::CancelledByUs);
@@ -2398,18 +2561,33 @@ fn run_swarm_worker(
                             }
                         }
                         SwarmWorkErr::Dropped(msg) => {
+                            let now = Instant::now();
                             let secs = if let Some(p) = st.peers.get_mut(&pkey) {
                                 p.failures = p.failures.saturating_add(1);
                                 let s = (1u64 << p.failures.min(4)).min(15);
-                                p.backoff_until = Some(Instant::now() + Duration::from_secs(s));
+                                p.backoff_until = Some(now + Duration::from_secs(s));
                                 s
                             } else {
                                 2
                             };
-                            st.last_err = msg;
+                            st.last_err = msg.clone();
                             st.next_wait = secs;
-                            if st.healthy_peer_counts(Instant::now()).0 == 0 {
-                                wait_secs = Some(secs.min(3));
+                            if st.healthy_peer_counts(now).0 == 0 {
+                                let retry_for = crate::share::retry_for_secs();
+                                let started_retry = *st.retry_started.get_or_insert(now);
+                                if !crate::share::resume_on() {
+                                    if st.fatal.is_none() {
+                                        st.fatal = Some(SwarmFatal::Fatal(msg));
+                                    }
+                                    should_break = true;
+                                } else if retry_for > 0 && started_retry.elapsed() >= Duration::from_secs(retry_for) {
+                                    if st.fatal.is_none() {
+                                        st.fatal = Some(SwarmFatal::Fatal(format!("Timed out retrying: {msg}")));
+                                    }
+                                    should_break = true;
+                                } else {
+                                    wait_secs = Some(secs.min(3));
+                                }
                             }
                         }
                     }
@@ -2438,7 +2616,7 @@ fn run_swarm_worker(
         }
     }
 
-    for (_, r) in conns {
+    for (_, (_, r)) in conns {
         let _ = r.get_ref().shutdown(Shutdown::Both);
     }
     set_status(false, false, &mut in_active, &mut in_retry);
@@ -2547,6 +2725,7 @@ mod tests {
             part_path: part_b,
             bits: Arc::new(Mutex::new(bits_b)),
             manifest: manifest.clone(),
+            readers: Arc::new((Mutex::new(0), Condvar::new())),
         });
         let srv_b = SwarmServer::start(reg_b.clone()).unwrap();
 
@@ -2572,6 +2751,7 @@ mod tests {
             part_path: part_c,
             bits: Arc::new(Mutex::new(bits_c)),
             manifest: manifest.clone(),
+            readers: Arc::new((Mutex::new(0), Condvar::new())),
         });
         let srv_c = SwarmServer::start(reg_c.clone()).unwrap();
 
@@ -2641,6 +2821,7 @@ mod tests {
             path: src_file.clone(),
             mtime_nanos: mtime_nanos(&meta),
             manifest: manifest.clone(),
+            from_share: true,
         });
         let srv_clean = SwarmServer::start(reg_clean).unwrap();
 
@@ -2741,6 +2922,85 @@ mod tests {
         assert_eq!(removed, 1);
         assert!(active_part.exists() && active_info.exists());
         assert!(!stale_part.exists() && !stale_info.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn throttle_upload_large_chunk_does_not_deadlock() {
+        let prev = upload_limit_mbs();
+        set_upload_limit_mbs(10);
+        let stop = AtomicBool::new(false);
+        let t0 = Instant::now();
+        // 512 KiB with 10 MiB/s limit should complete well within 250ms, never deadlock.
+        throttle_upload(512 * 1024, &stop);
+        assert!(t0.elapsed() < Duration::from_secs(2));
+        set_upload_limit_mbs(prev);
+    }
+
+    #[test]
+    fn retain_share_origins_and_resolve_priority() {
+        let dir = temp_dir("origins");
+        let swarm_dir = dir.join(".swarm");
+        let hub_id = "cccccccccccccccccccccccccccccccc";
+        let reg = SwarmRegistry::new(SwarmIndex::load(swarm_dir.clone()));
+        reg.set_active_hub(Some(hub_id.into()));
+
+        let f1 = dir.join("share1.bin");
+        let f2 = dir.join("voip1.bin");
+        std::fs::write(&f1, vec![0x11; 64 * 1024]).unwrap();
+        std::fs::write(&f2, vec![0x22; 64 * 1024]).unwrap();
+        let stop = AtomicBool::new(false);
+        let m1 = Manifest::from_file(&f1, "share1.bin", &stop).unwrap();
+        let m2 = Manifest::from_file(&f2, "voip1.bin", &stop).unwrap();
+        let meta1 = std::fs::metadata(&f1).unwrap();
+        let meta2 = std::fs::metadata(&f2).unwrap();
+
+        reg.register_origin(OriginSource {
+            swarm_id: m1.swarm_id.clone(),
+            hub_id: hub_id.into(),
+            name: "share1.bin".into(),
+            size: m1.size,
+            chunk_size: m1.chunk_size,
+            path: f1.clone(),
+            mtime_nanos: mtime_nanos(&meta1),
+            manifest: m1.clone(),
+            from_share: true,
+        });
+        reg.register_origin(OriginSource {
+            swarm_id: m2.swarm_id.clone(),
+            hub_id: hub_id.into(),
+            name: "voip1.bin".into(),
+            size: m2.size,
+            chunk_size: m2.chunk_size,
+            path: f2.clone(),
+            mtime_nanos: mtime_nanos(&meta2),
+            manifest: m2.clone(),
+            from_share: false,
+        });
+
+        // Register an incomplete active_part with the same swarm_id as m1:
+        // resolve() must prefer the complete origin (matching announcements_for_hub).
+        let (part_path, _) = part_paths_swarm(&swarm_dir, &m1.swarm_id);
+        std::fs::write(&part_path, vec![0u8; 64 * 1024]).unwrap();
+        reg.register_part(ActivePartSource {
+            swarm_id: m1.swarm_id.clone(),
+            hub_id: hub_id.into(),
+            name: "share1.bin".into(),
+            size: m1.size,
+            chunk_size: m1.chunk_size,
+            part_path,
+            bits: Arc::new(Mutex::new(BitSet::new(1))),
+            manifest: m1.clone(),
+            readers: Arc::new((Mutex::new(0), Condvar::new())),
+        });
+        assert!(matches!(reg.resolve(&m1.swarm_id), Some(ResolvedSource::Complete { .. })));
+
+        // Clearing ShareHost origins drops m1 (from_share=true) but preserves m2 (from_share=false).
+        reg.unregister_part(&m1.swarm_id);
+        reg.retain_share_origins(&HashSet::new());
+        assert!(reg.resolve(&m1.swarm_id).is_none());
+        assert!(matches!(reg.resolve(&m2.swarm_id), Some(ResolvedSource::Complete { .. })));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
