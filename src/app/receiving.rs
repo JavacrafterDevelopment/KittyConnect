@@ -17,6 +17,8 @@ impl App {
         self.recv.last_auto_retry = None;
         self.recv.completed_ids.clear();
         self.recv.saved.clear();
+        self.recv.from_hub = None;
+        self.recv.host_stopped_logged = false;
         let c = match code::parse(input) {
             Ok(c) if c.kind == Kind::File => c,
             Ok(c) if c.kind == Kind::Port => return self.fail_recv("That's a port code. Paste it in the Port Forward tab.".into()),
@@ -71,12 +73,27 @@ impl App {
         self.recv.refreshing = false;
         self.recv.reconnecting = false;
         self.recv.idle_ping_fails = 0;
+        self.recv.from_hub = None;
+        self.recv.host_stopped_logged = false;
         self.recv.files.clear();
         self.recv.states.clear();
+        self.swarm.recv_swarms.clear();
     }
 
     pub(crate) fn queue(&mut self, ids: &[u64]) {
         let Some(jobs) = &self.recv.jobs else { return };
+        let hub_swarm_id = (self.hub.has_swarm() && crate::swarm::swarm_enabled())
+            .then(|| self.hub.hub_id().to_string())
+            .filter(|s| !s.is_empty());
+        let from_hub = hub_swarm_id.as_deref().is_some_and(|hid| {
+            self.recv.from_hub.as_deref() == Some(hid)
+                || self.hub.file_offer_member_for_addr(&self.recv.addr).is_some()
+        });
+        let known_hub_swarms = if hub_swarm_id.is_some() && !from_hub {
+            self.hub.other_member_swarm_ids()
+        } else {
+            HashSet::new()
+        };
         let mut n = 0;
         for id in ids {
             let busy = self.recv.states.get(id).is_some_and(|s| matches!(s.st, "queued" | "downloading" | "retrying" | "checking"));
@@ -85,7 +102,23 @@ impl App {
             }
             if let Some(file) = self.recv.files.iter().find(|f| f.id == *id).cloned() {
                 let total = file.size;
-                if jobs.enqueue(share::Job { file, dest: self.recv.inbox.clone(), proto_v: self.recv.proto_v }) {
+                let swarm_ctx = if let Some(ref hid) = hub_swarm_id {
+                    let peers: crate::swarm::PeerList = Arc::new(Mutex::new(Vec::new()));
+                    self.swarm.recv_swarms.insert(
+                        *id,
+                        crate::app::swarm_mgr::ActiveRecvSwarm { swarm_id: None, peers: peers.clone() },
+                    );
+                    Some(share::SwarmJobCtx {
+                        hub_id: hid.clone(),
+                        registry: self.swarm.registry.clone(),
+                        peers,
+                        from_hub,
+                        known_hub_swarms: known_hub_swarms.clone(),
+                    })
+                } else {
+                    None
+                };
+                if jobs.enqueue(share::Job { file, dest: self.recv.inbox.clone(), proto_v: self.recv.proto_v, swarm_ctx }) {
                     self.recv.states.insert(
                         *id,
                         FileState {
@@ -94,6 +127,9 @@ impl App {
                             total,
                             speed: Speed::new(0),
                             conns: 0,
+                            peers: 0,
+                            direct_peers: 0,
+                            swarm_id: None,
                             eta: None,
                             path: None,
                             error: String::new(),
@@ -109,6 +145,7 @@ impl App {
     }
 
     pub(crate) fn cancel_recv_file(&mut self, id: u64) {
+        self.swarm.recv_swarms.remove(&id);
         if let Some(jobs) = &self.recv.jobs {
             jobs.cancel_file(id);
         }

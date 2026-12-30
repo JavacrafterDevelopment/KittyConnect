@@ -57,6 +57,21 @@ pub(super) struct GameSession {
     pub(super) info: Value,
 }
 
+/// A swarm file a member is seeding or partially downloading in this hub.
+#[derive(Clone, PartialEq, Eq)]
+pub(super) struct SwarmEntry {
+    pub(super) from: u64,
+    pub(super) code: String,
+    pub(super) id: String,
+    pub(super) name: String,
+    pub(super) size: u64,
+    pub(super) chunk_size: u64,
+    pub(super) have: usize,
+    pub(super) total: usize,
+    pub(super) complete: bool,
+    pub(super) origin: bool,
+}
+
 pub(super) struct State {
     pub(super) meta: Meta,
     pub(super) members: Vec<Member>,
@@ -66,6 +81,7 @@ pub(super) struct State {
     pub(super) gone: Vec<Gone>,
     pub(super) offers: Vec<Offer>,
     pub(super) sessions: Vec<GameSession>,
+    pub(super) swarms: Vec<SwarmEntry>,
 }
 
 impl State {
@@ -121,6 +137,55 @@ impl State {
         json!({ "op": "sessions", "list": list })
     }
 
+    pub(super) fn swarms_msg(&self) -> Value {
+        let mut order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, (String, u64, u64, Vec<Value>)> = HashMap::new();
+        for s in &self.swarms {
+            let (name, path) = self
+                .members
+                .iter()
+                .find(|m| m.id == s.from)
+                .map(|m| (m.name.as_str(), m.path))
+                .unwrap_or(("Someone", "unknown"));
+            let entry = groups.entry(s.id.clone()).or_insert_with(|| {
+                order.push(s.id.clone());
+                (s.name.clone(), s.size, s.chunk_size, Vec::new())
+            });
+            if s.origin && !s.name.is_empty() {
+                entry.0 = s.name.clone();
+            }
+            entry.3.push(json!({
+                "from": s.from,
+                "name": name,
+                "code": s.code,
+                "path": path,
+                "have": s.have,
+                "total": s.total,
+                "complete": s.complete,
+                "origin": s.origin,
+            }));
+        }
+        // Keep active multi-peer swarms and origins first if we ever hit the wire budget.
+        order.sort_by(|a, b| {
+            let ga = groups.get(a).map(|g| g.3.len()).unwrap_or(0);
+            let gb = groups.get(b).map(|g| g.3.len()).unwrap_or(0);
+            gb.cmp(&ga)
+        });
+        let mut list: Vec<Value> = Vec::new();
+        let mut bytes = 32usize; // {"op":"swarms","list":[]}
+        for id in order {
+            let Some((name, size, chunk_size, peers)) = groups.remove(&id) else { continue };
+            let item = json!({ "id": id, "name": name, "size": size, "chunkSize": chunk_size, "peers": peers });
+            let item_len = item.to_string().len() + 1;
+            if bytes + item_len > MAX_SWARMS_LINE_BYTES {
+                break;
+            }
+            bytes += item_len;
+            list.push(item);
+        }
+        json!({ "op": "swarms", "list": list })
+    }
+
     pub(super) fn list(&self) -> Value {
         json!(self
             .members
@@ -149,6 +214,11 @@ impl State {
         self.sessions.retain(|g| g.from != id);
         if self.sessions.len() != had {
             self.broadcast(&self.sessions_msg());
+        }
+        let had = self.swarms.len();
+        self.swarms.retain(|s| s.from != id);
+        if self.swarms.len() != had {
+            self.broadcast(&self.swarms_msg());
         }
         true
     }
@@ -182,6 +252,7 @@ impl HubServer {
             gone: Vec::new(),
             offers: Vec::new(),
             sessions: Vec::new(),
+            swarms: Vec::new(),
         }));
         let stop = Arc::new(AtomicBool::new(false));
         let host_token = crate::peers::secret();
@@ -348,15 +419,16 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
             activity: None,
             app_sent: VecDeque::new(),
         });
-        // "games": this hub passes on game sessions and messages (0.16.0 on).
+        // "games": game sessions/messages (0.16.0+); "swarm": hub torrent tracker (0.22.0+).
         let _ = out_tx.send(json!({
             "op": "welcome", "v": PROTOCOL, "you": id, "hub": st.meta.name, "id": st.meta.id,
-            "expiresIn": st.expires_in(), "host": host, "games": GAMES,
+            "expiresIn": st.expires_in(), "host": host, "games": GAMES, "swarm": SWARM,
         }));
         st.broadcast_members();
         let _ = out_tx.send(st.book_msg());
         let _ = out_tx.send(st.offers_msg());
         let _ = out_tx.send(st.sessions_msg());
+        let _ = out_tx.send(st.swarms_msg());
         id
     };
 
@@ -384,10 +456,14 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     continue;
                 }
                 let (path, rtt) = (path_of(&msg), rtt_of(&msg));
-                if m.path != path || m.rtt != rtt {
+                let path_changed = m.path != path;
+                if path_changed || m.rtt != rtt {
                     m.path = path;
                     m.rtt = rtt;
                     st.broadcast_members();
+                    if path_changed && st.swarms.iter().any(|s| s.from == id) {
+                        st.broadcast(&st.swarms_msg());
+                    }
                 }
             }
             "name" => {
@@ -397,6 +473,9 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     m.name = name.clone();
                     let code = m.code.clone();
                     st.broadcast_members();
+                    if st.swarms.iter().any(|s| s.from == id) {
+                        st.broadcast(&st.swarms_msg());
+                    }
                     // A saved hub's book has their new name, as of now.
                     if let (Some(code), true) = (code, st.meta.expires.is_some()) {
                         let st = &mut *st;
@@ -538,6 +617,49 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     st.broadcast_members();
                 }
             }
+            // Hub swarm tracker: announce or clear our seeded/downloading files.
+            "swarm.announce" | "swarm.clear" => {
+                let mut st = state.lock().unwrap();
+                let before: Vec<SwarmEntry> = st.swarms.iter().filter(|s| s.from == id).cloned().collect();
+                st.swarms.retain(|s| s.from != id);
+                if msg["op"] == "swarm.announce" {
+                    if let Some(("file", code)) = invitation(msg["code"].as_str().unwrap_or_default()) {
+                        let mut seen = std::collections::HashSet::new();
+                        for item in msg["swarms"].as_array().into_iter().flatten().take(MAX_SWARMS_EACH) {
+                            let Some(sid) = item["id"].as_str().filter(|s| crate::swarm::is_swarm_id(s)) else { continue };
+                            if !seen.insert(sid.to_string()) {
+                                continue;
+                            }
+                            let Some(size) = item["size"].as_u64() else { continue };
+                            let Some(chunk_size) = item["chunkSize"].as_u64().filter(|&c| c > 0 && c <= crate::swarm::MAX_CHUNK_LEN) else {
+                                continue;
+                            };
+                            let total = (item["total"].as_u64().unwrap_or(1).max(1) as usize).min(1_000_000);
+                            let have = (item["have"].as_u64().unwrap_or(0) as usize).min(total);
+                            if have == 0 {
+                                continue;
+                            }
+                            let name = clean(item["name"].as_str().unwrap_or(""), 160);
+                            st.swarms.push(SwarmEntry {
+                                from: id,
+                                code: code.clone(),
+                                id: sid.to_string(),
+                                name,
+                                size,
+                                chunk_size,
+                                have,
+                                total,
+                                complete: item["complete"] == true || have >= total,
+                                origin: item["origin"] == true,
+                            });
+                        }
+                    }
+                }
+                let after: Vec<SwarmEntry> = st.swarms.iter().filter(|s| s.from == id).cloned().collect();
+                if before != after {
+                    st.broadcast(&st.swarms_msg());
+                }
+            }
             // Anyone in it can delete a saved hub for everyone in it now.
             "delete" => {
                 let st = state.lock().unwrap();
@@ -562,6 +684,11 @@ pub(super) fn serve_member(stream: TcpStream, state: &Mutex<State>, stop: &Atomi
                     }
                     st.members.retain(|m| m.id != t);
                     st.broadcast_members();
+                    let had = st.swarms.len();
+                    st.swarms.retain(|s| s.from != t);
+                    if st.swarms.len() != had {
+                        st.broadcast(&st.swarms_msg());
+                    }
                 }
             }
             "bye" => break,

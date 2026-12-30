@@ -191,6 +191,7 @@ fn the_app_client_end_to_end() {
                 HubEvent::Rtt(_) => "rtt",
                 HubEvent::Moving { .. } => "moving",
                 HubEvent::AlsoOpen { .. } => "alsoOpen",
+                HubEvent::Swarms(_) => "swarms",
             };
             if name == want {
                 return ev;
@@ -653,4 +654,114 @@ fn room_offers_filters_by_active_hub_and_voip_room_id() {
     assert_eq!(hub.active_hub_id(), Some(hub_id.as_str()));
     assert_eq!(hub.room_offers(&hub_id, &room_id), vec![("Alice".to_string(), VOIP.to_string())]);
     assert!(hub.room_offers(&other_hub, &room_id).is_empty());
+}
+
+#[test]
+fn hub_swarm_tracker_announces_merges_and_cleans_up() {
+    let hub = temporary("Swarm Hub");
+    let mut kit = Raw::join(hub.port, json!({ "op": "hello", "v": PROTOCOL, "peer": 1, "name": "Kit", "host": hub.host_token }));
+    let w = kit.wait("welcome");
+    assert_eq!(w["swarm"].as_u64(), Some(1));
+    assert_eq!(kit.wait("swarms")["list"], json!([]));
+
+    let swarm_id = "a".repeat(64);
+    let addr = hubstore::test_addr(5, true);
+    let kit_code = code::file(41001, &addr);
+    kit.send(json!({
+        "op": "swarm.announce",
+        "code": kit_code,
+        "swarms": [{
+            "id": swarm_id,
+            "name": "patch.zip",
+            "size": 8_000_000,
+            "chunkSize": 1_048_576,
+            "have": 8,
+            "total": 8,
+            "complete": true,
+            "origin": true
+        }]
+    }));
+    let sw = kit.wait("swarms");
+    assert_eq!(sw["list"].as_array().unwrap().len(), 1);
+    assert_eq!(sw["list"][0]["peers"].as_array().unwrap().len(), 1);
+
+    // Jo joins and receives the active swarm immediately, then announces partial chunks.
+    let mut jo = Raw::join(hub.port, hello("Jo", 2));
+    jo.wait("welcome");
+    let initial = jo.wait("swarms");
+    assert_eq!(initial["list"][0]["id"], swarm_id);
+
+    let jo_code = code::file(41002, &hubstore::test_addr(6, true));
+    jo.send(json!({
+        "op": "swarm.announce",
+        "code": jo_code,
+        "swarms": [{
+            "id": swarm_id,
+            "name": "patch.zip",
+            "size": 8_000_000,
+            "chunkSize": 1_048_576,
+            "have": 3,
+            "total": 8,
+            "complete": false,
+            "origin": false
+        }]
+    }));
+    let both = kit.wait("swarms");
+    assert_eq!(both["list"][0]["peers"].as_array().unwrap().len(), 2);
+
+    // Jo disconnects -> Jo's swarm entry is removed automatically.
+    jo.send(json!({ "op": "bye" }));
+    let after = kit.wait("swarms");
+    assert_eq!(after["list"][0]["peers"].as_array().unwrap().len(), 1);
+
+    // Kit clears -> swarm list becomes empty.
+    kit.send(json!({ "op": "swarm.clear" }));
+    assert_eq!(kit.wait("swarms")["list"], json!([]));
+}
+
+#[test]
+fn hub_swarms_msg_stays_under_max_line_cap_and_updates_on_rename() {
+    let hub = temporary("Big Swarm Hub");
+    let mut kit = Raw::join(hub.port, json!({ "op": "hello", "v": PROTOCOL, "peer": 1, "name": "Kit", "host": hub.host_token }));
+    kit.wait("welcome");
+    kit.wait("swarms");
+
+    // 4 members each announce 64 swarms with long filenames — raw uncapped JSON would exceed 64 KiB!
+    let mut peers = Vec::new();
+    for m in 0..4u64 {
+        let mut c = Raw::join(hub.port, hello(&format!("Peer{m}"), 10 + m));
+        c.wait("welcome");
+        let _ = c.wait("swarms");
+        let my_code = code::file(42000 + m as u16, &hubstore::test_addr(20 + m as u8, true));
+        let swarms: Vec<Value> = (0..64)
+            .map(|i| {
+                let sid = format!("{:064x}", (m as u128) * 1000 + i as u128 + 1);
+                json!({
+                    "id": sid,
+                    "name": format!("very-long-archive-filename-{m}-{i}-0123456789abcdef.tar.zst"),
+                    "size": 100_000_000,
+                    "chunkSize": 4_194_304,
+                    "have": 24,
+                    "total": 24,
+                    "complete": true,
+                    "origin": true
+                })
+            })
+            .collect();
+        c.send(json!({ "op": "swarm.announce", "code": my_code, "swarms": swarms }));
+        let sw = kit.wait("swarms");
+        assert!(sw.to_string().len() < MAX_LINE as usize, "swarms line exceeded MAX_LINE");
+        peers.push(c);
+    }
+
+    // Renaming a seeding peer rebroadcasts swarms with the updated peer name.
+    peers[0].send(json!({ "op": "name", "name": "RenamedPeer" }));
+    let sw = kit.wait("swarms");
+    assert!(sw.to_string().len() < MAX_LINE as usize);
+    assert!(sw["list"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .flat_map(|s| s["peers"].as_array().into_iter().flatten())
+        .any(|p| p["name"] == "RenamedPeer"));
 }

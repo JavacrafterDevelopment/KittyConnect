@@ -104,6 +104,13 @@ impl App {
             }
             Role::HubHost | Role::HubJoin => return self.hub.on_tailcat(role, id, ev),
             Role::GameHost | Role::GameJoin => return self.api.on_tailcat(role, id, ev),
+            Role::SwarmHost | Role::SwarmPeer => {
+                let changed = self.swarm.on_tailcat(role, id, ev);
+                if changed {
+                    self.swarm_tick();
+                }
+                return changed;
+            }
             _ => return false,
         }
         true
@@ -230,7 +237,17 @@ impl App {
                 self.fail_recv(if why.is_empty() { e } else { format!("{e} (TailCat: {why})") });
                 (true, None)
             }
-            RecvEvent::Progress { id, done, total, conns } => {
+            RecvEvent::SwarmStarted { id, swarm_id } => {
+                if let Some(rs) = self.swarm.recv_swarms.get_mut(&id) {
+                    rs.swarm_id = Some(swarm_id.clone());
+                }
+                if let Some(s) = self.recv.states.get_mut(&id) {
+                    s.swarm_id = Some(swarm_id);
+                }
+                self.swarm_tick();
+                (true, None)
+            }
+            RecvEvent::Progress { id, done, total, conns, peers, direct_peers } => {
                 if let Some(s) = self.recv.states.get_mut(&id) {
                     let was_dl = s.st == "downloading";
                     if !was_dl {
@@ -242,9 +259,16 @@ impl App {
                     s.done = done;
                     s.total = total;
                     s.conns = conns;
+                    s.peers = peers;
+                    s.direct_peers = direct_peers;
                     s.error.clear();
                     let bps = s.speed.bps;
                     s.eta = calc_eta(done, total, bps);
+                    let up_bps = s
+                        .swarm_id
+                        .as_deref()
+                        .map(|sid| self.swarm.registry.upload_stat(sid).bps as u64)
+                        .unwrap_or(0);
                     if was_dl {
                         let msg = json!({
                             "type": "fileProgress",
@@ -253,7 +277,10 @@ impl App {
                             "done": done,
                             "total": total,
                             "speed": bps as u64,
+                            "upSpeed": up_bps,
                             "conns": conns,
+                            "peers": peers,
+                            "directPeers": direct_peers,
                             "eta": s.eta,
                         });
                         return (false, Some(msg));
@@ -301,12 +328,14 @@ impl App {
                 }
                 (false, None)
             }
-            RecvEvent::Done { id, result, cancelled, host_stopped } => {
+            RecvEvent::Done { id, result, cancelled, host_stopped, swarm_id } => {
+                self.swarm.recv_swarms.remove(&id);
                 let file_info = self.recv.files.iter().find(|f| f.id == id).cloned();
                 let name = file_info.as_ref().map(|f| f.name.clone()).unwrap_or_default();
                 let size = file_info.as_ref().map(|f| f.size).unwrap_or(0);
                 if host_stopped {
                     self.fail_recv("The sharer stopped sharing.".into());
+                    self.swarm_tick();
                     return (true, None);
                 }
                 match result {
@@ -315,7 +344,7 @@ impl App {
                         self.recv.completed_ids.insert(id);
                         // Downloaded again: the newest copy is the one to show.
                         self.recv.saved.retain(|s| s.id != id);
-                        self.recv.saved.insert(0, RecvSaved { id, name: name.clone(), size, path });
+                        self.recv.saved.insert(0, RecvSaved { id, name: name.clone(), size, path, swarm_id });
                         self.recv.saved.truncate(200);
                         self.status = (format!("Downloaded {name}"), "ok");
                     }
@@ -336,6 +365,8 @@ impl App {
                         self.status = (format!("{name}: {e}"), "bad");
                     }
                 }
+                self.swarm.spawn_storage_scan();
+                self.swarm_tick();
                 (true, None)
             }
         }
@@ -417,6 +448,8 @@ impl App {
         // A saved room is listed in its hub by its host only: someone who
         // joined it must never look like another open copy of it.
         self.hub.sync_offers(open, self.voip.saved_room().filter(|_| self.voip.is_hosting()));
+        // Hub torrent/swarm tracker sync & peer tunnels.
+        changed |= self.swarm_tick();
         // The game API: sessions and activity to the hub, and anyone asking too long.
         changed |= self.api_tick();
         changed
@@ -613,8 +646,16 @@ impl App {
                     return false;
                 }
                 if stopped {
-                    self.fail_recv("The sharer stopped sharing.".into());
-                    return true;
+                    if self.swarm.recv_swarms.is_empty() {
+                        self.fail_recv("The sharer stopped sharing.".into());
+                        return true;
+                    }
+                    if !self.recv.host_stopped_logged {
+                        self.recv.host_stopped_logged = true;
+                        self.recv.log.push("Portside: the sharer stopped sharing — continuing from hub peers");
+                        return true;
+                    }
+                    return false;
                 }
                 if name.is_some() {
                     self.recv.host_name = name;

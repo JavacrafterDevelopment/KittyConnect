@@ -782,6 +782,23 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                 let _ = writer.flush();
                 break;
             }
+            "manifest" => {
+                if stopping {
+                    let _ = write_json(&mut writer, &json!({ "ok": false, "stopped": true, "error": "The sharer stopped sharing." }));
+                    break;
+                }
+                let entry = state.lib.lock().unwrap().iter().find(|s| s.id == req.id).cloned();
+                let reply = match entry.and_then(|e| std::fs::metadata(&e.path).ok().map(|m| (e, version(&m)))) {
+                    Some((e, ver)) => match crate::swarm::get_or_build_manifest(&e.path, &e.name, &state.stop) {
+                        Ok(manifest) => json!({ "ok": true, "ver": ver, "manifest": manifest }),
+                        Err(_) => json!({ "ok": false, "error": "Couldn't read that file." }),
+                    },
+                    None => json!({ "ok": false, "error": "That file isn't shared any more." }),
+                };
+                write_json(&mut writer, &reply)?;
+                let _ = writer.flush();
+                break;
+            }
             "chunk" => {
                 if stopping {
                     let _ = write_json(&mut writer, &json!({ "ok": false, "stopped": true, "error": "The sharer stopped sharing." }));
@@ -881,6 +898,7 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                             break;
                         }
                     };
+                    crate::swarm::throttle_upload(n, &state.stop);
                     if writer.write_all(&buf[..n]).is_err() {
                         aborted = true;
                         break;
@@ -1106,11 +1124,18 @@ pub enum RecvEvent {
         result: Result<ListData, String>,
         background: bool,
     },
+    /// Swarm download identified its manifest `swarm_id`: App can now feed hub peers into `peers`.
+    SwarmStarted {
+        id: u64,
+        swarm_id: String,
+    },
     Progress {
         id: u64,
         done: u64,
         total: u64,
         conns: usize,
+        peers: usize,
+        direct_peers: usize,
     },
     /// The connection dropped: trying again in `wait` seconds, from `done`.
     Retrying {
@@ -1131,11 +1156,12 @@ pub enum RecvEvent {
         result: Result<PathBuf, String>,
         cancelled: bool,
         host_stopped: bool,
+        swarm_id: Option<String>,
     },
 }
 
 /// Settings → Downloads: resume after a drop, retry duration (0 = until cancelled),
-/// parallel connections per download (1..=8), and saved inbox folder.
+/// parallel connections per download (1..=8), swarm seeding and upload cap.
 static RESUME: AtomicBool = AtomicBool::new(true);
 static RETRY_FOR: AtomicU64 = AtomicU64::new(0);
 static CONNS: AtomicUsize = AtomicUsize::new(6);
@@ -1143,6 +1169,11 @@ static CONNS: AtomicUsize = AtomicUsize::new(6);
 /// Settings → Downloads: carry on after a drop (room downloads too).
 pub fn resume_on() -> bool {
     RESUME.load(Ordering::Relaxed)
+}
+
+/// Retry window in seconds (0 = retry until cancelled).
+pub fn retry_for_secs() -> u64 {
+    RETRY_FOR.load(Ordering::Relaxed)
 }
 
 pub fn set_resume(on: bool, retry_for_secs: u64) {
@@ -1159,29 +1190,10 @@ pub fn set_conns(n: usize) {
     CONNS.store(n.clamp(1, 8), Ordering::Relaxed);
 }
 
+/// Downloads are always saved inside KittyConnect's fixed `<data_dir>/downloads`
+/// folder so the swarm can reliably track and seed completed files across sessions.
 pub fn saved_inbox() -> PathBuf {
-    if !cfg!(test) {
-        let v = crate::prefs::load("downloads");
-        if let Some(s) = v["inbox"].as_str().filter(|s| !s.is_empty()) {
-            let p = PathBuf::from(s);
-            if p.is_dir() {
-                return p;
-            }
-        }
-    }
     crate::portable::default_inbox()
-}
-
-pub fn save_inbox(dir: &Path) {
-    if cfg!(test) {
-        return;
-    }
-    let mut v = crate::prefs::load("downloads");
-    if !v.is_object() {
-        v = json!({});
-    }
-    v["inbox"] = json!(dir.display().to_string());
-    crate::prefs::save("downloads", v);
 }
 
 /// Settings → Downloads, as saved (settings.json "downloads").
@@ -1193,11 +1205,17 @@ pub fn load_download_prefs() {
     let resume = v["resume"].as_bool().unwrap_or(true);
     let retry_mins = v["retryMins"].as_u64().filter(|m| [0, 1, 5, 15, 60].contains(m)).unwrap_or(0);
     let conns = v["conns"].as_u64().unwrap_or(6) as usize;
+    let swarm = v["swarm"].as_bool().unwrap_or(true);
+    let seed_after = v["seedAfter"].as_bool().unwrap_or(true);
+    let upload_limit = v["uploadLimitMBs"].as_u64().filter(|m| [0, 2, 5, 10, 25, 50].contains(m)).unwrap_or(0);
     set_resume(resume, retry_mins * 60);
     set_conns(conns);
+    crate::swarm::set_swarm_enabled(swarm);
+    crate::swarm::set_seed_after(seed_after);
+    crate::swarm::set_upload_limit_mbs(upload_limit);
 }
 
-/// From the page: {resume, retryMins, conns}; applies at once and is saved.
+/// From the page: {resume, retryMins, conns, swarm, seedAfter, uploadLimitMBs}.
 pub fn set_download_prefs(v: &serde_json::Value) {
     let resume = v["resume"].as_bool().unwrap_or_else(|| RESUME.load(Ordering::Relaxed));
     let mins = v["retryMins"]
@@ -1209,8 +1227,17 @@ pub fn set_download_prefs(v: &serde_json::Value) {
         .map(|n| n as usize)
         .filter(|n| (1..=8).contains(n))
         .unwrap_or_else(conns_setting);
+    let swarm = v["swarm"].as_bool().unwrap_or_else(crate::swarm::swarm_enabled);
+    let seed_after = v["seedAfter"].as_bool().unwrap_or_else(crate::swarm::seed_after);
+    let upload_limit = v["uploadLimitMBs"]
+        .as_u64()
+        .filter(|m| [0, 2, 5, 10, 25, 50].contains(m))
+        .unwrap_or_else(crate::swarm::upload_limit_mbs);
     set_resume(resume, mins * 60);
     set_conns(conns);
+    crate::swarm::set_swarm_enabled(swarm);
+    crate::swarm::set_seed_after(seed_after);
+    crate::swarm::set_upload_limit_mbs(upload_limit);
     let mut cur = crate::prefs::load("downloads");
     if !cur.is_object() {
         cur = json!({});
@@ -1218,16 +1245,34 @@ pub fn set_download_prefs(v: &serde_json::Value) {
     cur["resume"] = json!(resume);
     cur["retryMins"] = json!(mins);
     cur["conns"] = json!(conns);
+    cur["swarm"] = json!(swarm);
+    cur["seedAfter"] = json!(seed_after);
+    cur["uploadLimitMBs"] = json!(upload_limit);
     crate::prefs::save("downloads", cur);
 }
 
-pub fn download_prefs_json() -> serde_json::Value {
+pub fn download_prefs_json_with_stats(stats: &crate::swarm::StorageStats) -> serde_json::Value {
     json!({
         "type": "downloads",
         "resume": RESUME.load(Ordering::Relaxed),
         "retryMins": RETRY_FOR.load(Ordering::Relaxed) / 60,
         "conns": conns_setting(),
+        "swarm": crate::swarm::swarm_enabled(),
+        "seedAfter": crate::swarm::seed_after(),
+        "uploadLimitMBs": crate::swarm::upload_limit_mbs(),
+        "inbox": crate::portable::downloads_dir().display().to_string(),
+        "storage": {
+            "downloadsBytes": stats.downloads_bytes,
+            "downloadsFiles": stats.downloads_files,
+            "partialBytes": stats.partial_bytes,
+            "partialFiles": stats.partial_files,
+        },
     })
+}
+
+pub fn download_prefs_json() -> serde_json::Value {
+    let stats = crate::swarm::storage_stats(&crate::portable::downloads_dir(), &crate::portable::swarm_dir());
+    download_prefs_json_with_stats(&stats)
 }
 
 /// Waits between tries: 1, 2, 5, 10, 15 seconds, then 15.
@@ -1302,10 +1347,24 @@ fn list_once_timeout(port: u16, read_timeout: Duration) -> Result<ListData, Stri
     Ok(ListData { v: r.v.max(1), rev: r.rev, files: r.files })
 }
 
+/// Optional hub swarm context attached to a download job when in a live hub.
+pub struct SwarmJobCtx {
+    pub hub_id: String,
+    pub registry: Arc<crate::swarm::SwarmRegistry>,
+    pub peers: crate::swarm::PeerList,
+    /// True if this File Share came from the active hub (offer/invite).
+    pub from_hub: bool,
+    /// Swarms currently announced by other members in the active hub (so manually
+    /// pasted codes from hub friends still join the hub swarm, while private
+    /// shares from outsiders stay completely private).
+    pub known_hub_swarms: HashSet<String>,
+}
+
 pub struct Job {
     pub file: Remote,
     pub dest: PathBuf,
     pub proto_v: u8,
+    pub swarm_ctx: Option<SwarmJobCtx>,
 }
 
 struct CurrentJob {
@@ -1323,7 +1382,8 @@ struct QueueState {
 }
 
 /// Cancellable FIFO queue for receiving files one at a time (each file uses
-/// multiple parallel TCP connections on protocol v2).
+/// multiple parallel TCP connections on protocol v2, or multi-peer swarm when
+/// inside a hub).
 #[derive(Clone)]
 pub struct DownloadQueue {
     inner: Arc<(Mutex<QueueState>, Condvar)>,
@@ -1379,8 +1439,18 @@ impl DownloadQueue {
             let emit_fn = |e: RecvEvent| {
                 emit(UserEvent::Recv(e));
             };
+            let mut swarm_id_out: Option<String> = None;
             let outcome = if job.proto_v >= 2 {
-                download_v2(port, peer_id, xfer, &job, &job_cancel, &session_cancel, &sockets, &wake, &emit_fn)
+                if let Some(sw_out) = try_download_swarm(port, peer_id, xfer, &job, &job_cancel, &session_cancel, &sockets, &wake, &emit_fn) {
+                    swarm_id_out = Some(sw_out.swarm_id);
+                    DlOutcome {
+                        result: sw_out.result,
+                        cancelled: sw_out.cancelled,
+                        host_stopped: sw_out.host_stopped,
+                    }
+                } else {
+                    download_v2(port, peer_id, xfer, &job, &job_cancel, &session_cancel, &sockets, &wake, &emit_fn)
+                }
             } else {
                 download_v1(port, peer_id, xfer, &job, &job_cancel, &session_cancel, &sockets, &emit_fn)
             };
@@ -1393,6 +1463,7 @@ impl DownloadQueue {
                 result: outcome.result,
                 cancelled: outcome.cancelled,
                 host_stopped: outcome.host_stopped,
+                swarm_id: swarm_id_out,
             }));
         });
         q
@@ -1438,6 +1509,7 @@ impl DownloadQueue {
                 result: Err("Cancelled.".into()),
                 cancelled: true,
                 host_stopped: false,
+                swarm_id: None,
             }));
         }
         active_xfer
@@ -1460,19 +1532,125 @@ impl DownloadQueue {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn try_download_swarm(
+    port: u16,
+    peer_id: u64,
+    xfer: u64,
+    job: &Job,
+    job_cancel: &Arc<AtomicBool>,
+    session_cancel: &Arc<AtomicBool>,
+    sockets: &Arc<Mutex<Vec<TcpStream>>>,
+    wake: &Arc<(Mutex<()>, Condvar)>,
+    emit: &dyn Fn(RecvEvent),
+) -> Option<crate::swarm::SwarmDownloadOutcome> {
+    let ctx = job.swarm_ctx.as_ref()?;
+    if !crate::swarm::swarm_enabled() {
+        return None;
+    }
+    let rel = safe_relative(&job.file.name)?;
+    let (manifest, ver) = match crate::swarm::fetch_manifest_from_share_cancellable(port, job.file.id, job_cancel, sockets) {
+        Ok(pair) => pair,
+        Err(_) => {
+            if job_cancel.load(Ordering::Relaxed) || session_cancel.load(Ordering::Relaxed) {
+                return Some(crate::swarm::SwarmDownloadOutcome {
+                    result: Err("Cancelled.".into()),
+                    cancelled: true,
+                    host_stopped: false,
+                    swarm_id: String::new(),
+                });
+            }
+            return None;
+        }
+    };
+
+    // Privacy guard: if the user manually pasted a File Share code from someone
+    // outside their Hub, do not leak or announce it to the Hub swarm.
+    if !ctx.from_hub && !ctx.known_hub_swarms.contains(&manifest.swarm_id) {
+        return None;
+    }
+
+    // Tell App our manifest swarm_id so it immediately feeds other hub peers into `ctx.peers`.
+    emit(RecvEvent::SwarmStarted { id: job.file.id, swarm_id: manifest.swarm_id.clone() });
+
+    // Seed the peer list with the original sharer as a complete peer.
+    {
+        let mut list = ctx.peers.lock().unwrap();
+        list.retain(|p| p.key != "origin");
+        list.insert(
+            0,
+            crate::swarm::PeerEndpoint {
+                key: "origin".into(),
+                port,
+                direct: true,
+                complete: true,
+                kind: crate::swarm::PeerKind::ShareOrigin {
+                    file_id: job.file.id,
+                    ver,
+                    xfer,
+                    peer_id,
+                },
+            },
+        );
+    }
+
+    let id = job.file.id;
+    let out = crate::swarm::download_swarm(
+        manifest,
+        &job.dest,
+        &rel,
+        Some(&ctx.hub_id),
+        "share",
+        "",
+        Some(ctx.registry.clone()),
+        ctx.peers.clone(),
+        conns_setting(),
+        job_cancel,
+        session_cancel,
+        sockets,
+        wake,
+        &|p| {
+            if p.retrying {
+                emit(RecvEvent::Retrying { id, done: p.done, total: p.total, wait: p.wait, reason: p.reason });
+            } else {
+                emit(RecvEvent::Progress {
+                    id,
+                    done: p.done,
+                    total: p.total,
+                    conns: p.conns,
+                    peers: p.peers,
+                    direct_peers: p.direct_peers,
+                });
+            }
+            if p.need_reconnect {
+                emit(RecvEvent::NeedReconnect);
+            }
+        },
+    );
+
+    if out.result.is_ok() {
+        std::thread::spawn(move || send_ack(port, id, xfer, peer_id));
+    } else if out.cancelled && !session_cancel.load(Ordering::Relaxed) {
+        std::thread::spawn(move || send_cancel(port, id, xfer, peer_id));
+    }
+    Some(out)
+}
+
 struct DlOutcome {
     result: Result<PathBuf, String>,
     cancelled: bool,
     host_stopped: bool,
 }
 
-/// Computes disambiguated `.part` and `.part.json` paths using a hash of the
-/// display name so two files with colliding names can't clobber each other.
+/// Computes disambiguated `.part` and `.part.json` paths inside `<dest>/.swarm/parts/`
+/// so unfinished non-hub downloads stay out of the main downloads folder and are
+/// included in storage stats and "Clear unfinished".
 pub fn part_paths_v2(dest: &Path, rel: &Path, display_name: &str) -> (PathBuf, PathBuf) {
-    let base = dest.join(rel);
-    let name = base.file_name().unwrap_or_default().to_string_lossy().to_string();
+    let parts_dir = dest.join(".swarm").join("parts");
+    let _ = std::fs::create_dir_all(&parts_dir);
+    let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
     let fp = hex(&Sha256::digest(display_name.as_bytes())[..4]);
-    (base.with_file_name(format!("{name}.{fp}.part")), base.with_file_name(format!("{name}.{fp}.part.json")))
+    (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
 }
 
 // --------------------------------------------------------- chunk bitset v2
@@ -1755,7 +1933,7 @@ fn download_v2(
             Condvar::new(),
         ));
 
-        emit(RecvEvent::Progress { id: job.file.id, done: verified_bytes, total, conns: num_workers });
+        emit(RecvEvent::Progress { id: job.file.id, done: verified_bytes, total, conns: num_workers, peers: 1, direct_peers: 0 });
 
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -1816,7 +1994,7 @@ fn download_v2(
             }
             if active_conns > 0 {
                 last_retry_emit = None;
-                emit(RecvEvent::Progress { id: job.file.id, done: done_bytes, total: sz, conns: active_conns });
+                emit(RecvEvent::Progress { id: job.file.id, done: done_bytes, total: sz, conns: active_conns, peers: 1, direct_peers: 0 });
             } else if retrying_workers > 0 {
                 let key = (done_bytes, wait, reason.clone());
                 if last_retry_emit.as_ref() != Some(&key) {
@@ -2646,7 +2824,7 @@ fn fetch_once_v1(
     }
     let mut buf = vec![0u8; STREAM_SLICE];
     let mut last = Instant::now();
-    emit(RecvEvent::Progress { id, done: part.done, total, conns: 1 });
+    emit(RecvEvent::Progress { id, done: part.done, total, conns: 1, peers: 1, direct_peers: 0 });
     loop {
         if part.done >= total {
             return Ok(());
@@ -2666,7 +2844,7 @@ fn fetch_once_v1(
         }
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
-            emit(RecvEvent::Progress { id, done: part.done, total, conns: 1 });
+            emit(RecvEvent::Progress { id, done: part.done, total, conns: 1, peers: 1, direct_peers: 0 });
         }
     }
 }
@@ -2854,7 +3032,7 @@ mod tests {
         set_resume(true, 60);
 
         let inbox = dir.join("inbox");
-        let job = || Job { file: Remote { id: file.id, name: "src.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 1 };
+        let job = || Job { file: Remote { id: file.id, name: "src.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 1, swarm_ctx: None };
         let events = Mutex::new(Vec::new());
         let emit = |e: RecvEvent| {
             let what = match e {
@@ -2931,7 +3109,7 @@ mod tests {
 
         let saw_multi = Arc::new(AtomicBool::new(false));
         let sm = saw_multi.clone();
-        let job = Job { file: Remote { id: file.id, name: "big.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2 };
+        let job = Job { file: Remote { id: file.id, name: "big.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2, swarm_ctx: None };
         let outcome = download_v2(
             server.port,
             42,
@@ -2976,7 +3154,7 @@ mod tests {
 
         let port = flaky_tunnel_n(server.port, 4, 200 * 1024);
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "drop.bin".into(), size: file.size }, dest: inbox, proto_v: 2 };
+        let job = Job { file: Remote { id: file.id, name: "drop.bin".into(), size: file.size }, dest: inbox, proto_v: 2, swarm_ctx: None };
         let outcome = download_v2(
             port,
             7,
@@ -3012,7 +3190,7 @@ mod tests {
         let xfer = new_xfer_id();
         server.cancel_xfer(xfer);
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "c.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2 };
+        let job = Job { file: Remote { id: file.id, name: "c.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2, swarm_ctx: None };
         let outcome = download_v2(
             server.port,
             10,
@@ -3066,7 +3244,7 @@ mod tests {
                 }
             }),
         );
-        q.enqueue(Job { file: Remote { id: file2.id, name: "c.bin".into(), size: file2.size }, dest: inbox, proto_v: 2 });
+        q.enqueue(Job { file: Remote { id: file2.id, name: "c.bin".into(), size: file2.size }, dest: inbox, proto_v: 2, swarm_ctx: None });
         std::thread::sleep(Duration::from_millis(150));
         let _ = q.cancel_file(file2.id);
         let (mu, cv) = &*done_ev;
@@ -3092,7 +3270,7 @@ mod tests {
         let rev_before = rev.load(Ordering::Relaxed);
 
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "twice.bin".into(), size: file.size }, dest: inbox, proto_v: 2 };
+        let job = Job { file: Remote { id: file.id, name: "twice.bin".into(), size: file.size }, dest: inbox, proto_v: 2, swarm_ctx: None };
         let get = || {
             download_v2(
                 server.port,
