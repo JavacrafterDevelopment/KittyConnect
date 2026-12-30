@@ -124,8 +124,8 @@ each thing.
 **File Share**
 - *Send files*: drop files or folders in, press **Start sharing**, then **Copy code**.
   Everyone who connects is listed by name, each with **Direct** or **Relay**.
-  **1-to-1 mode** (on by default) removes each file from the share once a peer
-  finishes verifying and saving it; turn it off to keep sharing with multiple friends.
+  Files stay in the share after someone downloads them, so anyone with the code can
+  get them again. Remove one yourself with its **×**.
   Both sides show a live progress bar with percentage, speed, ETA, stream count,
   and a **Cancel** button.
 - *Receive files*: paste the code, press **Connect**, then download what you want.
@@ -135,8 +135,8 @@ each thing.
   checking every chunk's SHA-256 as it arrives. If the connection drops, downloads keep
   their partial data (`name.<id>.part` + chunk bitmap) and keep retrying automatically
   until either user cancels (or until the optional time limit in Settings → **Downloads**).
-  Finished files leave the downloadable list and move into a **Downloaded** strip with
-  **Show in folder**.
+  Finished files stay in the list, marked **Downloaded**, so you can download them again
+  (as a new copy). The **Downloaded** strip below has **Show in folder**.
 
 **Port Forward** opens on two choices:
 

@@ -1214,7 +1214,6 @@ $('share-add-folder').addEventListener('click', () => post({ cmd: 'share.addFold
 $('share-clear').addEventListener('click', () => post({ cmd: 'share.clear' }));
 $('share-start').addEventListener('click', () => post({ cmd: 'share.start' }));
 $('share-stop').addEventListener('click', () => post({ cmd: 'share.stop' }));
-$('share-one-to-one').addEventListener('change', () => post({ cmd: 'share.oneToOne', on: $('share-one-to-one').checked }));
 $('share-done-clear').addEventListener('click', () => post({ cmd: 'share.clearDone' }));
 $('share-files').addEventListener('click', (e) => {
   const b = e.target.closest('[data-remove]');
@@ -1334,7 +1333,6 @@ function renderShare(s) {
   const busy = s.st === 'starting' || live;
   pill('share-pill', 'share', s.st);
   $('share-card').classList.toggle('live', live);
-  $('share-one-to-one').checked = s.oneToOne !== false;
   setHtml($('share-peers'), live ? peersHtml(s.peers, 'Nobody yet. They show up here when they connect.') : '');
 
   setHtml($('share-files'), s.files.map((f) => `
@@ -1418,17 +1416,17 @@ function renderRecv(r) {
   if (r.st === 'starting') {
     html = '<div class="empty" data-key="re-start">Reaching your friend through TailCat…<br>The first connection can take a few seconds.</div>';
   } else if (r.st === 'live' && !r.files.length) {
-    html = saved.length
-      ? '<div class="empty" data-key="re-all">All files downloaded.</div>'
-      : '<div class="empty" data-key="re-empty">Connected, but nothing is shared yet.<br>Ask your friend to add files, then press Refresh list.</div>';
+    html = '<div class="empty" data-key="re-empty">Connected, but nothing is shared yet.<br>Ask your friend to add files, then press Refresh list.</div>';
   } else {
     html = r.files.map((f) => {
-      let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="Download">${ICON_DL}</button>`, bar = '';
+      let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="${f.got ? 'Download again' : 'Download'}">${ICON_DL}</button>`, bar = '';
+      if (f.got) { meta = `Downloaded · ${size(f.size)}`; cls = 'ok'; }
       if (f.st === 'queued') {
-        meta = 'Waiting…';
+        meta = 'Waiting…'; cls = '';
         btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
       }
       if (f.st === 'downloading') {
+        cls = '';
         meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta);
         btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
         bar = barRowHtml(f.done, f.total, false);
@@ -1440,7 +1438,7 @@ function renderRecv(r) {
         bar = barRowHtml(f.done, f.total, true);
       }
       if (f.st === 'checking') {
-        meta = 'Checking it matches the sharer\'s copy…';
+        meta = 'Checking it matches the sharer\'s copy…'; cls = '';
         btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
       }
       if (f.st === 'error') { meta = f.error; cls = 'bad'; }
@@ -5882,7 +5880,7 @@ if (window.ipc) {
     type: 'state',
     status: { text: 'Sharing is live. Send the code to your friend.', kind: 'ok' },
     share: {
-      st: 'live', error: '', code: `kitty:file:51234:${addr}`, totalSize: 734003200, sent: 1, oneToOne: true,
+      st: 'live', error: '', code: `kitty:file:51234:${addr}`, totalSize: 734003200, sent: 1,
       files: [
         { id: 1, name: 'world-backup.zip', size: 524288000 },
         { id: 2, name: 'Screenshots/2026-11-10 raid.png', size: 3145728 },
@@ -5903,6 +5901,7 @@ if (window.ipc) {
       files: [
         { id: 8, name: 'clips/funny.mp4', size: 94371840, st: 'downloading', done: 40000000, total: 94371840, speed: 5452595, conns: 6, eta: 10, error: '' },
         { id: 9, name: 'notes.txt', size: 2048, st: 'idle', done: 0, total: 2048, conns: 0, eta: null, error: '' },
+        { id: 7, name: 'song.mp3', size: 8388608, st: 'idle', got: true, done: 0, total: 8388608, conns: 0, eta: null, error: '' },
       ],
       saved: [
         { id: 7, name: 'song.mp3', size: 8388608 },

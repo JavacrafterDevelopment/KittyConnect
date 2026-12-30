@@ -254,7 +254,6 @@ struct ShareHost {
     error: String,
     lib: Library,
     rev: Arc<AtomicU64>,
-    one_to_one: Arc<AtomicBool>,
     server: Option<Server>,
     proc: Option<Proc>,
     addr: Option<String>,
@@ -296,6 +295,7 @@ struct Recv {
     reconnecting: bool,
     idle_ping_fails: u8,
     last_auto_retry: Option<Instant>,
+    /// Files already saved this session. They stay listed, to download again.
     completed_ids: HashSet<u64>,
     saved: Vec<RecvSaved>,
     files: Vec<Remote>,
@@ -1370,7 +1370,6 @@ impl App {
                 error: String::new(),
                 lib: Arc::new(Mutex::new(Vec::new())),
                 rev: Arc::new(AtomicU64::new(1)),
-                one_to_one: Arc::new(AtomicBool::new(share::load_one_to_one())),
                 server: None,
                 proc: None,
                 addr: None,
@@ -1603,12 +1602,6 @@ impl App {
                     srv.cancel_all_xfers();
                 }
             }
-            "share.oneToOne" => {
-                let on = msg["on"].as_bool().unwrap_or(true);
-                self.share.one_to_one.store(on, Ordering::Relaxed);
-                share::save_one_to_one(on);
-                self.share.rev.fetch_add(1, Ordering::Relaxed);
-            }
             "share.cancelXfer" => {
                 let xfer = msg["xfer"].as_u64().unwrap_or(0);
                 if let Some(srv) = &self.share.server {
@@ -1644,13 +1637,10 @@ impl App {
                 self.queue(&[id]);
             }
             "recv.getAll" => {
-                let ids: Vec<u64> = self
-                    .recv
-                    .files
-                    .iter()
-                    .filter(|f| !self.recv.completed_ids.contains(&f.id))
-                    .map(|f| f.id)
-                    .collect();
+                // What they don't have yet, or everything again once they have it all.
+                let all: Vec<u64> = self.recv.files.iter().map(|f| f.id).collect();
+                let new: Vec<u64> = all.iter().copied().filter(|id| !self.recv.completed_ids.contains(id)).collect();
+                let ids = if new.is_empty() { all } else { new };
                 self.queue(&ids);
             }
             "recv.cancel" => {
@@ -2133,6 +2123,7 @@ impl App {
                 json!({
                     "id": f.id, "name": f.name, "size": f.size,
                     "st": s.map(|s| s.st).unwrap_or("idle"),
+                    "got": self.recv.completed_ids.contains(&f.id),
                     "done": s.map(|s| s.done).unwrap_or(0),
                     "total": s.map(|s| s.total).unwrap_or(f.size),
                     "speed": s.map(|s| s.speed.bps as u64).unwrap_or(0),
@@ -2190,7 +2181,6 @@ impl App {
                 "code": share_code,
                 "files": files,
                 "totalSize": total,
-                "oneToOne": self.share.one_to_one.load(Ordering::Relaxed),
                 "sending": share_sending,
                 "completed": share_completed,
                 "sent": self.share.sent,
