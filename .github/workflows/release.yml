@@ -15,6 +15,10 @@
 # macOS: one universal app (Apple Silicon and Intel) with universal
 # libportside_net.dylib built from voip-helper/ and bundled inside Frameworks/.
 #
+# A version listed in .github/windows-only-versions skips the Mac build and is
+# released for Windows alone: update-macos.json then isn't touched, so Macs stay
+# on the last version that had one.
+#
 # The release carries KittyConnect-windows-x64.zip and KittyConnect-macos.zip
 # (each the program folder plus a manifest of every file's SHA-256) and a
 # .dmg. update.json and update-macos.json on the `updates` branch are how the
@@ -45,6 +49,7 @@ jobs:
       version: ${{ steps.v.outputs.version }}
       tag: ${{ steps.v.outputs.tag }}
       release: ${{ steps.v.outputs.release }}
+      macos: ${{ steps.v.outputs.macos }}
     steps:
       - uses: actions/checkout@v4
 
@@ -66,7 +71,13 @@ jobs:
             echo "Releasing $tag."
             release=true
           fi
+          macos=true
+          if grep -qxF "$ver" .github/windows-only-versions; then
+            echo "$tag is for Windows only."
+            macos=false
+          fi
           {
+            echo "macos=$macos"
             echo "version=$ver"
             echo "tag=$tag"
             echo "release=$release"
@@ -125,7 +136,7 @@ jobs:
 
   build-macos:
     needs: version
-    if: needs.version.outputs.release == 'true'
+    if: needs.version.outputs.release == 'true' && needs.version.outputs.macos == 'true'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
@@ -181,6 +192,11 @@ jobs:
 
   publish:
     needs: [version, build-windows, build-macos]
+    # Both builds have to work, except that a Windows-only version has no Mac one.
+    if: >-
+      !cancelled() && needs.build-windows.result == 'success' &&
+      (needs.build-macos.result == 'success' ||
+       (needs.build-macos.result == 'skipped' && needs.version.outputs.macos == 'false'))
     runs-on: windows-latest
     timeout-minutes: 15
     steps:
@@ -192,6 +208,7 @@ jobs:
           path: release
 
       - uses: actions/download-artifact@v4
+        if: needs.version.outputs.macos == 'true'
         with:
           name: dist-macos
           path: dist
@@ -203,7 +220,8 @@ jobs:
         run: |
           $tag = '${{ needs.version.outputs.tag }}'
           $pre = if ($tag -match '-') { '--prerelease' } else { $null }
-          $assets = @('release/KittyConnect-windows-x64.zip', 'dist/KittyConnect-macos.zip')
+          $assets = @('release/KittyConnect-windows-x64.zip')
+          if ('${{ needs.version.outputs.macos }}' -eq 'true') { $assets += 'dist/KittyConnect-macos.zip' }
           if (Test-Path 'dist/Portside-macos.dmg') { $assets += 'dist/Portside-macos.dmg' }
           # --target tags this commit when the tag doesn't exist yet (a merge to main).
           gh release create $tag @assets --target '${{ github.sha }}' `
@@ -239,10 +257,14 @@ jobs:
             -UpdateJson updates-branch/update.json -Prerelease:$info.isPrerelease `
             -Notes "$($info.body)" -Published $published
 
-          ./tools/publish-update.ps1 -Entry dist/release-entry-macos.json -Repo $repo -Tag $tag `
-            -UpdateJson updates-branch/update-macos.json -Prerelease:$info.isPrerelease `
-            -Notes "$($info.body)" -Published $published
+          $files = @('update.json')
+          if ('${{ needs.version.outputs.macos }}' -eq 'true') {
+            ./tools/publish-update.ps1 -Entry dist/release-entry-macos.json -Repo $repo -Tag $tag `
+              -UpdateJson updates-branch/update-macos.json -Prerelease:$info.isPrerelease `
+              -Notes "$($info.body)" -Published $published
+            $files += 'update-macos.json'
+          }
 
-          git -C updates-branch add update.json update-macos.json
-          git -C updates-branch commit -m "update.json and update-macos.json for $tag"
+          git -C updates-branch add @files
+          git -C updates-branch commit -m "$($files -join ' and ') for $tag"
           git -C updates-branch push origin HEAD:refs/heads/updates

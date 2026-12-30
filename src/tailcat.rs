@@ -27,6 +27,7 @@ use std::sync::{Mutex, OnceLock};
 use serde_json::json;
 use tao::event_loop::EventLoopProxy;
 
+use crate::code::Proto;
 use crate::portable::data_dir;
 use crate::UserEvent;
 
@@ -499,6 +500,21 @@ fn parse_mapping(spec: &str) -> Result<(u16, u16), String> {
     Ok((local, remote))
 }
 
+/// A port or mapping may end in "/udp" or "/both" (Port Forward); without
+/// either, the role says what it carries. Returns the rest, TCP and UDP.
+fn split_proto(role: Role, udp_flag: bool, spec: &str) -> Result<(&str, bool, bool), String> {
+    if let Some((rest, name)) = spec.split_once('/') {
+        let p = Proto::parse(name).ok_or_else(|| format!("Invalid port: {spec}"))?;
+        return Ok((rest, p.tcp(), p.udp()));
+    }
+    Ok(match role {
+        _ if udp_flag => (spec, false, true),
+        Role::VoipMediaHost | Role::VoipMediaJoin => (spec, false, true),
+        Role::GameHost | Role::GameJoin => (spec, true, true),
+        _ => (spec, true, false),
+    })
+}
+
 fn parse_request(role: Role, args: &[String]) -> Result<StartRequest, String> {
     let mut it = args.iter();
     let Some(op) = it.next().map(String::as_str) else {
@@ -524,14 +540,13 @@ fn parse_request(role: Role, args: &[String]) -> Result<StartRequest, String> {
                     // Forward and Mounts serve "25565,47474" (the ports
                     // and the beacon's).
                     for spec in arg.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                        let port = parse_port(spec)?;
-                        if udp_flag || matches!(role, Role::VoipMediaHost) {
-                            udp_ports.push(port);
-                        } else if matches!(role, Role::GameHost) {
+                        let (port, tcp, udp) = split_proto(role, udp_flag, spec)?;
+                        let port = parse_port(port)?;
+                        if tcp {
                             tcp_ports.push(port);
+                        }
+                        if udp {
                             udp_ports.push(port);
-                        } else {
-                            tcp_ports.push(port);
                         }
                     }
                 }
@@ -578,14 +593,13 @@ fn parse_request(role: Role, args: &[String]) -> Result<StartRequest, String> {
             let mut tcp = Vec::new();
             let mut udp = Vec::new();
             for spec in &positionals[1..] {
-                let map = parse_mapping(spec)?;
-                if udp_flag || matches!(role, Role::VoipMediaJoin) {
-                    udp.push(map);
-                } else if matches!(role, Role::GameJoin) {
+                let (map, is_tcp, is_udp) = split_proto(role, udp_flag, spec)?;
+                let map = parse_mapping(map)?;
+                if is_tcp {
                     tcp.push(map);
+                }
+                if is_udp {
                     udp.push(map);
-                } else {
-                    tcp.push(map);
                 }
             }
             if tcp.is_empty() && udp.is_empty() {
@@ -1006,7 +1020,7 @@ pub fn ping_port(port: u16, request: &str, timeout: std::time::Duration) -> Resu
     }
     let v = serde_json::from_str::<serde_json::Value>(line.trim()).unwrap_or_default();
     let name = v["name"].as_str().map(crate::peers::clean_name).filter(|n| !n.is_empty());
-    let ports = v["ports"].as_str().and_then(crate::peers::PortCheck::parse);
+    let ports = v["ports"].as_str().and_then(|s| crate::peers::PortCheck::parse(s, v["proto"].as_str().and_then(Proto::parse)));
     let rev = v["rev"].as_u64();
     let stopped = v["stopped"] == true;
     Ok(Pong { rtt: t0.elapsed(), name, retry: v["retry"] == true, ports, rev, stopped })
@@ -1202,6 +1216,15 @@ mod tests {
         for bad in ["25565,x", "25565,0", "25565,70000", ","] {
             assert!(parse_request(Role::PortHost, &v(&["serve", "--key=new", bad])).is_err(), "{bad}");
         }
+
+        // Port Forward says per port what it carries; its beacon stays TCP.
+        let udp = parse_request(Role::PortHost, &v(&["serve", "--key=new", "7777/udp,47474"])).unwrap();
+        assert_eq!((udp.tcp_ports, udp.udp_ports), (vec![47474], vec![7777]));
+        let both = parse_request(Role::PortHost, &v(&["serve", "--key=new", "7777/both,47474"])).unwrap();
+        assert_eq!((both.tcp_ports, both.udp_ports), (vec![7777, 47474], vec![7777]));
+        let fwd = parse_request(Role::PortJoin, &v(&["forward", HYBRID_08, "7000:7777/udp", "7001:7778/both", "5000:47474"])).unwrap();
+        assert_eq!((fwd.tcp, fwd.udp), (vec![(7001, 7778), (5000, 47474)], vec![(7000, 7777), (7001, 7778)]));
+        assert!(parse_request(Role::PortHost, &v(&["serve", "--key=new", "7777/x"])).is_err());
 
         // Game sessions expose both TCP and UDP on the same port
         let game_srv = parse_request(Role::GameHost, &v(&["serve", "--key=new", "7777"])).unwrap();

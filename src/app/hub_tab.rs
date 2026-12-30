@@ -33,7 +33,7 @@ impl App {
                 ),
                 // An invite goes only to the people picked, inside the hub's
                 // tunnel, so it carries the port numbers: they join with one press.
-                _ => ("port", ports_title(&h.ports), format!("kitty:port:{}:{addr}", join_ports(&h.ports, ","))),
+                _ => ("port", ports_title(&h.ports, h.proto), code::port(&h.ports, h.proto, addr)),
             };
             out.push(Invitable { what: format!("host:{}", h.key), kind, title, code });
         }
@@ -58,16 +58,16 @@ impl App {
                 ("files", "")
             }
             "mount" => {
-                self.start_port_join(&a.code, "", &[], false, JoinFrom::Mount);
+                self.start_port_join(&a.code, "", &[], None, false, JoinFrom::Mount);
                 self.mount_join_error = std::mem::take(&mut self.join_error);
                 ("mounts", "")
             }
             "game" => {
-                self.start_port_join(&a.code, "", &[], false, JoinFrom::Game);
+                self.start_port_join(&a.code, "", &[], None, false, JoinFrom::Game);
                 ("ports", "games")
             }
             _ => {
-                self.start_port_join(&a.code, "", &[], false, JoinFrom::Manual);
+                self.start_port_join(&a.code, "", &[], None, false, JoinFrom::Manual);
                 ("ports", "manual")
             }
         }
@@ -157,7 +157,7 @@ impl App {
             let (section, title) = match (&h.game, &h.mount) {
                 (Some(g), _) => ("Game servers", format!("{} · port {}", game_name(g), h.ports[0])),
                 (_, Some(m)) => ("Mounts", m.dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
-                _ => ("Port Forward", ports_title(&h.ports)),
+                _ => ("Port Forward", ports_title(&h.ports, h.proto)),
             };
             let people: Vec<Value> = h.peers.json().as_array().cloned().unwrap_or_default().iter().map(|p| person(p, None)).collect();
             rows.push(json!({
@@ -170,7 +170,7 @@ impl App {
             let (section, title) = match (&j.game, &j.mount) {
                 (Some(g), _) => ("Game servers", game_name(g).to_string()),
                 (_, Some(m)) => ("Mounts", m.info.as_ref().map(|i| i.title.clone()).unwrap_or_else(|| "Shared folder".into())),
-                _ => ("Port Forward", ports_title(&remotes)),
+                _ => ("Port Forward", ports_title(&remotes, j.proto)),
             };
             rows.push(json!({
                 "id": format!("join:{}", j.key), "section": section, "title": title, "role": "Joined",

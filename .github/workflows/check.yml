@@ -1,7 +1,8 @@
 # Builds and tests both versions on every push to main or a work branch (and
 # on pull requests), so a broken build shows up before a release tag. Both apps
 # are kept as downloads (KittyConnect-windows-test, KittyConnect-macos-test)
-# for trying them out.
+# for trying them out. A version listed in .github/windows-only-versions skips
+# the Mac one.
 
 name: Check
 
@@ -18,6 +19,23 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Whether this version is built for Macs too.
+  plan:
+    runs-on: ubuntu-latest
+    if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'claude/')
+    timeout-minutes: 5
+    outputs:
+      macos: ${{ steps.v.outputs.macos }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - id: v
+        run: |
+          ver="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n 1)"
+          if grep -qxF "$ver" .github/windows-only-versions; then macos=false; else macos=true; fi
+          echo "$ver: macos=$macos"
+          echo "macos=$macos" >> "$GITHUB_OUTPUT"
+
   windows:
     runs-on: windows-latest
     # A pull request from a claude/** branch is already checked by its push run.
@@ -64,9 +82,11 @@ jobs:
           path: dist/KittyConnect
 
   macos:
+    needs: plan
     runs-on: macos-latest
-    # A pull request from a claude/** branch is already checked by its push run.
-    if: github.event_name != 'pull_request' || !startsWith(github.head_ref, 'claude/')
+    # `plan` is skipped for a pull request from a claude/** branch, which is
+    # already checked by its push run.
+    if: needs.plan.outputs.macos == 'true'
     timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4

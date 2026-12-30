@@ -55,7 +55,7 @@ use wry::{DragDropEvent, WebContext, WebView, WebViewBuilder};
 #[cfg(windows)]
 use wry::{Theme as WryTheme, WebViewBuilderExtWindows, WebViewExtWindows};
 
-use code::Kind;
+use code::{Kind, Proto};
 use peers::{Heard, PortCheck, Peers, Report};
 use portable::data_dir;
 use share::{Library, RecvEvent, Remote, Server, ShareEvent};
@@ -105,7 +105,7 @@ pub enum UserEvent {
     /// "Ask for network permission again" finished (how many programs), or didn't.
     Firewall(Result<usize, String>),
     /// Whether something is listening on each port checked (see `App::probe`).
-    Probed(Vec<(u16, bool)>),
+    Probed(Vec<((u16, Proto), bool)>),
     /// Our own drive for a Swap Folder we made (in memory) came up, or didn't.
     SwapMounted(Result<mount::Mounted, String>),
     /// A joined mount, by key: what the host said about it.
@@ -320,6 +320,8 @@ struct PortHost {
     warn: String,
     proc: Option<Proc>,
     ports: Vec<u16>,
+    /// What the ports carry.
+    proto: Proto,
     addr: Option<String>,
     link: Link,
     /// Everyone who joined this one, with how each is connected.
@@ -407,6 +409,8 @@ struct PortJoin {
     error: String,
     proc: Option<Proc>,
     maps: Vec<(u16, u16)>,
+    /// What the ports carry.
+    proto: Proto,
     lan: bool,
     started: Instant,
     beacon: Option<u16>,
@@ -430,7 +434,7 @@ struct PortJoin {
     /// A joined mount (Mounts tab).
     mount: Option<MountJoin>,
     /// "Share on my network": the picked ports on every address of this PC.
-    relays: Vec<loopback::LanRelay>,
+    relays: Vec<loopback::Shared>,
     log: Log,
 }
 
@@ -463,9 +467,10 @@ fn game_name(id: &str) -> &str {
     }
 }
 
-/// "Port 25565" or "Ports 25565, 8080".
-fn ports_title(ports: &[u16]) -> String {
-    format!("Port{} {}", if ports.len() == 1 { "" } else { "s" }, join_ports(ports, ", "))
+/// "Port 25565", "Ports 25565, 8080" or "Port 7777 (UDP)".
+fn ports_title(ports: &[u16], proto: Proto) -> String {
+    let what = if proto == Proto::Tcp { String::new() } else { format!(" ({})", proto.label()) };
+    format!("Port{} {}{what}", if ports.len() == 1 { "" } else { "s" }, join_ports(ports, ", "))
 }
 
 fn join_ports(ports: &[u16], sep: &str) -> String {
@@ -513,8 +518,24 @@ impl PortJoin {
                     self.wrong_ports();
                     return Checked::WrongPorts;
                 }
+                Some(PortCheck::OtherProto(open)) => {
+                    let list = ports_title(&self.remotes(), Proto::Tcp);
+                    self.stop_join(format!(
+                        "{list} on this code {} open for {}, not {}. Pick {} above and connect again.",
+                        if self.maps.len() == 1 { "is" } else { "are" },
+                        open.label(),
+                        self.proto.label(),
+                        open.label(),
+                    ));
+                    return Checked::WrongPorts;
+                }
+                // An older host only carries TCP: UDP would go nowhere.
+                Some(PortCheck::OpenOld) | None if self.proto.udp() && !self.ports_checked => {
+                    self.stop_join("Your friend's Portside is an older version that can't open UDP ports. Ask them to update it and send a new code.".into());
+                    return Checked::WrongPorts;
+                }
                 // Open, or an older host that can't check (it never says).
-                Some(PortCheck::Open) | None => self.ports_checked = true,
+                Some(PortCheck::Open(_) | PortCheck::OpenOld) | None => self.ports_checked = true,
                 // Asked too often just now: the next check asks again.
                 Some(PortCheck::Busy) => {}
             }
@@ -537,15 +558,23 @@ impl PortJoin {
     /// on this PC listens for it.
     fn wrong_ports(&mut self) {
         let list: Vec<String> = self.maps.iter().map(|(_, r)| r.to_string()).collect();
-        self.proc = None;
-        self.relays.clear();
-        self.st = St::Error;
-        self.error = if list.len() == 1 {
+        self.stop_join(if list.len() == 1 {
             format!("Port {} isn't open on this code. Check the port number with your friend.", list[0])
         } else {
             format!("Not every one of ports {} is open on this code. Check the numbers with your friend.", list.join(", "))
-        };
-        self.log.push("Portside: the host said this code didn't open that port; stopped");
+        });
+    }
+
+    fn stop_join(&mut self, why: String) {
+        self.proc = None;
+        self.relays.clear();
+        self.st = St::Error;
+        self.log.push(&format!("Portside: stopped. {why}"));
+        self.error = why;
+    }
+
+    fn remotes(&self) -> Vec<u16> {
+        self.maps.iter().map(|(_, r)| *r).collect()
     }
 
     /// Joining, and nothing has answered for a while.
@@ -564,8 +593,8 @@ impl PortJoin {
 
     fn report(&self) -> Report<'_> {
         // The port numbers go along until the host has said they're open.
-        let ports = if self.ports_checked { Vec::new() } else { self.maps.iter().map(|(_, r)| *r).collect() };
-        Report { peer: self.peer, addr: &self.addr, path: self.link.path(), rtt: self.link.rtt_ms, ports }
+        let ports = if self.ports_checked { Vec::new() } else { self.remotes() };
+        Report { peer: self.peer, addr: &self.addr, path: self.link.path(), rtt: self.link.rtt_ms, ports, proto: self.proto }
     }
 }
 
@@ -596,7 +625,7 @@ struct App {
     /// Whether a server is listening on each port we opened, as last checked.
     /// Checked off the UI thread: on Windows a refused connection to this PC
     /// takes about a second, which froze the window when done here.
-    listening: HashMap<u16, bool>,
+    listening: HashMap<(u16, Proto), bool>,
     probing: bool,
     probe_at: Instant,
     /// Mounts tab: the folder chosen to share next, and the forms' errors.
@@ -1333,9 +1362,32 @@ pub(crate) fn free_port() -> Result<u16, String> {
         .map_err(|e| format!("Couldn't find a free local port: {e}"))
 }
 
-fn port_free(port: u16, lan: bool) -> bool {
+/// A local port nothing uses, for what it will carry.
+pub(crate) fn free_port_for(proto: Proto) -> Result<u16, String> {
+    let mut port = free_port()?;
+    for _ in 0..50 {
+        if !proto.udp() || !udp_in_use(port) {
+            break;
+        }
+        port = free_port()?;
+    }
+    Ok(port)
+}
+
+fn port_free(port: u16, lan: bool, proto: Proto) -> bool {
     let ip = if lan { Ipv4Addr::UNSPECIFIED } else { Ipv4Addr::LOCALHOST };
-    TcpListener::bind((ip, port)).is_ok()
+    (!proto.tcp() || TcpListener::bind((ip, port)).is_ok()) && (!proto.udp() || !udp_in_use(port))
+}
+
+/// Whether a program on this PC has UDP port `port`. UDP has no connection to
+/// try, so this asks for the port itself for an instant, on each address a
+/// game may have it on: Windows lets 127.0.0.1 be taken beside a program on
+/// every address, so that one alone wouldn't tell.
+fn udp_in_use(port: u16) -> bool {
+    use std::net::{IpAddr, Ipv6Addr, UdpSocket};
+    [IpAddr::from(Ipv4Addr::LOCALHOST), Ipv4Addr::UNSPECIFIED.into(), Ipv6Addr::UNSPECIFIED.into()]
+        .into_iter()
+        .any(|ip| UdpSocket::bind((ip, port)).is_err_and(|e| e.kind() == std::io::ErrorKind::AddrInUse))
 }
 
 fn something_listening(port: u16) -> bool {
@@ -1463,7 +1515,7 @@ impl App {
             return None;
         }
         let proc = self.recv.proc.take()?;
-        let report = Report { peer: self.recv.peer, addr: &self.recv.addr, path: "unknown", rtt: None, ports: Vec::new() }.bye();
+        let report = Report { peer: self.recv.peer, addr: &self.recv.addr, path: "unknown", rtt: None, ports: Vec::new(), proto: Proto::Tcp }.bye();
         let port = self.recv.port;
         Some(std::thread::spawn(move || {
             tailcat::say_bye(port, &report);
@@ -1684,14 +1736,14 @@ impl App {
             "recv.clearSaved" => self.recv.saved.clear(),
 
             // ------------------------------------------------------ ports
-            "port.host" => self.start_port_host(&s("ports"), None),
+            "port.host" => self.start_port_host(&s("ports"), Proto::parse(&s("proto")).unwrap_or_default(), None),
             "game.host" => {
                 let game = s("game");
                 if code::is_game_id(&game) {
-                    self.start_port_host(&s("port"), Some(game));
+                    self.start_port_host(&s("port"), Proto::Tcp, Some(game));
                 }
             }
-            "game.join" => self.start_port_join(&s("code"), "", &[], false, JoinFrom::Game),
+            "game.join" => self.start_port_join(&s("code"), "", &[], None, false, JoinFrom::Game),
             "port.hostStop" => {
                 let key = msg["key"].as_u64().unwrap_or(0);
                 if let Some(h) = self.hosts.iter().find(|h| h.key == key) {
@@ -1710,7 +1762,8 @@ impl App {
                     .as_array()
                     .map(|a| a.iter().map(|v| v.as_u64().unwrap_or(0) as u16).collect())
                     .unwrap_or_default();
-                self.start_port_join(&s("code"), &s("ports"), &locals, msg["lan"].as_bool().unwrap_or(false), JoinFrom::Manual);
+                let lan = msg["lan"].as_bool().unwrap_or(false);
+                self.start_port_join(&s("code"), &s("ports"), &locals, Proto::parse(&s("proto")), lan, JoinFrom::Manual);
             }
             "port.joinStop" => {
                 let key = msg["key"].as_u64().unwrap_or(0);
@@ -1730,7 +1783,7 @@ impl App {
             }
             "mount.host" => self.start_mount_host(msg["write"].as_bool().unwrap_or(false)),
             "mount.join" => {
-                self.start_port_join(&s("code"), "", &[], false, JoinFrom::Mount);
+                self.start_port_join(&s("code"), "", &[], None, false, JoinFrom::Mount);
                 self.mount_join_error = std::mem::take(&mut self.join_error);
             }
             "mount.map" => self.mount_map(msg["key"].as_u64().unwrap_or(0)),
@@ -2221,6 +2274,7 @@ impl App {
                 "error": h.error,
                 "warn": h.warn,
                 "ports": h.ports,
+                "proto": h.proto.name(),
                 "code": match (&h.game, &h.mount, &h.addr) {
                     (Some(g), _, Some(a)) => Some(code::game(g, h.ports[0], a)),
                     (_, Some(_), Some(a)) => Some(code::mount(h.ports[0], a)),
@@ -2242,6 +2296,7 @@ impl App {
                 "st": if j.unreachable() { "unreachable" } else { j.st.name() },
                 "error": j.error,
                 "lan": j.lan,
+                "proto": j.proto.name(),
                 "maps": j.maps.iter().map(|(l, r)| json!({ "local": l, "remote": r })).collect::<Vec<_>>(),
                 "link": j.link.json(),
                 "hostName": j.host_name,
@@ -2380,6 +2435,7 @@ mod tests {
             error: String::new(),
             proc: Some(Proc::stand_in()),
             maps: vec![(12345, 12345)],
+            proto: Proto::Tcp,
             lan: false,
             started: now.checked_sub(since).unwrap_or(now),
             beacon,
@@ -2412,7 +2468,7 @@ mod tests {
         assert!(!j.promote() && !j.unreachable());
         assert_eq!(j.st, St::Starting);
         assert_eq!(j.checked(Err("no answer".into()), None), Checked::Nothing);
-        assert_eq!(j.checked(PONG, Some(PortCheck::Open)), Checked::Connected);
+        assert_eq!(j.checked(PONG, Some(PortCheck::Open(Proto::Tcp))), Checked::Connected);
         assert_eq!(j.st, St::Live);
         // The check passed: later checks don't send the ports again.
         assert!(j.report().ports.is_empty());
@@ -2434,7 +2490,7 @@ mod tests {
         let mut j = joining(Duration::from_secs(5), Some(40000));
         j.maps = vec![(25566, 25566)];
         // Shared on the network too.
-        j.relays.push(loopback::lan_relay_anywhere(free_port().unwrap()).0);
+        j.relays.push(loopback::Shared::Tcp(loopback::lan_relay_anywhere(free_port().unwrap()).0));
         j.link.observe("2026/11/12 01:02:03 magicsock: disco: node [a] d:1 now using 10.0.0.5:41641 mtu=1360");
         assert_eq!(j.checked(PONG, Some(PortCheck::Wrong)), Checked::WrongPorts);
         assert_eq!(j.st, St::Error);
@@ -2447,7 +2503,42 @@ mod tests {
         let mut j = joining(Duration::from_secs(5), Some(40000));
         assert_eq!(j.checked(PONG, Some(PortCheck::Busy)), Checked::Nothing);
         assert_eq!(j.st, St::Starting);
-        assert_eq!(j.checked(PONG, Some(PortCheck::Open)), Checked::Connected);
+        assert_eq!(j.checked(PONG, Some(PortCheck::Open(Proto::Tcp))), Checked::Connected);
+    }
+
+    /// Right port, wrong kind: it says what to pick, and an older host (which
+    /// would drop UDP without a word) is never shown as connected for UDP.
+    #[test]
+    fn a_udp_join_needs_the_port_open_for_udp() {
+        let udp = || PortJoin { proto: Proto::Udp, ..joining(Duration::from_secs(5), Some(40000)) };
+        let mut j = udp();
+        assert_eq!(j.report().proto, Proto::Udp);
+        assert_eq!(j.checked(PONG, Some(PortCheck::Open(Proto::Both))), Checked::Connected);
+        // Later answers say nothing about ports: still connected.
+        assert_eq!(j.checked(PONG, None), Checked::Nothing);
+        assert_eq!(j.st, St::Live);
+
+        let mut j = udp();
+        assert_eq!(j.checked(PONG, Some(PortCheck::OtherProto(Proto::Tcp))), Checked::WrongPorts);
+        assert!(j.proc.is_none() && j.error.contains("open for TCP, not UDP"), "{}", j.error);
+        for old in [Some(PortCheck::OpenOld), None] {
+            let mut j = udp();
+            assert_eq!(j.checked(PONG, old), Checked::WrongPorts);
+            assert!(j.proc.is_none() && j.error.contains("older version"), "{}", j.error);
+        }
+        let mut j = joining(Duration::from_secs(5), Some(40000));
+        assert_eq!(j.checked(PONG, Some(PortCheck::OpenOld)), Checked::Connected);
+    }
+
+    #[test]
+    fn udp_ports_in_use_are_seen_on_any_address() {
+        for ip in [Ipv4Addr::LOCALHOST, Ipv4Addr::UNSPECIFIED] {
+            let s = std::net::UdpSocket::bind((ip, 0)).unwrap();
+            let port = s.local_addr().unwrap().port();
+            assert!(udp_in_use(port), "{ip}");
+            assert!(!port_free(port, false, Proto::Udp) && !port_free(port, true, Proto::Both));
+        }
+        assert!(!udp_in_use(free_port_for(Proto::Both).unwrap()));
     }
 
     /// Nothing answers for 30 seconds: it says so, and keeps trying.
@@ -2459,7 +2550,7 @@ mod tests {
         assert_eq!(j.checked(Err("no answer".into()), None), Checked::Nothing);
         assert!(j.unreachable());
         // They come online after all.
-        assert_eq!(j.checked(PONG, Some(PortCheck::Open)), Checked::Connected);
+        assert_eq!(j.checked(PONG, Some(PortCheck::Open(Proto::Tcp))), Checked::Connected);
         assert!(!j.unreachable());
     }
 

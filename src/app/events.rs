@@ -53,7 +53,7 @@ impl App {
                                 lan::serve(&addr, &h.ports, &format!("{who}'s Minecraft server"));
                             }
                             // Joiners can now ask whether the port they typed is one of these.
-                            peers::serve(&addr, &h.ports);
+                            peers::serve(&addr, &h.ports, h.proto);
                             h.addr = Some(addr);
                             h.st = St::Live;
                             self.status = ("Port is open. Send the code and port number to your friend.".into(), "ok");
@@ -382,6 +382,7 @@ impl App {
                 path: self.recv.link.path(),
                 rtt: self.recv.link.rtt_ms,
                 ports: Vec::new(),
+                proto: Proto::Tcp,
             };
             self.spawn_ping(PingTarget::Recv(self.recv.port), self.recv.port, r.ping());
         }
@@ -459,7 +460,7 @@ impl App {
                     "Minecraft opened your world on port {}, not {port}. Open to LAN again with Port Number set to {port}, or stop this and host on {}.",
                     w.port, w.port
                 ))
-            } else if self.listening.get(&port) == Some(&true) {
+            } else if self.listening.get(&(port, Proto::Tcp)) == Some(&true) {
                 (format!("A server is running on port {port}. Friends who join see it under LAN in Multiplayer."), String::new())
             } else {
                 (String::new(), format!(
@@ -516,18 +517,19 @@ impl App {
     /// Checks in the background whether a server is listening on the ports of
     /// open hosts that need to know: a manual port until its server is up, and
     /// a Minecraft host (which says whether a server is running) all along.
+    /// A port open for both needs something on either (most games use only one).
     /// Every 2 seconds, and never more than one check at a time.
     pub(crate) fn probe(&mut self, now: Instant) {
         if self.probing || now < self.probe_at {
             return;
         }
-        let mut ports: Vec<u16> = self
+        let mut ports: Vec<(u16, Proto)> = self
             .hosts
             .iter()
             .filter(|h| h.proc.is_some() && (h.game.is_some() || !h.probed || !h.warn.is_empty()))
-            .flat_map(|h| h.ports.iter().copied())
+            .flat_map(|h| h.ports.iter().map(|p| (*p, h.proto)))
             .collect();
-        ports.sort_unstable();
+        ports.sort_unstable_by_key(|(p, proto)| (*p, proto.name()));
         ports.dedup();
         if ports.is_empty() {
             return;
@@ -535,12 +537,15 @@ impl App {
         self.probing = true;
         let proxy = self.proxy.clone();
         std::thread::spawn(move || {
-            let found = ports.into_iter().map(|p| (p, something_listening(p))).collect();
+            let found = ports
+                .into_iter()
+                .map(|(p, proto)| ((p, proto), proto.tcp() && something_listening(p) || proto.udp() && udp_in_use(p)))
+                .collect();
             let _ = proxy.send_event(UserEvent::Probed(found));
         });
     }
 
-    pub(crate) fn on_probed(&mut self, found: Vec<(u16, bool)>) -> bool {
+    pub(crate) fn on_probed(&mut self, found: Vec<((u16, Proto), bool)>) -> bool {
         self.probing = false;
         self.probe_at = Instant::now() + Duration::from_secs(2);
         self.listening.extend(found);
@@ -550,10 +555,10 @@ impl App {
             let idle: Vec<String> = h
                 .ports
                 .iter()
-                .filter(|p| self.listening.get(p) == Some(&false))
+                .filter(|p| self.listening.get(&(**p, h.proto)) == Some(&false))
                 .map(|p| p.to_string())
                 .collect();
-            if !h.ports.iter().all(|p| self.listening.contains_key(p)) {
+            if !h.ports.iter().all(|p| self.listening.contains_key(&(*p, h.proto))) {
                 continue;
             }
             let warn = if idle.is_empty() {

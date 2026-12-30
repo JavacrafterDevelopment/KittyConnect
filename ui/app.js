@@ -1476,7 +1476,7 @@ function renderRecv(r) {
 
 /* ------------------------------------------------------------------ ports */
 
-$('host-start').addEventListener('click', () => { pfFrom = 'manual'; post({ cmd: 'port.host', ports: $('host-ports').value }); });
+$('host-start').addEventListener('click', () => { pfFrom = 'manual'; post({ cmd: 'port.host', ports: $('host-ports').value, proto: pickedProto.host }); });
 $('host-ports').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('host-start').click(); });
 document.querySelectorAll('[data-preset]').forEach((b) => {
   b.addEventListener('click', () => {
@@ -1484,6 +1484,9 @@ document.querySelectorAll('[data-preset]').forEach((b) => {
     if (input.disabled) return;
     const list = input.value.split(/[\s,;]+/).filter(Boolean);
     if (!list.includes(b.dataset.preset)) list.push(b.dataset.preset);
+    // Each game's own kind; next to ports of another kind, Both covers them all.
+    const want = b.dataset.presetProto || 'tcp';
+    setProto('host', list.length === 1 || pickedProto.host === want ? want : 'both');
     input.value = list.join(', ');
   });
 });
@@ -1521,24 +1524,42 @@ function sessHead(title, kind, st, stopAttr, link = '') {
     </div>`;
 }
 
-function portList(ports) {
-  return `Port${ports.length === 1 ? '' : 's'} <b>${ports.join(', ')}</b>`;
+const PROTO = { tcp: 'TCP', udp: 'UDP', both: 'TCP + UDP' };
+
+function portList(ports, proto) {
+  return `Port${ports.length === 1 ? '' : 's'} <b>${ports.join(', ')}</b> <span class="tag-sm">${PROTO[proto] || PROTO.tcp}</span>`;
+}
+
+/* The TCP / UDP / Both buttons of the two manual forms. */
+const pickedProto = { host: 'tcp', join: 'tcp' };
+function setProto(form, proto) {
+  pickedProto[form] = proto;
+  document.querySelectorAll(`#${form}-proto .seg-btn`).forEach((b) => {
+    b.classList.toggle('on', b.dataset.proto === proto);
+    b.setAttribute('aria-checked', String(b.dataset.proto === proto));
+  });
+}
+for (const form of ['host', 'join']) {
+  $(`${form}-proto`).addEventListener('click', (e) => {
+    const b = e.target.closest('[data-proto]');
+    if (b) setProto(form, b.dataset.proto);
+  });
 }
 
 /* One open port (manual) or game server, with its code, who's connected, and
    for Minecraft what friends see. */
 function hostCard(h) {
   const g = h.game ? gameInfo(h.game) : null;
-  const title = g ? `${esc(g.name)} · port <b>${h.ports[0]}</b>` : portList(h.ports);
+  const title = g ? `${esc(g.name)} · port <b>${h.ports[0]}</b>` : portList(h.ports, h.proto);
   // A manual port's code can carry its port numbers, so they fill in when
   // your friend joins (the checkbox, remembered on this PC).
   const withPorts = !g && inclPorts && h.code;
-  const code = withPorts ? `kitty:port:${h.ports.join(',')}:${h.code}` : h.code;
+  const code = withPorts ? `kitty:port${h.proto === 'udp' || h.proto === 'both' ? `.${h.proto}` : ''}:${h.ports.join(',')}:${h.code}` : h.code;
   const hint = g
     ? 'Send this code to your friends. They paste it in Port Forward → Game servers → Join.'
     : withPorts
-      ? 'Send this code to your friend. The port numbers are in it.'
-      : `Send this code and port ${h.ports.join(', ')} to your friend.`;
+      ? `Send this code to your friend. The port numbers${h.proto === 'udp' || h.proto === 'both' ? ` and ${PROTO[h.proto]}` : ''} are in it.`
+      : `Send this code and port ${h.ports.join(', ')} to your friend.${h.proto === 'udp' || h.proto === 'both' ? ` They pick ${h.proto === 'udp' ? 'UDP' : 'Both'} when they join.` : ''}`;
   return `
     <div class="sess${h.st === 'live' ? ' live' : ''}">
       ${sessHead(title, 'host', h.st, `data-stop-host="${h.key}"`)}
@@ -1589,10 +1610,12 @@ function renderHosts(hosts, error) {
 }
 
 /* Join: each port typed gets a row where the local port can be changed (if
-   that number is busy here). An older kitty:port code fills the ports in. */
+   that number is busy here). A kitty:port code fills the ports in, and picks
+   TCP, UDP or Both. */
 $('join-code').addEventListener('input', () => {
-  const m = /kitty:port:([\d,]+):/.exec($('join-code').value);
-  if (m && !$('join-ports').value.trim()) $('join-ports').value = m[1].split(',').join(', ');
+  const m = /kitty:port(?:\.(udp|both))?:([\d,]+):/.exec($('join-code').value);
+  if (m && !$('join-ports').value.trim()) $('join-ports').value = m[2].split(',').join(', ');
+  if (m) setProto('join', m[1] || 'tcp');
   renderMaps();
 });
 $('join-ports').addEventListener('input', renderMaps);
@@ -1623,7 +1646,7 @@ function renderMaps() {
 $('join-start').addEventListener('click', () => {
   const locals = [...document.querySelectorAll('#join-maps input')].map((i) => Number(i.value) || 0);
   pfFrom = 'manual';
-  post({ cmd: 'port.join', code: $('join-code').value, ports: joinPorts().join(','), locals, lan: $('join-lan').checked });
+  post({ cmd: 'port.join', code: $('join-code').value, ports: joinPorts().join(','), locals, proto: pickedProto.join, lan: $('join-lan').checked });
 });
 function sessClick(e) {
   const t = e.target;
@@ -1662,7 +1685,7 @@ $('host-list').addEventListener('change', (e) => {
    whether the host's world is showing under LAN. */
 function joinCard(j) {
   const g = j.game ? gameInfo(j.game) : null;
-  const title = g ? `${esc(g.name)}` : portList(j.maps.map((m) => m.remote));
+  const title = g ? `${esc(g.name)}` : portList(j.maps.map((m) => m.remote), j.proto);
   const host = j.hostName ? esc(j.hostName) : 'your friend';
   let body = '';
   if (j.st === 'live') {
@@ -1716,7 +1739,7 @@ function renderJoins(joins, error) {
 
 /* ----------------------------------------------------------- game servers */
 
-/* One-click games. TCP only, since that's what TailCat carries. Minecraft also
+/* One-click games, all on TCP. Minecraft also
    gets its LAN discovery carried through the tunnel (`lan` in the app). */
 const GAMES = [
   { id: 'minecraft', name: 'Minecraft: Java Edition', short: 'MC', port: 25565, h: 110, lan: true,
@@ -6005,7 +6028,7 @@ if (window.ipc) {
       { key: 9, st: 'live', error: '', warn: '', ports: [25565], game: 'minecraft', code: `kitty:game.minecraft:25565:${addr.slice(0, 60)}`,
         lanNote: 'Friends who join see \u201cSam - Survival Island\u201d under LAN in Multiplayer.', log: [],
         peers: [{ id: '7', name: 'Alex Rivera', path: 'direct', rtt: 22, checkedAgo: 3 }, { id: '8', name: 'Jo', path: 'relay', rtt: 95, checkedAgo: 9 }] },
-      { key: 3, st: 'live', error: '', warn: '', ports: [8080], code: addr.slice(0, 70), peers: [], log: [`# 🐈 Server listening with new address: ${addr.slice(0, 70)}`] },
+      { key: 3, st: 'live', error: '', warn: '', ports: [7777], proto: 'udp', code: addr.slice(0, 70), peers: [], log: [`# 🐈 Server listening with new address: ${addr.slice(0, 70)}`] },
       { key: 2, st: 'live', error: '', warn: 'Nothing is running on port 25565 on this PC yet. Start your server; your friend can connect once it\'s up.', ports: [25565], code: addr, log: [],
         peers: [
           { id: '1', name: 'Alex Rivera', path: 'direct', rtt: 24, checkedAgo: 4 },
@@ -6036,7 +6059,7 @@ if (window.ipc) {
         maps: [{ local: 25565, remote: 25565 }], link: { path: 'direct', rtt: 18, checkedAgo: 5 }, log: [] },
       { key: 5, st: 'live', error: '', lan: false, hostName: 'Kit', game: 'terraria', worlds: [],
         maps: [{ local: 7777, remote: 7777 }], link: { path: 'relay', rtt: 70, checkedAgo: 5 }, log: [] },
-      { key: 4, st: 'live', error: '', lan: false, hostName: 'Sam', maps: [{ local: 7777, remote: 7777 }], link: { path: 'relay', rtt: 91, checkedAgo: 40 }, log: [] },
+      { key: 4, st: 'live', error: '', lan: false, hostName: 'Sam', proto: 'udp', maps: [{ local: 7777, remote: 7777 }], link: { path: 'relay', rtt: 91, checkedAgo: 40 }, log: [] },
       { key: 7, st: 'unreachable', error: '', lan: false, hostName: null, maps: [{ local: 12345, remote: 12345 }], link: { path: 'unknown' }, log: ['# forwarding 127.0.0.1:12345 -> remote localhost:12345'] },
     ],
   };
