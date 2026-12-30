@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.7",
-      "published": "2026-12-30T04:00:30Z",
-      "notes": "## What's Changed\n* v0.21.7: tabs and buttons work again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/32\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.6...v0.21.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.7",
+      "version": "0.21.8",
+      "published": "2026-12-30T05:08:46Z",
+      "notes": "## What's Changed\n* Shared files stay listed after a download (0.21.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/33\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.7...v0.21.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.7/KittyConnect-macos.zip",
-        "size": 18665370,
-        "sha256": "7ece6cb00173ce08df6939222a404d1d4a35611aeee7bb34700be5e9751ff36a"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.8/KittyConnect-macos.zip",
+        "size": 18663822,
+        "sha256": "105ba66ca32ef0ad43228248e3b5830d0960b7405c00847cc456b6191e625104"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "6c5004a168013a3dbbb07d84b8c899aba3458ad967e034e2a534e421d8c972a4"
+          "sha256": "ba798e6fa43afd206df8a661038036f54542f798a469bbfc5310efe0dd69ee3f"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "4caf4543a45a54eac91014263d2297309d6a5ba0420a3bd7c63b18c9c52a9b69"
+          "sha256": "52b187fa5818d20389a71081155602f7a12d08607f611761a872516370b5b9de"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 12037584,
-          "sha256": "b5ad410847f32455bfc1a95199613247f391b7106cace134709f848d509b7fdc"
+          "sha256": "0bccdec2744ffbe704137f783bbab7debb2bf93fa45d25b77789a01665f9953e"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "2f71cfb368cc99318a9ed1fea3016177ef2ee4bb21b30a9eb5c692b5d7df4bf7"
+          "sha256": "40e8077f74e367eae0bb8f6378b40d6225746323f5c3726173f957ef34110eff"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.21.7",
-      "published": "2026-12-30T04:00:30Z",
-      "notes": "## What's Changed\n* v0.21.7: tabs and buttons work again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/32\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.6...v0.21.7",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.7",
+      "version": "0.21.8",
+      "published": "2026-12-30T05:08:46Z",
+      "notes": "## What's Changed\n* Shared files stay listed after a download (0.21.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/33\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.7...v0.21.8",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.8",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.7/KittyConnect-macos.zip",
-        "size": 18665370,
-        "sha256": "7ece6cb00173ce08df6939222a404d1d4a35611aeee7bb34700be5e9751ff36a"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.8/KittyConnect-macos.zip",
+        "size": 18663822,
+        "sha256": "105ba66ca32ef0ad43228248e3b5830d0960b7405c00847cc456b6191e625104"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "6c5004a168013a3dbbb07d84b8c899aba3458ad967e034e2a534e421d8c972a4"
+          "sha256": "ba798e6fa43afd206df8a661038036f54542f798a469bbfc5310efe0dd69ee3f"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "4caf4543a45a54eac91014263d2297309d6a5ba0420a3bd7c63b18c9c52a9b69"
+          "sha256": "52b187fa5818d20389a71081155602f7a12d08607f611761a872516370b5b9de"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 12037584,
-          "sha256": "b5ad410847f32455bfc1a95199613247f391b7106cace134709f848d509b7fdc"
+          "sha256": "0bccdec2744ffbe704137f783bbab7debb2bf93fa45d25b77789a01665f9953e"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "2f71cfb368cc99318a9ed1fea3016177ef2ee4bb21b30a9eb5c692b5d7df4bf7"
+          "sha256": "40e8077f74e367eae0bb8f6378b40d6225746323f5c3726173f957ef34110eff"
         },
         {
           "path": "Start KittyConnect.command",
