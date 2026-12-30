@@ -269,6 +269,14 @@
                 <button class="btn small ghost" id="share-clear">Clear</button>
               </div>
 
+              <label class="share-mode" for="share-one-to-one">
+                <span class="set-text">
+                  <span class="set-title">1-to-1 mode</span>
+                  <span class="set-desc">Each file leaves the share once a friend has it. Turn it off to share with several friends.</span>
+                </span>
+                <input type="checkbox" id="share-one-to-one" class="switch" checked>
+              </label>
+
               <div class="codebox" id="share-codebox">
                 <span class="code-label">Your share code</span>
                 <code class="code" id="share-code"></code>
@@ -280,6 +288,15 @@
               </div>
 
               <div class="activity" id="share-activity"></div>
+              <div class="saved-strip hide" id="share-done-wrap">
+                <div class="saved-head">
+                  <span class="field-label">Downloaded</span>
+                  <span class="meta" id="share-done-count"></span>
+                  <span class="grow"></span>
+                  <button class="btn small ghost" id="share-done-clear">Clear</button>
+                </div>
+                <div class="filelist saved-list on" id="share-done"></div>
+              </div>
               <div id="share-peers"></div>
               <p class="err" id="share-error"></p>
 
@@ -327,6 +344,15 @@
                 <span class="meta" id="recv-summary"></span>
                 <span class="grow"></span>
                 <button class="btn small primary" id="recv-all">Download all</button>
+              </div>
+              <div class="saved-strip hide" id="recv-saved-wrap">
+                <div class="saved-head">
+                  <span class="field-label">Downloaded</span>
+                  <span class="meta" id="recv-saved-count"></span>
+                  <span class="grow"></span>
+                  <button class="btn small ghost" id="recv-saved-clear">Clear</button>
+                </div>
+                <div class="filelist saved-list on" id="recv-saved"></div>
               </div>
               <div class="logbox" data-log="recv"></div>
             </div>
