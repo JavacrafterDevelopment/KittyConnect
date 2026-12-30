@@ -49,8 +49,8 @@ pub(crate) struct SwarmMgr {
     pub(crate) recv_swarms: HashMap<u64, ActiveRecvSwarm>,
     pub(crate) voip_swarms: HashMap<u32, ActiveVoipSwarm>,
     pub(crate) voip_gen: u64,
-    pub(crate) share_hashes: HashMap<PathBuf, (u64, u128, String)>,
-    pub(crate) hashing: HashSet<PathBuf>,
+    pub(crate) share_hashes: HashMap<(PathBuf, Option<String>), (u64, u128, String)>,
+    pub(crate) hashing: HashSet<(PathBuf, Option<String>)>,
     pub(crate) last_hub_id: Option<String>,
     pub(crate) storage_stats: Arc<Mutex<swarm::StorageStats>>,
     storage_scanning: Arc<AtomicBool>,
@@ -276,47 +276,67 @@ impl App {
             return;
         }
         let files = self.share.lib.lock().unwrap().clone();
-        let live_paths: HashSet<PathBuf> = files.iter().map(|f| f.path.clone()).collect();
-        self.swarm.share_hashes.retain(|p, _| live_paths.contains(p));
+        let live_keys: HashSet<(PathBuf, Option<String>)> =
+            files.iter().map(|f| (f.path.clone(), f.zip_entry.clone())).collect();
+        self.swarm.share_hashes.retain(|k, _| live_keys.contains(k));
         let mut live_ids: HashSet<String> = HashSet::new();
         for f in files {
             let Ok(meta) = std::fs::metadata(&f.path) else { continue };
-            let sz = meta.len();
+            let sz = if f.zip_entry.is_some() { f.size } else { meta.len() };
             let mt = swarm::mtime_nanos(&meta);
-            if let Some((csz, cmt, sid)) = self.swarm.share_hashes.get(&f.path) {
+            let key = (f.path.clone(), f.zip_entry.clone());
+            if let Some((csz, cmt, sid)) = self.swarm.share_hashes.get(&key) {
                 if *csz == sz && *cmt == mt {
                     live_ids.insert(sid.clone());
                     continue;
                 }
             }
-            if !self.swarm.hashing.insert(f.path.clone()) {
+            if !self.swarm.hashing.insert(key) {
                 continue;
             }
             let path = f.path.clone();
+            let zip_entry = f.zip_entry.clone();
             let name = f.name.clone();
             let hid = hub_id.to_string();
             let proxy = self.proxy.clone();
             std::thread::spawn(move || {
                 let stop = AtomicBool::new(false);
-                let res = swarm::get_or_build_manifest(&path, &name, &stop).ok().map(|m| (m, sz, mt));
-                let _ = proxy.send_event(UserEvent::SwarmOriginHashed { hub_id: hid, path, result: res });
+                let built = match &zip_entry {
+                    Some(zentry) => pack::manifest_from_zip_entry(&path, zentry, &name, &stop),
+                    None => swarm::get_or_build_manifest(&path, &name, &stop),
+                };
+                let res = built.ok().map(|m| (m, sz, mt));
+                let _ = proxy.send_event(UserEvent::SwarmOriginHashed { hub_id: hid, path, zip_entry, result: res });
             });
         }
         // Drop ShareHost origins that were removed from Send Files, keeping VOIP origins intact.
         self.swarm.registry.retain_share_origins(&live_ids);
     }
 
-    pub(crate) fn on_swarm_origin_hashed(&mut self, hub_id: String, path: PathBuf, result: Option<(Manifest, u64, u128)>) -> bool {
-        self.swarm.hashing.remove(&path);
+    pub(crate) fn on_swarm_origin_hashed(
+        &mut self,
+        hub_id: String,
+        path: PathBuf,
+        zip_entry: Option<String>,
+        result: Option<(Manifest, u64, u128)>,
+    ) -> bool {
+        let key = (path.clone(), zip_entry.clone());
+        self.swarm.hashing.remove(&key);
         let Some((manifest, size, mtime_nanos)) = result else { return false };
         if self.hub.hub_id() != hub_id || self.share.st != St::Live {
             return false;
         }
-        let still_shared = self.share.lib.lock().unwrap().iter().any(|f| f.path == path);
+        let still_shared = self
+            .share
+            .lib
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|f| f.path == path && f.zip_entry == zip_entry);
         if !still_shared {
             return false;
         }
-        self.swarm.share_hashes.insert(path.clone(), (size, mtime_nanos, manifest.swarm_id.clone()));
+        self.swarm.share_hashes.insert(key, (size, mtime_nanos, manifest.swarm_id.clone()));
         self.swarm.registry.register_origin(OriginSource {
             swarm_id: manifest.swarm_id.clone(),
             hub_id,
@@ -324,6 +344,7 @@ impl App {
             size,
             chunk_size: manifest.chunk_size,
             path,
+            zip_entry,
             mtime_nanos,
             manifest,
             from_share: true,

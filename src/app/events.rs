@@ -214,12 +214,14 @@ impl App {
                     self.recv.link.next_ping = Some(Instant::now());
                 }
                 let files = data.files;
+                let packs = data.packs;
                 let keep_ids: std::collections::HashSet<u64> = files.iter().map(|f| f.id).collect();
                 self.recv.states.retain(|id, st| {
                     keep_ids.contains(id) || matches!(st.st, "queued" | "downloading" | "retrying" | "checking")
                 });
                 let n = files.len();
                 self.recv.files = files;
+                self.on_recv_packs_list(packs);
                 if !background {
                     self.set_status(format!("Connected. {n} file{} shared with you.", plural(n)), "ok");
                 }
@@ -338,6 +340,7 @@ impl App {
                     self.swarm_tick();
                     return (true, None);
                 }
+                let ok_done = result.is_ok() && !cancelled;
                 match result {
                     Ok(path) => {
                         self.recv.states.remove(&id);
@@ -365,6 +368,7 @@ impl App {
                         self.status = (format!("{name}: {e}"), "bad");
                     }
                 }
+                self.on_pack_file_done(id, ok_done);
                 self.swarm.spawn_storage_scan();
                 self.swarm_tick();
                 (true, None)

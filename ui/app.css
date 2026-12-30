@@ -3288,3 +3288,169 @@ select.input { padding: 7px 9px; }
 .kb-row.recording .rc-keys { border-color: var(--blue); background: var(--blue-wash); }
 #vs-test.on { background: var(--red, #d33); color: #fff; }
 .ptt-live #voip-me-avatar { box-shadow: 0 0 0 2px var(--green, #3cc47c); }
+
+/* ------------------------------------------- version.kittyconnect packs */
+.lib-note code, .pack-guide code {
+  font-family: var(--mono);
+  font-size: 11.5px;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: var(--paper-deep);
+  border: 1px solid var(--rule);
+  color: var(--ink);
+}
+
+.pack-guide {
+  background: var(--card);
+  border: 1px solid var(--rule-strong);
+  border-radius: 12px;
+  overflow: hidden;
+  box-shadow: var(--shadow-soft);
+}
+.pack-guide-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 9px 14px;
+  background: transparent;
+  border: 0;
+  color: var(--ink);
+  font: inherit;
+  font-size: 12.5px;
+  cursor: pointer;
+  text-align: left;
+}
+.pack-guide-toggle:hover { background: var(--paper-deep); }
+.pack-guide-toggle .chev { color: var(--ink-faint); transition: transform .15s ease; flex: 0 0 auto; }
+.pack-guide.open .pack-guide-toggle .chev { transform: rotate(180deg); }
+.pack-guide-title { font-weight: 600; color: var(--ink); }
+.pack-guide-body {
+  display: none;
+  padding: 12px 16px 14px;
+  border-top: 1px solid var(--rule);
+  background: var(--paper);
+  flex-direction: column;
+  gap: 10px;
+}
+.pack-guide.open .pack-guide-body { display: flex; }
+.pack-guide-p { font-size: 12.5px; line-height: 1.55; color: var(--ink-soft); margin: 0; }
+.pack-guide-list {
+  margin: 0;
+  padding-left: 18px;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+}
+.pack-guide-list b { color: var(--ink); font-weight: 600; }
+.pack-guide-cols {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 10px;
+}
+@media (max-width: 720px) { .pack-guide-cols { grid-template-columns: 1fr; } }
+.pack-code {
+  margin: 4px 0 0;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--card);
+  border: 1px solid var(--rule);
+  font-family: var(--mono);
+  font-size: 11.5px;
+  line-height: 1.45;
+  color: var(--ink);
+  white-space: pre-wrap;
+  user-select: text;
+}
+.pack-maker {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--rule-strong);
+}
+.pack-maker-row {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.pack-maker-row #pack-make-ver { width: 115px; flex: 0 0 auto; }
+.pack-maker-row #pack-make-ignore { flex: 1 1 200px; min-width: 160px; }
+
+.pack-list { display: flex; flex-direction: column; gap: 8px; }
+.pack-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 10px;
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--blue);
+}
+.pack-card.ok { border-left-color: var(--ok); }
+.pack-card.warn { border-left-color: var(--warn); }
+.pack-head {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  flex-wrap: wrap;
+}
+.pack-name {
+  font-weight: 600;
+  font-size: 13px;
+  color: var(--ink);
+  word-break: break-word;
+}
+.pack-dir {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 11.5px;
+  color: var(--ink-faint);
+  min-width: 0;
+}
+.pack-dir-path {
+  font-family: var(--mono);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.pack-meta {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--ink-soft);
+}
+.pack-note {
+  font-size: 11.5px;
+  line-height: 1.4;
+  color: var(--ink-faint);
+}
+.pack-del-opt {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  cursor: pointer;
+}
+.pack-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.tag-sm.info { background: var(--blue-wash); color: var(--blue-deep); }
+.tag-sm.ok { background: var(--ok-wash); color: var(--ok); }
+.tag-sm.warn { background: var(--warn-wash); color: var(--warn); }
+.file-tag {
+  margin-left: 6px;
+  vertical-align: 1px;
+}
+

@@ -17,6 +17,9 @@ impl App {
         self.recv.last_auto_retry = None;
         self.recv.completed_ids.clear();
         self.recv.saved.clear();
+        self.recv.packs.clear();
+        self.recv.active_pack_syncs.clear();
+        self.recv.pack_gen = self.recv.pack_gen.wrapping_add(1);
         self.recv.from_hub = None;
         self.recv.host_stopped_logged = false;
         let c = match code::parse(input) {
@@ -77,11 +80,24 @@ impl App {
         self.recv.host_stopped_logged = false;
         self.recv.files.clear();
         self.recv.states.clear();
+        self.recv.packs.clear();
+        self.recv.active_pack_syncs.clear();
+        self.recv.pack_gen = self.recv.pack_gen.wrapping_add(1);
         self.swarm.recv_swarms.clear();
     }
 
     pub(crate) fn queue(&mut self, ids: &[u64]) {
-        let Some(jobs) = &self.recv.jobs else { return };
+        self.queue_with_opts(ids, None, false, &HashMap::new());
+    }
+
+    fn queue_with_opts(
+        &mut self,
+        ids: &[u64],
+        dest_override: Option<&PathBuf>,
+        overwrite: bool,
+        rel_overrides: &HashMap<u64, PathBuf>,
+    ) -> usize {
+        let Some(jobs) = &self.recv.jobs else { return 0 };
         let hub_swarm_id = (self.hub.has_swarm() && crate::swarm::swarm_enabled())
             .then(|| self.hub.hub_id().to_string())
             .filter(|s| !s.is_empty());
@@ -94,6 +110,7 @@ impl App {
         } else {
             HashSet::new()
         };
+        let dest_dir = dest_override.cloned().unwrap_or_else(|| self.recv.inbox.clone());
         let mut n = 0;
         for id in ids {
             let busy = self.recv.states.get(id).is_some_and(|s| matches!(s.st, "queued" | "downloading" | "retrying" | "checking"));
@@ -118,7 +135,15 @@ impl App {
                 } else {
                     None
                 };
-                if jobs.enqueue(share::Job { file, dest: self.recv.inbox.clone(), proto_v: self.recv.proto_v, swarm_ctx }) {
+                let job = share::Job {
+                    file,
+                    dest: dest_dir.clone(),
+                    proto_v: self.recv.proto_v,
+                    swarm_ctx,
+                    overwrite,
+                    dest_rel_override: rel_overrides.get(id).cloned(),
+                };
+                if jobs.enqueue(job) {
                     self.recv.states.insert(
                         *id,
                         FileState {
@@ -139,15 +164,348 @@ impl App {
                 }
             }
         }
-        if n > 0 {
+        if n > 0 && !overwrite {
             self.set_status(format!("Downloading {n} file{}…", plural(n)), "busy");
         }
+        n
     }
 
     pub(crate) fn cancel_recv_file(&mut self, id: u64) {
         self.swarm.recv_swarms.remove(&id);
         if let Some(jobs) = &self.recv.jobs {
             jobs.cancel_file(id);
+        }
+    }
+
+    // --------------------------------------------------- version.kittyconnect
+
+    /// Updates the receiver's known packs after a `"list"` reply and kicks off
+    /// background per-file SHA-256 diffing for each pack.
+    pub(crate) fn on_recv_packs_list(&mut self, packs: Vec<pack::PackSummary>) {
+        let keep_roots: HashSet<String> = packs.iter().map(|p| p.root.clone()).collect();
+        self.recv.packs.retain(|r, _| keep_roots.contains(r));
+        let mut to_check = Vec::new();
+        for p in packs {
+            let root = p.root.clone();
+            let entry = self.recv.packs.entry(root.clone()).or_insert_with(|| RecvPackState {
+                summary: p.clone(),
+                checking: true,
+                error: String::new(),
+                manifest: None,
+                diff: None,
+                custom_dir: None,
+                unpacking_local: false,
+            });
+            entry.summary = p;
+            entry.error.clear();
+            to_check.push(root);
+        }
+        for root in to_check {
+            self.refresh_pack_diff(&root);
+        }
+    }
+
+    pub(crate) fn refresh_pack_diff(&mut self, root: &str) {
+        if self.recv.st != St::Live {
+            return;
+        }
+        let custom_dir = {
+            let Some(p) = self.recv.packs.get_mut(root) else { return };
+            p.checking = true;
+            p.error.clear();
+            p.custom_dir.clone()
+        };
+        let port = self.recv.port;
+        let cancel = self.recv.cancel.clone();
+        let inbox = self.recv.inbox.clone();
+        let swarm_dir = portable::swarm_dir();
+        let proxy = self.proxy.clone();
+        let gen = self.recv.pack_gen;
+        let root_owned = root.to_string();
+        std::thread::spawn(move || {
+            let res = share::fetch_pack_manifest(port, &root_owned, &cancel);
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let diff = res
+                .as_ref()
+                .ok()
+                .map(|m| pack::compute_pack_diff(m, &inbox, custom_dir.as_deref(), &swarm_dir, &cancel));
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            let _ = proxy.send_event(UserEvent::PackDiffReady {
+                gen,
+                root: root_owned,
+                manifest: res,
+                diff,
+            });
+        });
+    }
+
+    pub(crate) fn on_pack_diff_ready(
+        &mut self,
+        gen: u64,
+        root: String,
+        manifest: Result<pack::PackManifest, String>,
+        diff: Option<pack::PackDiff>,
+    ) -> bool {
+        if gen != self.recv.pack_gen || self.recv.st != St::Live {
+            return false;
+        }
+        let Some(p) = self.recv.packs.get_mut(&root) else { return false };
+        p.checking = false;
+        match manifest {
+            Ok(m) => {
+                p.manifest = Some(m);
+                p.diff = diff;
+                p.error.clear();
+            }
+            Err(e) => {
+                p.error = e;
+            }
+        }
+        true
+    }
+
+    pub(crate) fn pick_pack_dir(&mut self, root: &str, window: &Window) {
+        if !self.recv.packs.contains_key(root) {
+            return;
+        }
+        if let Some(dir) = rfd::FileDialog::new()
+            .set_title(format!("Choose local folder for {root}"))
+            .set_parent(window)
+            .pick_folder()
+        {
+            if let Some(p) = self.recv.packs.get_mut(root) {
+                p.custom_dir = Some(dir);
+            }
+            self.refresh_pack_diff(root);
+        }
+    }
+
+    pub(crate) fn open_pack_dir(&self, root: &str) {
+        let dir = self
+            .recv
+            .packs
+            .get(root)
+            .and_then(|p| p.diff.as_ref().map(|d| d.target_dir.clone()).or_else(|| p.custom_dir.clone()))
+            .unwrap_or_else(|| {
+                let safe = share::safe_relative(root).unwrap_or_else(|| PathBuf::from("Pack"));
+                self.recv.inbox.join(safe)
+            });
+        let _ = std::fs::create_dir_all(&dir);
+        open_in_shell(&dir);
+    }
+
+    /// Starts an incremental update or fresh download for a versioned pack.
+    pub(crate) fn start_pack_sync(&mut self, root: &str, delete_removed: bool) {
+        if self.recv.st != St::Live || self.recv.active_pack_syncs.contains_key(root) {
+            return;
+        }
+        let unpack_plan = {
+            let Some(p) = self.recv.packs.get_mut(root) else { return };
+            if p.checking || p.unpacking_local {
+                return;
+            }
+            let Some(diff) = &p.diff else { return };
+            if let Some(ref zpath) = diff.local_zip {
+                if !diff.local_zip_extract.is_empty() {
+                    p.unpacking_local = true;
+                    Some((zpath.clone(), diff.target_dir.clone(), diff.local_zip_extract.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+
+        if let Some((zpath, target_dir, entries)) = unpack_plan {
+            let n_local = entries.len();
+            self.set_status(
+                format!("Unpacking {n_local} unchanged file{} from local zip…", plural(n_local)),
+                "busy",
+            );
+            let cancel = self.recv.cancel.clone();
+            let proxy = self.proxy.clone();
+            let gen = self.recv.pack_gen;
+            let root_owned = root.to_string();
+            std::thread::spawn(move || {
+                let result = pack::extract_unchanged_from_local_zip(&zpath, &target_dir, &entries, &cancel);
+                let _ = proxy.send_event(UserEvent::PackLocalUnpackDone {
+                    gen,
+                    root: root_owned,
+                    delete_removed,
+                    result,
+                });
+            });
+            return;
+        }
+
+        self.queue_pack_sync(root, delete_removed);
+    }
+
+    pub(crate) fn on_pack_local_unpack_done(
+        &mut self,
+        gen: u64,
+        root: String,
+        delete_removed: bool,
+        result: Result<usize, String>,
+    ) -> bool {
+        if gen != self.recv.pack_gen || self.recv.st != St::Live {
+            return false;
+        }
+        if let Some(p) = self.recv.packs.get_mut(&root) {
+            p.unpacking_local = false;
+            if let Err(e) = result {
+                p.error = e.clone();
+                self.set_status(format!("{root}: {e}"), "bad");
+                return true;
+            }
+        }
+        self.queue_pack_sync(&root, delete_removed);
+        true
+    }
+
+    fn queue_pack_sync(&mut self, root: &str, delete_removed: bool) {
+        let Some(p) = self.recv.packs.get(root) else { return };
+        let (Some(manifest), Some(diff)) = (&p.manifest, &p.diff) else { return };
+
+        let target_dir = diff.target_dir.clone();
+        let version = diff.remote_version.clone();
+        let id_opt = diff.id.clone();
+        let version_file_id = diff.version_file_id;
+        let removed_rels = diff.removed_rels.clone();
+        let all_remote_rels = diff.all_remote_rels.clone();
+
+        // Queue all changed + new files first, and `version.kittyconnect` LAST so an
+        // interrupted or failed update leaves the old version number on disk and resumes cleanly.
+        let mut ordered_ids: Vec<u64> = Vec::new();
+        let mut seen = HashSet::new();
+        for &fid in diff.changed_ids.iter().chain(diff.new_ids.iter()) {
+            if Some(fid) != version_file_id && seen.insert(fid) {
+                ordered_ids.push(fid);
+            }
+        }
+        if let Some(vid) = version_file_id {
+            let need_ver = diff.changed_ids.contains(&vid)
+                || diff.new_ids.contains(&vid)
+                || diff.local_version.as_deref() != Some(version.as_str());
+            if need_ver && seen.insert(vid) {
+                ordered_ids.push(vid);
+            }
+        }
+
+        if ordered_ids.is_empty() {
+            let mut removed_n = 0usize;
+            if delete_removed && !removed_rels.is_empty() {
+                removed_n = pack::remove_pack_files(&target_dir, &removed_rels);
+            }
+            pack::save_installed_pack(
+                &portable::swarm_dir(),
+                root,
+                id_opt,
+                target_dir,
+                version.clone(),
+                all_remote_rels,
+            );
+            let msg = if removed_n > 0 {
+                format!("{root} is up to date (v{version}) — removed {removed_n} old file{}.", plural(removed_n))
+            } else {
+                format!("{root} is already up to date (v{version}).")
+            };
+            self.set_status(msg, "ok");
+            self.refresh_pack_diff(root);
+            return;
+        }
+
+        let mut rel_overrides: HashMap<u64, PathBuf> = HashMap::new();
+        for entry in &manifest.entries {
+            if let Some(safe) = share::safe_relative(&entry.rel) {
+                rel_overrides.insert(entry.id, safe);
+            }
+        }
+
+        let queued = self.queue_with_opts(&ordered_ids, Some(&target_dir), true, &rel_overrides);
+        if queued == 0 {
+            return;
+        }
+        let remaining_ids: HashSet<u64> = ordered_ids.into_iter().collect();
+        self.recv.active_pack_syncs.insert(
+            root.to_string(),
+            ActivePackSync {
+                root: root.to_string(),
+                version: version.clone(),
+                id: id_opt,
+                target_dir,
+                version_file_id,
+                remaining_ids,
+                had_error: false,
+                delete_removed,
+                removed_rels,
+                all_remote_rels,
+            },
+        );
+        self.set_status(
+            format!("Updating {root} to v{version} ({queued} file{})…", plural(queued)),
+            "busy",
+        );
+    }
+
+    /// Tracks completion of individual files belonging to an active pack sync.
+    pub(crate) fn on_pack_file_done(&mut self, id: u64, ok: bool) {
+        let mut finished_roots: Vec<String> = Vec::new();
+        let mut cancel_ver_ids: Vec<u64> = Vec::new();
+
+        for (root, sync) in &mut self.recv.active_pack_syncs {
+            if sync.remaining_ids.remove(&id) {
+                if !ok {
+                    sync.had_error = true;
+                    // Don't overwrite version.kittyconnect if an earlier file failed or was cancelled!
+                    if let Some(vid) = sync.version_file_id {
+                        if sync.remaining_ids.contains(&vid) {
+                            cancel_ver_ids.push(vid);
+                        }
+                    }
+                }
+                if sync.remaining_ids.is_empty() {
+                    finished_roots.push(root.clone());
+                }
+            }
+        }
+
+        for vid in cancel_ver_ids {
+            self.cancel_recv_file(vid);
+        }
+
+        for root in finished_roots {
+            if let Some(sync) = self.recv.active_pack_syncs.remove(&root) {
+                if !sync.had_error {
+                    let removed_n = if sync.delete_removed && !sync.removed_rels.is_empty() {
+                        pack::remove_pack_files(&sync.target_dir, &sync.removed_rels)
+                    } else {
+                        0
+                    };
+                    pack::save_installed_pack(
+                        &portable::swarm_dir(),
+                        &sync.root,
+                        sync.id,
+                        sync.target_dir,
+                        sync.version.clone(),
+                        sync.all_remote_rels,
+                    );
+                    if removed_n > 0 {
+                        self.set_status(
+                            format!("Updated {} to v{} (removed {removed_n} old file{}).", sync.root, sync.version, plural(removed_n)),
+                            "ok",
+                        );
+                    } else {
+                        self.set_status(format!("Updated {} to v{}.", sync.root, sync.version), "ok");
+                    }
+                }
+                self.refresh_pack_diff(&root);
+            }
         }
     }
 }

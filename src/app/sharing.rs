@@ -53,6 +53,7 @@ impl App {
         self.share.addr = None;
         self.share.sending.clear();
         self.share.peers.clear();
+        pack::clear_zip_cache();
         if let Some(s) = server {
             s.begin_stop();
             std::thread::spawn(move || {
@@ -62,6 +63,103 @@ impl App {
                 drop(s);
                 drop(proc);
             });
+        }
+    }
+
+    /// Writes `version.kittyconnect` into `dir` and ensures the folder is shared.
+    pub(crate) fn create_version_file_in_dir(
+        &mut self,
+        dir: PathBuf,
+        version: String,
+        id: Option<String>,
+        ignore_raw: String,
+    ) {
+        let ver = version.trim().to_string();
+        if ver.is_empty() {
+            self.set_status("Enter a version number (for example 1.0).", "bad");
+            return;
+        }
+        let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let ignore: Vec<String> = ignore_raw
+            .split([',', ';', '\n'])
+            .map(|s| pack::normalize_rel(s.trim()))
+            .filter(|s| !s.is_empty())
+            .collect();
+        let spec = pack::VersionSpec { version: ver.clone(), id, ignore };
+        match pack::write_version_file(&dir, &spec) {
+            Ok(vpath) => {
+                // If files from this folder are already in `share.lib`, add version.kittyconnect
+                // under the same root; otherwise add the whole folder.
+                let existing_root = {
+                    let lib = self.share.lib.lock().unwrap();
+                    lib.iter().find_map(|s| {
+                        if s.zip_entry.is_none() && s.path.starts_with(&dir) {
+                            s.name.split_once('/').map(|(r, _)| r.to_string())
+                        } else {
+                            None
+                        }
+                    })
+                };
+                if let Some(root) = existing_root {
+                    let has_ver = self
+                        .share
+                        .lib
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .any(|s| s.zip_entry.is_none() && s.path == vpath);
+                    if !has_ver {
+                        let size = std::fs::metadata(&vpath).map(|m| m.len()).unwrap_or(0);
+                        let mut lib = self.share.lib.lock().unwrap();
+                        let next_id = lib.iter().map(|s| s.id).max().unwrap_or(0) + 1;
+                        lib.push(share::Shared {
+                            id: next_id,
+                            name: format!("{root}/{}", pack::VERSION_FILE),
+                            path: vpath,
+                            zip_entry: None,
+                            size,
+                        });
+                    }
+                    self.share.rev.fetch_add(1, Ordering::Relaxed);
+                } else {
+                    let n = share::add_paths(&self.share.lib, &[dir]);
+                    if n > 0 {
+                        self.share.rev.fetch_add(1, Ordering::Relaxed);
+                    }
+                }
+                self.set_status(format!("Saved {} (v{ver}).", pack::VERSION_FILE), "ok");
+            }
+            Err(e) => self.set_status(format!("Couldn't save {}: {e}", pack::VERSION_FILE), "bad"),
+        }
+    }
+
+    /// Updates `version.kittyconnect` inside an already-shared folder pack (preserving `id` and `ignore`).
+    pub(crate) fn bump_shared_pack(&mut self, root: &str, new_version: String) {
+        let ver = new_version.trim().to_string();
+        if ver.is_empty() {
+            return;
+        }
+        let packs = share::detect_shared_packs(&self.share.lib);
+        let Some(p) = packs.into_iter().find(|p| p.summary.root == root) else {
+            self.set_status("That pack isn't in your shared list.", "bad");
+            return;
+        };
+        let Some(dir) = p.folder_dir else {
+            self.set_status("Can't edit version.kittyconnect inside a .zip — update the source folder or zip instead.", "bad");
+            return;
+        };
+        let mut spec = pack::read_version_file(&dir).unwrap_or(pack::VersionSpec {
+            version: ver.clone(),
+            id: p.summary.id,
+            ignore: p.summary.ignore,
+        });
+        spec.version = ver.clone();
+        match pack::write_version_file(&dir, &spec) {
+            Ok(_) => {
+                self.share.rev.fetch_add(1, Ordering::Relaxed);
+                self.set_status(format!("Updated {root} to v{ver}."), "ok");
+            }
+            Err(e) => self.set_status(format!("Couldn't update {}: {e}", pack::VERSION_FILE), "bad"),
         }
     }
 }
