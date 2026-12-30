@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.6",
-      "published": "2026-12-29T23:07:41Z",
-      "notes": "## What's Changed\n* File Share v0.21.6: multi-connection downloads, live progress, retry until cancelled, 1-to-1 mode & downloaded strip by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/31\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.5...v0.21.6",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.6",
+      "version": "0.21.7",
+      "published": "2026-12-30T04:00:30Z",
+      "notes": "## What's Changed\n* v0.21.7: tabs and buttons work again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/32\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.6...v0.21.7",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.7",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.6/KittyConnect-windows-x64.zip",
-        "size": 15431521,
-        "sha256": "fd49a6b20b6b3f8adc25bad5aeea436d356bd2c06796e05ace4f8126eb0b08c8"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.7/KittyConnect-windows-x64.zip",
+        "size": 15431488,
+        "sha256": "5db18be012a24e17843a93c612480b31aa5bafb8e57532e94dd39d6b4a71ebdd"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6512640,
-          "sha256": "37c990f271aed45fdc36c661d5695a74c139f483524613133f4f38c72b50e221"
+          "size": 6514176,
+          "sha256": "d345ed8ef624855d2defe32dca6fe9a04b3cb6f003472de328506a133890d43d"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "9d9be8c8df69c9c972a0038f5ea6267d1e8661223be8fccf7726c8489eb1f775"
+          "sha256": "d300eff68836bf6ef7d6557fb1755487ecd780388bc3a46fdaa7a9c69d9707d2"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.21.6",
-      "published": "2026-12-29T23:07:41Z",
-      "notes": "## What's Changed\n* File Share v0.21.6: multi-connection downloads, live progress, retry until cancelled, 1-to-1 mode & downloaded strip by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/31\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.5...v0.21.6",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.6",
+      "version": "0.21.7",
+      "published": "2026-12-30T04:00:30Z",
+      "notes": "## What's Changed\n* v0.21.7: tabs and buttons work again by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/32\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.6...v0.21.7",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.7",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.6/KittyConnect-windows-x64.zip",
-        "size": 15431521,
-        "sha256": "fd49a6b20b6b3f8adc25bad5aeea436d356bd2c06796e05ace4f8126eb0b08c8"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.7/KittyConnect-windows-x64.zip",
+        "size": 15431488,
+        "sha256": "5db18be012a24e17843a93c612480b31aa5bafb8e57532e94dd39d6b4a71ebdd"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6512640,
-          "sha256": "37c990f271aed45fdc36c661d5695a74c139f483524613133f4f38c72b50e221"
+          "size": 6514176,
+          "sha256": "d345ed8ef624855d2defe32dca6fe9a04b3cb6f003472de328506a133890d43d"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "9d9be8c8df69c9c972a0038f5ea6267d1e8661223be8fccf7726c8489eb1f775"
+          "sha256": "d300eff68836bf6ef7d6557fb1755487ecd780388bc3a46fdaa7a9c69d9707d2"
         },
         {
           "path": "Start KittyConnect.bat",
