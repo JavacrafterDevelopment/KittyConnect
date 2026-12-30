@@ -2345,7 +2345,25 @@ fn missing_webview2(detail: &str) {
 
 #[cfg(test)]
 mod tests {
-    use super::{byte_range, media_type};
+    use super::{byte_range, media_type, APP_JS, INDEX_HTML};
+
+    /// app.js is one script: looking up an element index.html doesn't have
+    /// throws while it loads, nothing after that line runs, and no tab or
+    /// button works (0.21.6 shipped like that).
+    #[test]
+    fn every_element_the_page_script_uses_exists() {
+        // The ids in `text` between `open` and the next quote. Ones put together
+        // in the script (`id="msg-${id}"`) can't be checked and are skipped.
+        let ids = |text: &'static str, open: &str| -> Vec<&'static str> {
+            text.split(open).skip(1).filter_map(|s| s.split(['"', '\'']).next()).filter(|id| !id.contains('$')).collect()
+        };
+        let mut there = ids(INDEX_HTML, " id=\"");
+        there.extend(ids(APP_JS, " id=\""));
+        let used = ids(APP_JS, "$('");
+        assert!(used.len() > 100, "found only {} lookups; does app.js still use $('id')?", used.len());
+        let missing: std::collections::BTreeSet<_> = used.into_iter().filter(|id| !there.contains(id)).collect();
+        assert!(missing.is_empty(), "app.js uses elements index.html doesn't have: {missing:?}");
+    }
 
     #[test]
     fn videos_play_in_byte_ranges() {
