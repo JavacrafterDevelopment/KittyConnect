@@ -1215,6 +1215,21 @@ $('share-clear').addEventListener('click', () => post({ cmd: 'share.clear' }));
 $('share-start').addEventListener('click', () => post({ cmd: 'share.start' }));
 $('share-stop').addEventListener('click', () => post({ cmd: 'share.stop' }));
 $('share-done-clear').addEventListener('click', () => post({ cmd: 'share.clearDone' }));
+$('pack-guide-toggle').addEventListener('click', () => {
+  const open = $('pack-guide').classList.toggle('open');
+  $('pack-guide-toggle').setAttribute('aria-expanded', String(open));
+});
+$('pack-make-btn').addEventListener('click', () => {
+  const version = ($('pack-make-ver').value || '').trim() || '1.0';
+  const ignore = ($('pack-make-ignore').value || '').trim();
+  post({ cmd: 'share.createVersionFile', version, ignore });
+});
+$('share-packs').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-bump-pack]');
+  if (b) {
+    post({ cmd: 'share.bumpPack', root: b.dataset.bumpPack, version: b.dataset.nextVersion });
+  }
+});
 $('share-files').addEventListener('click', (e) => {
   const b = e.target.closest('[data-remove]');
   if (b) post({ cmd: 'share.remove', id: Number(b.dataset.remove) });
@@ -1255,6 +1270,39 @@ $('recv-all').addEventListener('click', () => post({ cmd: 'recv.getAll' }));
 $('recv-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-inbox').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-saved-clear').addEventListener('click', () => post({ cmd: 'recv.clearSaved' }));
+const packDeleteChecked = new Map();
+$('recv-packs').addEventListener('change', (e) => {
+  const cb = e.target.closest('[data-pack-del]');
+  if (cb) packDeleteChecked.set(cb.dataset.packDel, cb.checked);
+});
+$('recv-packs').addEventListener('click', async (e) => {
+  const syncBtn = e.target.closest('[data-sync-pack]');
+  if (syncBtn) {
+    const root = syncBtn.dataset.syncPack;
+    const status = syncBtn.dataset.packStatus;
+    const localVer = syncBtn.dataset.localVer;
+    const remoteVer = syncBtn.dataset.remoteVer;
+    if (status === 'older') {
+      const ok = await askConfirm(
+        `Your local copy of ${root} is v${localVer}, which is newer than the shared v${remoteVer}. Replace differing files anyway?`,
+        { title: 'Sync older version?', ok: 'Sync anyway', danger: true },
+      );
+      if (!ok) return;
+    }
+    const deleteRemoved = !!packDeleteChecked.get(root);
+    post({ cmd: 'recv.syncPack', root, deleteRemoved });
+    return;
+  }
+  const pickBtn = e.target.closest('[data-pick-pack-dir]');
+  if (pickBtn) {
+    post({ cmd: 'recv.pickPackDir', root: pickBtn.dataset.pickPackDir });
+    return;
+  }
+  const openBtn = e.target.closest('[data-open-pack-dir]');
+  if (openBtn) {
+    post({ cmd: 'recv.openPackDir', root: openBtn.dataset.openPackDir });
+  }
+});
 $('recv-files').addEventListener('click', (e) => {
   const g = e.target.closest('[data-get]');
   if (g) post({ cmd: 'recv.get', id: Number(g.dataset.get) });
@@ -1351,12 +1399,46 @@ function patchFileProgress(msg) {
   }
 }
 
+function packStatusBadge(st) {
+  switch (st) {
+    case 'unchanged': return '<span class="tag-sm ok file-tag">Unchanged</span>';
+    case 'changed': return '<span class="tag-sm info file-tag">Updated</span>';
+    case 'new': return '<span class="tag-sm info file-tag">New</span>';
+    case 'ignored': return '<span class="tag-sm file-tag">Kept local</span>';
+    case 'version': return '<span class="tag-sm info file-tag">Version</span>';
+    default: return '';
+  }
+}
+
 function renderShare(s) {
   const live = s.st === 'live';
   const busy = s.st === 'starting' || live;
   pill('share-pill', 'share', s.st);
   $('share-card').classList.toggle('live', live);
   setHtml($('share-peers'), live ? peersHtml(s.peers, 'Nobody yet. They show up here when they connect.') : '');
+
+  const packs = s.packs || [];
+  hide($('share-packs'), !packs.length);
+  setHtml($('share-packs'), packs.map((p) => {
+    const badges = [
+      `<span class="tag-sm info">v${esc(p.version)}</span>`,
+      p.fromZip ? '<span class="tag-sm">from .zip</span>' : '<span class="tag-sm">Versioned folder</span>',
+    ];
+    const bumpBtn = p.canBump
+      ? `<button class="btn small ghost" data-bump-pack="${esc(p.root)}" data-next-version="${esc(p.nextVersion)}" title="Update version.kittyconnect in this folder to v${esc(p.nextVersion)}">Bump to v${esc(p.nextVersion)}</button>`
+      : '';
+    const extra = p.ignore && p.ignore.length ? ` · ignoring ${p.ignore.length} path${p.ignore.length === 1 ? '' : 's'}` : '';
+    return `
+      <div class="pack-card" data-key="sp-${esc(p.root)}">
+        <div class="pack-head">
+          <span class="pack-name">${esc(p.root)}</span>
+          ${badges.join('')}
+          <span class="grow"></span>
+          ${bumpBtn}
+        </div>
+        <div class="pack-meta">${p.fileCount} file${p.fileCount === 1 ? '' : 's'} · ${size(p.totalSize)}${esc(extra)}${p.fromZip ? ' · receivers sync directly to a folder' : ''}</div>
+      </div>`;
+  }).join(''), true);
 
   setHtml($('share-files'), s.files.map((f) => `
     <div class="file" data-key="sf-${f.id}">
@@ -1412,6 +1494,115 @@ function renderShare(s) {
   renderLog('share', s.log);
 }
 
+function renderRecvPacks(packs) {
+  hide($('recv-packs'), !packs.length);
+  if (!packs.length) return;
+  setHtml($('recv-packs'), packs.map((p) => {
+    const d = p.diff;
+    let cardCls = 'pack-card';
+    let verBadge = `<span class="tag-sm info">v${esc(p.version)}</span>`;
+    let metaText = `${p.fileCount} file${p.fileCount === 1 ? '' : 's'} · ${size(p.totalSize)}`;
+    let noteHtml = '';
+    let delHtml = '';
+    let actionHtml = '';
+    let dirHtml = '';
+
+    if (p.error) {
+      cardCls += ' warn';
+      metaText = p.error;
+    } else if (p.unpackingLocal) {
+      metaText = 'Unpacking unchanged files from your local .zip (no re-zipping)…';
+      actionHtml = '<button class="btn small primary" disabled>Unpacking…</button>';
+    } else if (p.syncing) {
+      metaText = `Updating pack… ${p.syncRemaining} file${p.syncRemaining === 1 ? '' : 's'} left`;
+      actionHtml = '<button class="btn small primary" disabled>Updating…</button>';
+    } else if (p.checking || !d) {
+      metaText = `Comparing your local files with v${p.version}…`;
+      actionHtml = '<button class="btn small" disabled>Checking…</button>';
+    } else {
+      if (d.status === 'up_to_date') {
+        cardCls += ' ok';
+        verBadge = `<span class="tag-sm ok">v${esc(d.remoteVersion)} · Up to date</span>`;
+      } else if (d.status === 'update') {
+        verBadge = d.localVersion
+          ? `<span class="tag-sm info">v${esc(d.localVersion)} → v${esc(d.remoteVersion)}</span>`
+          : `<span class="tag-sm info">v${esc(d.remoteVersion)} · Update</span>`;
+      } else if (d.status === 'repair') {
+        cardCls += ' warn';
+        verBadge = `<span class="tag-sm warn">v${esc(d.remoteVersion)} · Files differ</span>`;
+      } else if (d.status === 'older') {
+        cardCls += ' warn';
+        verBadge = `<span class="tag-sm warn">v${esc(d.localVersion)} → v${esc(d.remoteVersion)} · Older</span>`;
+      } else {
+        verBadge = `<span class="tag-sm info">v${esc(d.remoteVersion)} · New pack</span>`;
+      }
+
+      const parts = [];
+      if (d.changedCount) parts.push(`${d.changedCount} changed`);
+      if (d.newCount) parts.push(`${d.newCount} new`);
+      if (d.unchangedCount) parts.push(`${d.unchangedCount} unchanged`);
+      if (d.ignoredCount) parts.push(`${d.ignoredCount} kept local`);
+      if (d.status === 'up_to_date') {
+        metaText = `All ${d.unchangedCount + d.ignoredCount} files match v${d.remoteVersion}. Nothing to download.`;
+      } else if (d.savedBytes > 0) {
+        metaText = `${parts.join(' · ')} — downloading ${size(d.downloadBytes)}, skipping ${size(d.savedBytes)}`;
+      } else {
+        metaText = `${parts.join(' · ') || `${p.fileCount} files`} · ${size(d.downloadBytes)}`;
+      }
+
+      if (d.localZip && d.localZipUnpackCount > 0) {
+        noteHtml = `<div class="pack-note">Found local <code>${esc(d.localZip)}</code> — ${d.localZipUnpackCount} unchanged file${d.localZipUnpackCount === 1 ? '' : 's'} will unpack locally (no re-zipping).</div>`;
+      } else if (p.fromZip) {
+        noteHtml = '<div class="pack-note">Shared from a <code>.zip</code> — saves directly into this folder (no re-zipping).</div>';
+      }
+
+      if (d.removedCount > 0) {
+        const checked = !!packDeleteChecked.get(p.root);
+        const listTitle = (d.removedFiles || []).slice(0, 12).join('\n');
+        delHtml = `
+          <label class="pack-del-opt" title="${esc(listTitle)}">
+            <input type="checkbox" data-pack-del="${esc(p.root)}"${checked ? ' checked' : ''}>
+            Remove ${d.removedCount} file${d.removedCount === 1 ? '' : 's'} deleted in v${esc(d.remoteVersion)}
+          </label>`;
+      }
+
+      dirHtml = `
+        <div class="pack-dir">
+          <span class="pack-dir-path" title="${esc(d.targetDir)}">${esc(d.targetDir)}</span>
+          <button class="btn small ghost" data-pick-pack-dir="${esc(p.root)}" title="Point to an existing local copy of this folder">Choose folder…</button>
+          <button class="btn small ghost" data-open-pack-dir="${esc(p.root)}" title="Open this folder">Open</button>
+        </div>`;
+
+      const commonAttrs = `data-sync-pack="${esc(p.root)}" data-pack-status="${esc(d.status)}" data-local-ver="${esc(d.localVersion || '')}" data-remote-ver="${esc(d.remoteVersion)}"`;
+      if (d.status === 'up_to_date') {
+        actionHtml = '<button class="btn small" disabled>Up to date</button>';
+      } else if (d.status === 'update') {
+        actionHtml = `<button class="btn small primary" ${commonAttrs}>Update to v${esc(d.remoteVersion)} (${size(d.downloadBytes)})</button>`;
+      } else if (d.status === 'repair') {
+        actionHtml = `<button class="btn small primary" ${commonAttrs}>Repair (${size(d.downloadBytes)})</button>`;
+      } else if (d.status === 'older') {
+        actionHtml = `<button class="btn small danger" ${commonAttrs}>Sync older v${esc(d.remoteVersion)} (${size(d.downloadBytes)})</button>`;
+      } else {
+        actionHtml = `<button class="btn small primary" ${commonAttrs}>Download pack v${esc(d.remoteVersion)} (${size(d.downloadBytes)})</button>`;
+      }
+    }
+
+    return `
+      <div class="${cardCls}" data-key="rp-${esc(p.root)}">
+        <div class="pack-head">
+          <span class="pack-name">${esc(p.root)}</span>
+          ${verBadge}
+          ${p.fromZip ? '<span class="tag-sm">from .zip</span>' : ''}
+        </div>
+        ${dirHtml}
+        <div class="pack-meta">${esc(metaText)}</div>
+        ${noteHtml}
+        ${delHtml}
+        <div class="pack-actions">${actionHtml}</div>
+      </div>`;
+  }).join(''), true);
+}
+
 function renderRecv(r) {
   const on = r.st === 'starting' || r.st === 'live';
   const saved = r.saved || [];
@@ -1435,6 +1626,8 @@ function renderRecv(r) {
   $('dl-inbox').textContent = r.inbox;
   $('recv-inbox').title = `Open ${r.inbox}`;
 
+  renderRecvPacks(r.st === 'live' ? (r.packs || []) : []);
+
   let html = '';
   if (r.st === 'starting') {
     html = '<div class="empty" data-key="re-start">Reaching your friend through TailCat…<br>The first connection can take a few seconds.</div>';
@@ -1443,6 +1636,7 @@ function renderRecv(r) {
   } else {
     html = r.files.map((f) => {
       let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="${f.got ? 'Download again' : 'Download'}">${ICON_DL}</button>`, bar = '';
+      const pTag = f.st === 'idle' && !f.got ? packStatusBadge(f.packStatus) : '';
       if (f.got) { meta = `Downloaded · ${size(f.size)}`; cls = 'ok'; }
       if (f.st === 'queued') {
         meta = 'Waiting…'; cls = '';
@@ -1469,7 +1663,7 @@ function renderRecv(r) {
         <div class="file" data-key="rf-${f.id}" data-file-id="${f.id}">
           <span class="file-ico">${esc(ext(f.name).slice(0, 4))}</span>
           <div class="file-main">
-            <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}</span>
+            <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}${pTag}</span>
             ${bar}
             <span class="file-meta ${cls}">${esc(meta)}</span>
           </div>

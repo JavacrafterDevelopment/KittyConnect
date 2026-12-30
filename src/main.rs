@@ -26,6 +26,7 @@ mod loopback;
 mod mount;
 mod notify;
 mod overlay;
+mod pack;
 mod peers;
 mod portable;
 mod prefs;
@@ -138,7 +139,26 @@ pub enum UserEvent {
     /// A saved room's password was checked (or set): what to do next.
     Hist(Result<roomhist::Opened, String>, app::history::HistThen),
     /// Lazy background hashing of a locally shared file finished for the hub swarm.
-    SwarmOriginHashed { hub_id: String, path: PathBuf, result: Option<(swarm::Manifest, u64, u128)> },
+    SwarmOriginHashed {
+        hub_id: String,
+        path: PathBuf,
+        zip_entry: Option<String>,
+        result: Option<(swarm::Manifest, u64, u128)>,
+    },
+    /// Background per-file SHA-256 diff for a received `version.kittyconnect` pack finished.
+    PackDiffReady {
+        gen: u64,
+        root: String,
+        manifest: Result<pack::PackManifest, String>,
+        diff: Option<pack::PackDiff>,
+    },
+    /// Local unpacking of unchanged files from an older `.zip` finished before pack update.
+    PackLocalUnpackDone {
+        gen: u64,
+        root: String,
+        delete_removed: bool,
+        result: Result<usize, String>,
+    },
     /// Live progress of a VOIP room attachment downloading through the hub swarm.
     VoipSwarmProgress { aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize },
     /// A VOIP room attachment swarm download finished.
@@ -296,6 +316,29 @@ struct FileState {
     error: String,
 }
 
+struct RecvPackState {
+    summary: pack::PackSummary,
+    checking: bool,
+    error: String,
+    manifest: Option<pack::PackManifest>,
+    diff: Option<pack::PackDiff>,
+    custom_dir: Option<PathBuf>,
+    unpacking_local: bool,
+}
+
+struct ActivePackSync {
+    root: String,
+    version: String,
+    id: Option<String>,
+    target_dir: PathBuf,
+    version_file_id: Option<u64>,
+    remaining_ids: HashSet<u64>,
+    had_error: bool,
+    delete_removed: bool,
+    removed_rels: Vec<String>,
+    all_remote_rels: Vec<String>,
+}
+
 /// Receiving files: `tailcat forward <addr> <local>:<remote>` and our client.
 struct Recv {
     st: St,
@@ -315,6 +358,9 @@ struct Recv {
     saved: Vec<RecvSaved>,
     files: Vec<Remote>,
     states: BTreeMap<u64, FileState>,
+    packs: BTreeMap<String, RecvPackState>,
+    active_pack_syncs: HashMap<String, ActivePackSync>,
+    pack_gen: u64,
     inbox: PathBuf,
     link: Link,
     /// The `tailcat forward` arguments, to reconnect with ("Retry direct").
@@ -1004,8 +1050,14 @@ fn main() {
                 app.swarm_tick();
                 true
             }
-            Event::UserEvent(UserEvent::SwarmOriginHashed { hub_id, path, result }) => {
-                app.on_swarm_origin_hashed(hub_id, path, result)
+            Event::UserEvent(UserEvent::SwarmOriginHashed { hub_id, path, zip_entry, result }) => {
+                app.on_swarm_origin_hashed(hub_id, path, zip_entry, result)
+            }
+            Event::UserEvent(UserEvent::PackDiffReady { gen, root, manifest, diff }) => {
+                app.on_pack_diff_ready(gen, root, manifest, diff)
+            }
+            Event::UserEvent(UserEvent::PackLocalUnpackDone { gen, root, delete_removed, result }) => {
+                app.on_pack_local_unpack_done(gen, root, delete_removed, result)
             }
             Event::UserEvent(UserEvent::VoipSwarmProgress { aid, gen, got, size, peers, direct_peers }) => {
                 if gen == app.voip.generation() {
@@ -1528,6 +1580,9 @@ impl App {
                 saved: Vec::new(),
                 files: Vec::new(),
                 states: BTreeMap::new(),
+                packs: BTreeMap::new(),
+                active_pack_syncs: HashMap::new(),
+                pack_gen: 0,
                 inbox: share::saved_inbox(),
                 link: Link::default(),
                 args: Vec::new(),
@@ -1730,12 +1785,28 @@ impl App {
                 let changed = !lib.is_empty();
                 lib.clear();
                 drop(lib);
+                pack::clear_zip_cache();
                 if changed {
                     self.share.rev.fetch_add(1, Ordering::Relaxed);
                 }
                 if let Some(srv) = &self.share.server {
                     srv.cancel_all_xfers();
                 }
+            }
+            "share.createVersionFile" => {
+                if let Some(dir) = rfd::FileDialog::new()
+                    .set_title("Choose a folder for version.kittyconnect")
+                    .set_parent(window)
+                    .pick_folder()
+                {
+                    let version = s("version");
+                    let id = Some(s("id")).filter(|x| !x.is_empty());
+                    let ignore = s("ignore");
+                    self.create_version_file_in_dir(dir, version, id, ignore);
+                }
+            }
+            "share.bumpPack" => {
+                self.bump_shared_pack(&s("root"), s("version"));
             }
             "share.cancelXfer" => {
                 let xfer = msg["xfer"].as_u64().unwrap_or(0);
@@ -1762,6 +1833,19 @@ impl App {
                     self.recv.refreshing = true;
                     share::fetch_list_bg(self.recv.port, self.recv.cancel.clone(), self.proxy.clone());
                 }
+            }
+            "recv.syncPack" => {
+                let root = s("root");
+                let delete_removed = msg["deleteRemoved"].as_bool().unwrap_or(false);
+                self.start_pack_sync(&root, delete_removed);
+            }
+            "recv.pickPackDir" => {
+                let root = s("root");
+                self.pick_pack_dir(&root, window);
+            }
+            "recv.openPackDir" => {
+                let root = s("root");
+                self.open_pack_dir(&root);
             }
             "downloads.config" => {
                 share::set_download_prefs(&msg["config"]);
@@ -2307,6 +2391,23 @@ impl App {
     fn snapshot(&self) -> Value {
         let files = self.share.lib.lock().unwrap().clone();
         let total: u64 = files.iter().map(|f| f.size).sum();
+        let share_packs: Vec<Value> = share::detect_packs_from_slice(&files)
+            .into_iter()
+            .map(|p| {
+                let next_ver = pack::bump_version_string(&p.summary.version);
+                json!({
+                    "root": p.summary.root,
+                    "version": p.summary.version,
+                    "nextVersion": next_ver,
+                    "id": p.summary.id,
+                    "ignore": p.summary.ignore,
+                    "fileCount": p.summary.file_count,
+                    "totalSize": p.summary.total_size,
+                    "fromZip": p.summary.from_zip,
+                    "canBump": p.folder_dir.is_some(),
+                })
+            })
+            .collect();
         let share_code = match (&self.share.addr, &self.share.server) {
             (Some(a), Some(s)) => Some(code::file(s.port, a)),
             _ => None,
@@ -2317,6 +2418,70 @@ impl App {
         } else {
             HashMap::new()
         };
+        let mut file_pack_statuses: HashMap<u64, &'static str> = HashMap::new();
+        let recv_packs: Vec<Value> = self
+            .recv
+            .packs
+            .values()
+            .map(|p| {
+                if let Some(d) = &p.diff {
+                    for (&fid, &st) in &d.file_statuses {
+                        file_pack_statuses.insert(fid, st);
+                    }
+                }
+                let syncing = self.recv.active_pack_syncs.contains_key(&p.summary.root);
+                let sync_remaining = self
+                    .recv
+                    .active_pack_syncs
+                    .get(&p.summary.root)
+                    .map(|s| s.remaining_ids.len())
+                    .unwrap_or(0);
+                let diff_json = p.diff.as_ref().map(|d| {
+                    let changed_count = d
+                        .changed_ids
+                        .iter()
+                        .filter(|&&id| Some(id) != d.version_file_id)
+                        .count();
+                    let new_count = d
+                        .new_ids
+                        .iter()
+                        .filter(|&&id| Some(id) != d.version_file_id)
+                        .count();
+                    json!({
+                        "status": d.status,
+                        "localVersion": d.local_version,
+                        "remoteVersion": d.remote_version,
+                        "targetDir": d.target_dir.display().to_string(),
+                        "localZip": d.local_zip.as_ref().and_then(|z| z.file_name()).map(|n| n.to_string_lossy().to_string()),
+                        "localZipUnpackCount": d.local_zip_extract.len(),
+                        "changedCount": changed_count,
+                        "newCount": new_count,
+                        "unchangedCount": d.unchanged_ids.len(),
+                        "ignoredCount": d.ignored_ids.len(),
+                        "removedCount": d.removed_rels.len(),
+                        "removedFiles": d.removed_rels,
+                        "downloadBytes": d.download_bytes,
+                        "savedBytes": d.saved_bytes,
+                        "totalBytes": d.total_bytes,
+                    })
+                });
+                json!({
+                    "root": p.summary.root,
+                    "version": p.summary.version,
+                    "id": p.summary.id,
+                    "ignore": p.summary.ignore,
+                    "fileCount": p.summary.file_count,
+                    "totalSize": p.summary.total_size,
+                    "fromZip": p.summary.from_zip,
+                    "checking": p.checking,
+                    "unpackingLocal": p.unpacking_local,
+                    "syncing": syncing,
+                    "syncRemaining": sync_remaining,
+                    "error": p.error,
+                    "diff": diff_json,
+                })
+            })
+            .collect();
         let recv_files: Vec<Value> = self
             .recv
             .files
@@ -2331,6 +2496,7 @@ impl App {
                     "id": f.id, "name": f.name, "size": f.size,
                     "st": s.map(|s| s.st).unwrap_or("idle"),
                     "got": self.recv.completed_ids.contains(&f.id),
+                    "packStatus": file_pack_statuses.get(&f.id).copied(),
                     "done": s.map(|s| s.done).unwrap_or(0),
                     "total": s.map(|s| s.total).unwrap_or(f.size),
                     "speed": s.map(|s| s.speed.bps as u64).unwrap_or(0),
@@ -2409,6 +2575,7 @@ impl App {
                 "error": self.share.error,
                 "code": share_code,
                 "files": files,
+                "packs": share_packs,
                 "totalSize": total,
                 "sending": share_sending,
                 "completed": share_completed,
@@ -2422,6 +2589,7 @@ impl App {
                 "refreshing": self.recv.refreshing,
                 "reconnecting": self.recv.reconnecting,
                 "files": recv_files,
+                "packs": recv_packs,
                 "saved": recv_saved,
                 "inbox": self.recv.inbox.display().to_string(),
                 "link": self.recv.link.json(),

@@ -237,7 +237,59 @@
           </div>
           <p class="lib-note">Files go straight from one PC to the other through an encrypted
             <b>TailCat</b> tunnel. No account, no upload, no router setup. Share a code over
-            Discord and your friend pastes it in.</p>
+            Discord and your friend pastes it in. Drop a <code>version.kittyconnect</code> file
+            inside any folder or <code>.zip</code> to send smart incremental updates.</p>
+
+          <!-- Collapsible guide explaining version.kittyconnect -->
+          <div class="pack-guide" id="pack-guide">
+            <button type="button" class="pack-guide-toggle" id="pack-guide-toggle" aria-expanded="false">
+              <svg class="chev" width="11" height="11" viewBox="0 0 10 10" fill="none" aria-hidden="true">
+                <path d="M2 3.5 5 6.5 8 3.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+              </svg>
+              <span class="pack-guide-title">How <code>version.kittyconnect</code> works</span>
+              <span class="tag-sm info">Smart updates</span>
+              <span class="grow"></span>
+              <span class="meta">Only download files that changed</span>
+            </button>
+            <div class="pack-guide-body">
+              <p class="pack-guide-p">Put a plain text file named <code>version.kittyconnect</code> inside a folder
+                (or inside a <code>.zip</code>) to turn it into a <b>versioned pack</b> — great for modpacks,
+                game files, or shared project folders.</p>
+              <ul class="pack-guide-list">
+                <li><b>Only changed files transfer:</b> If you share version <code>1.0</code> and your friend already
+                  has <code>0.8</code>, Portside compares each file's SHA-256 hash and downloads <i>only</i> the files
+                  that changed or were added, updating <code>version.kittyconnect</code> last so interrupted updates resume safely.</li>
+                <li><b>Works with Hub Swarm:</b> Unchanged files are skipped, and changed files still download from
+                  multiple Hub peers at once — everyone who updates to <code>1.0</code> immediately helps seed it.</li>
+                <li><b><code>.zip</code> support without slow re-zipping:</b> If you share a <code>.zip</code> that has
+                  <code>version.kittyconnect</code> inside, Portside reads inside it automatically and saves/updates an
+                  uncompressed folder on your friend's PC. If they already have an older <code>.zip</code>, unchanged
+                  files unpack locally instead of re-downloading.</li>
+                <li><b>Protect user files:</b> Add an optional <code>ignore=</code> line (like saves or settings) so
+                  updates never overwrite your friend's personal files.</li>
+              </ul>
+              <div class="pack-guide-cols">
+                <div>
+                  <span class="field-label">Minimal file (just a version number)</span>
+                  <pre class="pack-code">1.0</pre>
+                </div>
+                <div>
+                  <span class="field-label">With optional pack ID &amp; ignored paths</span>
+                  <pre class="pack-code">version=1.0
+id=my-modpack
+ignore=saves/**, options.txt</pre>
+                </div>
+              </div>
+              <div class="pack-maker">
+                <span class="field-label">Quick create <code>version.kittyconnect</code> in a folder</span>
+                <div class="pack-maker-row">
+                  <input id="pack-make-ver" class="input mono" value="1.0" maxlength="64" placeholder="Version (e.g. 1.0)" aria-label="Version number">
+                  <input id="pack-make-ignore" class="input mono" maxlength="240" placeholder="Optional ignore (e.g. saves/**, options.txt)" aria-label="Ignored paths">
+                  <button type="button" class="btn small primary" id="pack-make-btn">Choose folder &amp; save</button>
+                </div>
+              </div>
+            </div>
+          </div>
 
           <div class="panes">
             <!-- Send -->
@@ -254,7 +306,7 @@
                   <path d="M12 15V4M7.5 8.5 12 4l4.5 4.5" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/>
                   <path d="M4 14v4.5A1.5 1.5 0 0 0 5.5 20h13a1.5 1.5 0 0 0 1.5-1.5V14" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
                 </svg>
-                <span class="drop-title">Drop files or folders here</span>
+                <span class="drop-title">Drop files, folders, or versioned .zips here</span>
                 <span class="drop-or">or</span>
                 <div class="row">
                   <button class="btn small" id="share-add-files">Add files</button>
@@ -262,6 +314,7 @@
                 </div>
               </div>
 
+              <div class="pack-list hide" id="share-packs"></div>
               <div class="filelist" id="share-files"></div>
               <div class="list-foot" id="share-foot">
                 <span class="meta" id="share-summary"></span>
@@ -331,6 +384,7 @@
                 <button class="btn small ghost" id="recv-open">Open</button>
               </div>
 
+              <div class="pack-list hide" id="recv-packs"></div>
               <div class="filelist remote" id="recv-files"></div>
               <div class="list-foot" id="recv-foot">
                 <span class="meta" id="recv-summary"></span>

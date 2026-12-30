@@ -540,6 +540,19 @@ impl SwarmIndex {
         changed
     }
 
+    pub fn remove_by_path(&self, path: &Path) -> bool {
+        let changed = {
+            let mut list = self.records.lock().unwrap();
+            let before = list.len();
+            list.retain(|r| r.path != path);
+            list.len() != before
+        };
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
     pub fn prune_invalid(&self) -> bool {
         let changed = {
             let mut list = self.records.lock().unwrap();
@@ -789,6 +802,8 @@ pub struct OriginSource {
     pub size: u64,
     pub chunk_size: u64,
     pub path: PathBuf,
+    /// When `Some`, this origin is an entry inside the `.zip` archive at `path`.
+    pub zip_entry: Option<String>,
     pub mtime_nanos: u128,
     pub manifest: Manifest,
     /// True if registered by `ShareHost` (Send Files), false for VOIP chat attachments.
@@ -818,6 +833,7 @@ enum ResolvedSource {
     },
     Complete {
         path: PathBuf,
+        zip_entry: Option<String>,
         size: u64,
         chunk_size: u64,
         mtime_nanos: u128,
@@ -1012,6 +1028,7 @@ impl SwarmRegistry {
             if o.hub_id == hub_id {
                 return Some(ResolvedSource::Complete {
                     path: o.path.clone(),
+                    zip_entry: o.zip_entry.clone(),
                     size: o.size,
                     chunk_size: o.chunk_size,
                     mtime_nanos: o.mtime_nanos,
@@ -1028,6 +1045,7 @@ impl SwarmRegistry {
                 let manifest = load_manifest_disk(self.index.swarm_dir(), swarm_id);
                 return Some(ResolvedSource::Complete {
                     path: r.path,
+                    zip_entry: None,
                     size: r.size,
                     chunk_size: r.chunk_size,
                     mtime_nanos: r.mtime_nanos,
@@ -1199,7 +1217,7 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                     writer.flush()?;
                     continue;
                 };
-                let (path, size, chunk_size, expected_mtime, indexed_hub, part_guard) = match src {
+                let (path, zip_entry, size, chunk_size, expected_mtime, indexed_hub, part_guard) = match src {
                     ResolvedSource::Partial { path, size, chunk_size, bits, _guard, .. } => {
                         let has = bits.lock().unwrap().get(req.idx);
                         if !has {
@@ -1207,20 +1225,41 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                             writer.flush()?;
                             continue;
                         }
-                        (path, size, chunk_size, None, None, Some(_guard))
+                        (path, None, size, chunk_size, None, None, Some(_guard))
                     }
-                    ResolvedSource::Complete { path, size, chunk_size, mtime_nanos, indexed_hub, .. } => {
+                    ResolvedSource::Complete { path, zip_entry, size, chunk_size, mtime_nanos, indexed_hub, .. } => {
                         let total_chunks = if size == 0 { 1 } else { size.div_ceil(chunk_size.max(1)) as usize };
                         if req.idx >= total_chunks {
                             write_json(&mut writer, &json!({ "ok": false, "noChunk": true }))?;
                             writer.flush()?;
                             continue;
                         }
-                        (path, size, chunk_size, Some(mtime_nanos), indexed_hub, None)
+                        (path, zip_entry, size, chunk_size, Some(mtime_nanos), indexed_hub, None)
                     }
                 };
 
-                let mut file = match File::open(&path) {
+                let open_path = if let Some(ref zentry) = zip_entry {
+                    if let Some(exp_m) = expected_mtime {
+                        let ok_zip = std::fs::metadata(&path).ok().is_some_and(|m| mtime_nanos(&m) == exp_m);
+                        if !ok_zip {
+                            write_json(&mut writer, &json!({ "ok": false, "missing": true }))?;
+                            writer.flush()?;
+                            continue;
+                        }
+                    }
+                    match crate::pack::materialize_zip_entry(&path, zentry) {
+                        Ok(p) => p,
+                        Err(_) => {
+                            write_json(&mut writer, &json!({ "ok": false, "missing": true }))?;
+                            writer.flush()?;
+                            continue;
+                        }
+                    }
+                } else {
+                    path.clone()
+                };
+
+                let mut file = match File::open(&open_path) {
                     Ok(f) => f,
                     Err(_) => {
                         if let Some(hub) = indexed_hub {
@@ -1231,7 +1270,13 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                         continue;
                     }
                 };
-                if let Some(exp_m) = expected_mtime {
+                if zip_entry.is_some() {
+                    if !file.metadata().ok().is_some_and(|m| m.len() == size) {
+                        write_json(&mut writer, &json!({ "ok": false, "missing": true }))?;
+                        writer.flush()?;
+                        continue;
+                    }
+                } else if let Some(exp_m) = expected_mtime {
                     let ok_meta = file.metadata().ok().is_some_and(|m| m.len() == size && mtime_nanos(&m) == exp_m);
                     if !ok_meta {
                         if let Some(hub) = indexed_hub {
@@ -1742,6 +1787,46 @@ pub fn download_swarm(
     wake: &Arc<(Mutex<()>, Condvar)>,
     emit: &dyn Fn(SwarmProgress),
 ) -> SwarmDownloadOutcome {
+    download_swarm_with_overwrite(
+        manifest,
+        dest_dir,
+        rel_path,
+        hub_id,
+        source_kind,
+        room_id,
+        registry,
+        peers,
+        num_conns,
+        false,
+        job_cancel,
+        session_cancel,
+        sockets,
+        wake,
+        emit,
+    )
+}
+
+/// Same as [`download_swarm`], with `overwrite: true` replacing `<dest>/<rel>`
+/// in place (for `version.kittyconnect` pack updates) instead of creating a
+/// `(1)` duplicate.
+#[allow(clippy::too_many_arguments)]
+pub fn download_swarm_with_overwrite(
+    manifest: Manifest,
+    dest_dir: &Path,
+    rel_path: &Path,
+    hub_id: Option<&str>,
+    source_kind: &str,
+    room_id: &str,
+    registry: Option<Arc<SwarmRegistry>>,
+    peers: PeerList,
+    num_conns: usize,
+    overwrite: bool,
+    job_cancel: &Arc<AtomicBool>,
+    session_cancel: &Arc<AtomicBool>,
+    sockets: &Arc<Mutex<Vec<TcpStream>>>,
+    wake: &Arc<(Mutex<()>, Condvar)>,
+    emit: &dyn Fn(SwarmProgress),
+) -> SwarmDownloadOutcome {
     let swarm_id = manifest.swarm_id.clone();
     if !manifest.verify() {
         return SwarmDownloadOutcome {
@@ -1763,11 +1848,31 @@ pub fn download_swarm(
         .map(|r| r.index().swarm_dir().to_path_buf())
         .unwrap_or_else(crate::portable::swarm_dir);
 
-    // Fast path: if we already have this exact verified file in our index, copy it immediately!
+    // Fast path: if we already have this exact verified file in our index, copy/replace it immediately!
     if let Some(reg) = &registry {
         if let Some(existing) = reg.index().find_valid_file(&swarm_id) {
             let target = if existing.path == base_target {
                 existing.path.clone()
+            } else if overwrite {
+                if let Some(p) = base_target.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                let tmp = base_target.with_file_name(format!(".{}.kc-copy.tmp", rand_u64()));
+                if std::fs::copy(&existing.path, &tmp).is_ok() {
+                    match crate::pack::replace_file_safely(&tmp, &base_target) {
+                        Ok(()) => {
+                            reg.index().remove_by_path(&base_target);
+                            base_target.clone()
+                        }
+                        Err(e) => {
+                            let _ = std::fs::remove_file(&tmp);
+                            return SwarmDownloadOutcome { result: Err(e), cancelled: false, host_stopped: false, swarm_id };
+                        }
+                    }
+                } else {
+                    let _ = std::fs::remove_file(&tmp);
+                    existing.path.clone()
+                }
             } else {
                 let target = crate::share::unique(&base_target);
                 if let Some(p) = target.parent() {
@@ -1853,12 +1958,20 @@ pub fn download_swarm(
 
     // Already complete from a crash right before rename?
     if bits.lock().unwrap().is_complete() {
-        let target = crate::share::unique(&base_target);
-        if let Err(e) = finalize_file(&part_path, &target) {
+        let target = if overwrite { base_target.clone() } else { crate::share::unique(&base_target) };
+        let fin = if overwrite {
+            crate::pack::replace_file_safely(&part_path, &target)
+        } else {
+            finalize_file(&part_path, &target)
+        };
+        if let Err(e) = fin {
             return SwarmDownloadOutcome { result: Err(e), cancelled: false, host_stopped: false, swarm_id };
         }
         let _ = std::fs::remove_file(&info_path);
         if let (Some(reg), Some(hid), Ok(meta)) = (&registry, hub_id, std::fs::metadata(&target)) {
+            if overwrite {
+                reg.index().remove_by_path(&target);
+            }
             save_manifest_disk(&swarm_dir, &manifest);
             reg.index().upsert(SeedRecord {
                 swarm_id: swarm_id.clone(),
@@ -2019,8 +2132,13 @@ pub fn download_swarm(
     };
 
     if all_done {
-        let target = crate::share::unique(&base_target);
-        if let Err(e) = finalize_file(&part_path, &target) {
+        let target = if overwrite { base_target } else { crate::share::unique(&base_target) };
+        let fin = if overwrite {
+            crate::pack::replace_file_safely(&part_path, &target)
+        } else {
+            finalize_file(&part_path, &target)
+        };
+        if let Err(e) = fin {
             if crate::share::resume_on() {
                 if let Some(info) = info_opt {
                     save_swarm_part_info(&info_path, &info);
@@ -2030,6 +2148,9 @@ pub fn download_swarm(
         }
         let _ = std::fs::remove_file(&info_path);
         if let (Some(reg), Some(hid), Ok(meta)) = (&registry, hub_id, std::fs::metadata(&target)) {
+            if overwrite {
+                reg.index().remove_by_path(&target);
+            }
             save_manifest_disk(&swarm_dir, &manifest_arc);
             reg.index().upsert(SeedRecord {
                 swarm_id: swarm_id.clone(),
@@ -2819,6 +2940,7 @@ mod tests {
             size: manifest.size,
             chunk_size: manifest.chunk_size,
             path: src_file.clone(),
+            zip_entry: None,
             mtime_nanos: mtime_nanos(&meta),
             manifest: manifest.clone(),
             from_share: true,
@@ -2963,6 +3085,7 @@ mod tests {
             size: m1.size,
             chunk_size: m1.chunk_size,
             path: f1.clone(),
+            zip_entry: None,
             mtime_nanos: mtime_nanos(&meta1),
             manifest: m1.clone(),
             from_share: true,
@@ -2974,6 +3097,7 @@ mod tests {
             size: m2.size,
             chunk_size: m2.chunk_size,
             path: f2.clone(),
+            zip_entry: None,
             mtime_nanos: mtime_nanos(&meta2),
             manifest: m2.clone(),
             from_share: false,

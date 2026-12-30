@@ -437,6 +437,7 @@ impl Conn {
                         size,
                         chunk_size: manifest.chunk_size,
                         path: path.clone(),
+                        zip_entry: None,
                         mtime_nanos: crate::swarm::mtime_nanos(&meta),
                         manifest,
                         from_share: false,

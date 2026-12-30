@@ -67,7 +67,17 @@ pub struct Shared {
     pub name: String,
     #[serde(skip)]
     pub path: PathBuf,
+    /// When `Some`, this shared item is an entry inside the `.zip` archive at `path`.
+    #[serde(skip)]
+    pub zip_entry: Option<String>,
     pub size: u64,
+}
+
+#[derive(Clone, Debug)]
+pub struct SharedPackInfo {
+    pub summary: crate::pack::PackSummary,
+    /// Real folder on disk when shared from a directory (`None` for virtual `.zip` packs).
+    pub folder_dir: Option<PathBuf>,
 }
 
 pub type Library = Arc<Mutex<Vec<Shared>>>;
@@ -116,42 +126,68 @@ fn disambiguate_folder(base: &str, taken: &HashSet<String>) -> String {
     unreachable!()
 }
 
-/// Adds files, and every file inside any folder, to the shared list.
-/// Deduplicates by full disk path in O(1) and disambiguates colliding display names.
+/// Adds files, and every file inside any folder (or versioned `.zip` containing
+/// `version.kittyconnect`), to the shared list.
+/// Deduplicates by `(disk path, zip_entry)` in O(1) and disambiguates colliding display names.
 pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
-    let (mut existing_paths, mut taken_names): (HashSet<PathBuf>, HashSet<String>) = {
+    let (mut existing_keys, mut taken_names): (HashSet<(PathBuf, Option<String>)>, HashSet<String>) = {
         let lib = lib.lock().unwrap();
-        let p = lib.iter().map(|s| s.path.clone()).collect();
+        let k = lib.iter().map(|s| (s.path.clone(), s.zip_entry.clone())).collect();
         let n = lib.iter().map(|s| s.name.to_lowercase()).collect();
-        (p, n)
+        (k, n)
     };
-    let mut to_add = Vec::new();
+    let mut to_add: Vec<(String, PathBuf, Option<String>, u64)> = Vec::new();
     for p in paths {
         if p.is_dir() {
             let raw_base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Folder".into());
             let mut walked = Vec::new();
             walk(p, "", &mut walked);
-            let new_files: Vec<_> = walked.into_iter().filter(|(_, fp, _)| !existing_paths.contains(fp)).collect();
+            let new_files: Vec<_> = walked
+                .into_iter()
+                .filter(|(_, fp, _)| !existing_keys.contains(&(fp.clone(), None)))
+                .collect();
             if new_files.is_empty() {
                 continue;
             }
             let base = disambiguate_folder(&raw_base, &taken_names);
             for (rel, fp, size) in new_files {
-                if !existing_paths.insert(fp.clone()) {
+                if !existing_keys.insert((fp.clone(), None)) {
                     continue;
                 }
                 let raw_name = format!("{base}/{rel}");
                 let name = disambiguate_leaf(&raw_name, &taken_names);
                 taken_names.insert(name.to_lowercase());
-                to_add.push((name, fp, size));
+                to_add.push((name, fp, None, size));
             }
-        } else if !existing_paths.contains(p) {
+        } else if let Some(zinfo) = crate::pack::inspect_zip_pack(p) {
+            // Versioned `.zip` containing `version.kittyconnect`: expose its entries
+            // as a virtual folder so receivers sync directly into an uncompressed folder
+            // with full Hub Swarm compatibility and zero re-compression.
+            let new_entries: Vec<_> = zinfo
+                .entries
+                .into_iter()
+                .filter(|e| !existing_keys.contains(&(p.clone(), Some(e.zip_entry.clone()))))
+                .collect();
+            if new_entries.is_empty() {
+                continue;
+            }
+            let base = disambiguate_folder(&zinfo.root_name, &taken_names);
+            for entry in new_entries {
+                if !existing_keys.insert((p.clone(), Some(entry.zip_entry.clone()))) {
+                    continue;
+                }
+                let raw_name = format!("{base}/{}", entry.rel);
+                let name = disambiguate_leaf(&raw_name, &taken_names);
+                taken_names.insert(name.to_lowercase());
+                to_add.push((name, p.clone(), Some(entry.zip_entry), entry.size));
+            }
+        } else if !existing_keys.contains(&(p.clone(), None)) {
             if let Ok(m) = std::fs::metadata(p) {
                 let raw_name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
                 let name = disambiguate_leaf(&raw_name, &taken_names);
-                existing_paths.insert(p.clone());
+                existing_keys.insert((p.clone(), None));
                 taken_names.insert(name.to_lowercase());
-                to_add.push((name, p.clone(), m.len()));
+                to_add.push((name, p.clone(), None, m.len()));
             }
         }
     }
@@ -159,19 +195,96 @@ pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
         return 0;
     }
     let mut lib = lib.lock().unwrap();
-    let mut cur_paths: HashSet<PathBuf> = lib.iter().map(|s| s.path.clone()).collect();
+    let mut cur_keys: HashSet<(PathBuf, Option<String>)> = lib.iter().map(|s| (s.path.clone(), s.zip_entry.clone())).collect();
     let mut cur_names: HashSet<String> = lib.iter().map(|s| s.name.to_lowercase()).collect();
     let mut added = 0;
-    for (name, path, size) in to_add {
-        if !cur_paths.insert(path.clone()) {
+    for (name, path, zip_entry, size) in to_add {
+        if !cur_keys.insert((path.clone(), zip_entry.clone())) {
             continue;
         }
         let name = disambiguate_leaf(&name, &cur_names);
         cur_names.insert(name.to_lowercase());
-        lib.push(Shared { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), name, path, size });
+        lib.push(Shared { id: NEXT_ID.fetch_add(1, Ordering::Relaxed), name, path, zip_entry, size });
         added += 1;
     }
     added
+}
+
+/// Reads the `version.kittyconnect` text for one `Shared` item (disk file or zip entry).
+fn read_shared_version_spec(entry: &Shared) -> Option<crate::pack::VersionSpec> {
+    if let Some(ref zname) = entry.zip_entry {
+        let f = File::open(&entry.path).ok()?;
+        let mut archive = zip::ZipArchive::new(f).ok()?;
+        let zf = archive.by_name(zname).ok()?;
+        if zf.size() > 64 * 1024 {
+            return None;
+        }
+        let mut text = String::new();
+        zf.take(64 * 1024).read_to_string(&mut text).ok()?;
+        crate::pack::VersionSpec::parse(&text)
+    } else {
+        let meta = std::fs::metadata(&entry.path).ok()?;
+        if !meta.is_file() || meta.len() > 64 * 1024 {
+            return None;
+        }
+        let text = std::fs::read_to_string(&entry.path).ok()?;
+        crate::pack::VersionSpec::parse(&text)
+    }
+}
+
+/// Detects all versioned packs currently in `lib` (any top-level folder that
+/// contains a valid `<root>/version.kittyconnect` file).
+pub fn detect_shared_packs(lib: &Library) -> Vec<SharedPackInfo> {
+    let files = lib.lock().unwrap().clone();
+    detect_packs_from_slice(&files)
+}
+
+pub fn detect_packs_from_slice(files: &[Shared]) -> Vec<SharedPackInfo> {
+    let mut by_root: std::collections::BTreeMap<String, Vec<&Shared>> = std::collections::BTreeMap::new();
+    for f in files {
+        if let Some((root, _)) = f.name.split_once('/') {
+            if !root.is_empty() {
+                by_root.entry(root.to_string()).or_default().push(f);
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (root, group) in by_root {
+        let prefix = format!("{root}/");
+        let ver_entry = group.iter().copied().find(|f| {
+            f.name
+                .strip_prefix(&prefix)
+                .is_some_and(|rest| !rest.contains('/') && crate::pack::is_version_rel(rest))
+        });
+        let Some(ve) = ver_entry else { continue };
+        let Some(spec) = read_shared_version_spec(ve) else { continue };
+        let from_zip = ve.zip_entry.is_some();
+        let folder_dir = if !from_zip { ve.path.parent().map(|p| p.to_path_buf()) } else { None };
+        let total_size: u64 = group
+            .iter()
+            .map(|f| {
+                if f.zip_entry.is_none() {
+                    std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(f.size)
+                } else {
+                    f.size
+                }
+            })
+            .sum();
+        out.push(SharedPackInfo {
+            summary: crate::pack::PackSummary {
+                root,
+                version: spec.version,
+                id: spec.id,
+                ignore: spec.ignore,
+                version_file_id: ve.id,
+                file_count: group.len(),
+                total_size,
+                from_zip,
+            },
+            folder_dir,
+        });
+    }
+    out
 }
 
 fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) {
@@ -620,6 +733,9 @@ struct Request {
     op: String,
     #[serde(default)]
     id: u64,
+    /// pack_manifest: pack folder root name.
+    #[serde(default)]
+    root: String,
     /// get / chunk: byte offset to start reading from.
     #[serde(default)]
     from: u64,
@@ -655,6 +771,48 @@ fn version(m: &std::fs::Metadata) -> String {
     format!("{}-{t}", m.len())
 }
 
+fn shared_ver_from_meta(entry: &Shared, m: &std::fs::Metadata) -> String {
+    if entry.zip_entry.is_some() {
+        format!("zip-{}-{}", version(m), entry.size)
+    } else {
+        version(m)
+    }
+}
+
+fn open_shared_file(entry: &Shared) -> std::io::Result<(File, u64, String)> {
+    let src_meta = std::fs::metadata(&entry.path)?;
+    let ver = shared_ver_from_meta(entry, &src_meta);
+    if let Some(ref zentry) = entry.zip_entry {
+        let materialized = crate::pack::materialize_zip_entry(&entry.path, zentry)?;
+        let f = File::open(&materialized)?;
+        let total = f.metadata()?.len();
+        Ok((f, total, ver))
+    } else {
+        let f = File::open(&entry.path)?;
+        let m = f.metadata()?;
+        Ok((f, m.len(), version(&m)))
+    }
+}
+
+fn hash_shared_entry(entry: &Shared, stop: &AtomicBool) -> std::io::Result<(String, String)> {
+    let src_meta = std::fs::metadata(&entry.path)?;
+    let ver = shared_ver_from_meta(entry, &src_meta);
+    if let Some(ref zentry) = entry.zip_entry {
+        let h = crate::pack::hash_zip_entry(&entry.path, zentry, stop)?;
+        Ok((h, ver))
+    } else {
+        let h = match known_hash(&entry.path, &ver) {
+            Some(h) => h,
+            None => {
+                let h = hash_file(&entry.path, stop)?;
+                keep_hash(&entry.path, &ver, h.clone());
+                h
+            }
+        };
+        Ok((h, ver))
+    }
+}
+
 fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
 }
@@ -670,7 +828,7 @@ fn known_hash(path: &Path, ver: &str) -> Option<String> {
 fn keep_hash(path: &Path, ver: &str, hash: String) {
     let mut h = HASHES.lock().unwrap();
     let map = h.get_or_insert_with(HashMap::new);
-    if map.len() > 500 {
+    if map.len() > 2000 {
         map.clear();
     }
     map.insert((path.to_path_buf(), ver.to_string()), hash);
@@ -756,16 +914,78 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                 }
                 let mut files = state.lib.lock().unwrap().clone();
                 for f in &mut files {
-                    if let Ok(m) = std::fs::metadata(&f.path) {
-                        f.size = m.len();
+                    if f.zip_entry.is_none() {
+                        if let Ok(m) = std::fs::metadata(&f.path) {
+                            f.size = m.len();
+                        }
                     }
                 }
+                let packs: Vec<crate::pack::PackSummary> = detect_packs_from_slice(&files)
+                    .into_iter()
+                    .map(|p| p.summary)
+                    .collect();
                 let body = json!({
                     "v": 2,
                     "rev": state.rev.load(Ordering::Relaxed),
                     "files": files,
+                    "packs": packs,
                 });
                 write_json(&mut writer, &body)?;
+                let _ = writer.flush();
+                break;
+            }
+            "pack_manifest" => {
+                if stopping {
+                    let _ = write_json(&mut writer, &json!({ "ok": false, "stopped": true, "error": "The sharer stopped sharing." }));
+                    break;
+                }
+                let files = state.lib.lock().unwrap().clone();
+                let packs = detect_packs_from_slice(&files);
+                let Some(pack) = packs.into_iter().find(|p| p.summary.root == req.root) else {
+                    let _ = write_json(&mut writer, &json!({ "ok": false, "error": "That pack isn't shared any more." }));
+                    let _ = writer.flush();
+                    break;
+                };
+                let prefix = format!("{}/", pack.summary.root);
+                let mut entries = Vec::new();
+                let mut err_msg: Option<&'static str> = None;
+                for f in files.iter().filter(|f| f.name.starts_with(&prefix)) {
+                    let Some(rel) = f.name.strip_prefix(&prefix) else { continue };
+                    let size = if f.zip_entry.is_none() {
+                        std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(f.size)
+                    } else {
+                        f.size
+                    };
+                    match hash_shared_entry(f, &state.stop) {
+                        Ok((sha256, _)) => {
+                            entries.push(crate::pack::PackManifestEntry {
+                                id: f.id,
+                                rel: rel.to_string(),
+                                name: f.name.clone(),
+                                size,
+                                sha256,
+                            });
+                        }
+                        Err(_) => {
+                            err_msg = Some("Couldn't read a file in that pack.");
+                            break;
+                        }
+                    }
+                }
+                let reply = match err_msg {
+                    Some(msg) => json!({ "ok": false, "error": msg }),
+                    None => json!({
+                        "ok": true,
+                        "manifest": crate::pack::PackManifest {
+                            root: pack.summary.root,
+                            version: pack.summary.version,
+                            id: pack.summary.id,
+                            ignore: pack.summary.ignore,
+                            entries,
+                        },
+                    }),
+                };
+                write_json(&mut writer, &reply)?;
                 let _ = writer.flush();
                 break;
             }
@@ -788,11 +1008,21 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                     break;
                 }
                 let entry = state.lib.lock().unwrap().iter().find(|s| s.id == req.id).cloned();
-                let reply = match entry.and_then(|e| std::fs::metadata(&e.path).ok().map(|m| (e, version(&m)))) {
-                    Some((e, ver)) => match crate::swarm::get_or_build_manifest(&e.path, &e.name, &state.stop) {
-                        Ok(manifest) => json!({ "ok": true, "ver": ver, "manifest": manifest }),
-                        Err(_) => json!({ "ok": false, "error": "Couldn't read that file." }),
-                    },
+                let reply = match entry.and_then(|e| std::fs::metadata(&e.path).ok().map(|m| {
+                    let ver = shared_ver_from_meta(&e, &m);
+                    (e, ver)
+                })) {
+                    Some((e, ver)) => {
+                        let built = if let Some(ref zentry) = e.zip_entry {
+                            crate::pack::manifest_from_zip_entry(&e.path, zentry, &e.name, &state.stop)
+                        } else {
+                            crate::swarm::get_or_build_manifest(&e.path, &e.name, &state.stop)
+                        };
+                        match built {
+                            Ok(manifest) => json!({ "ok": true, "ver": ver, "manifest": manifest }),
+                            Err(_) => json!({ "ok": false, "error": "Couldn't read that file." }),
+                        }
+                    }
                     None => json!({ "ok": false, "error": "That file isn't shared any more." }),
                 };
                 write_json(&mut writer, &reply)?;
@@ -819,23 +1049,33 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                     break;
                 };
                 // Reuse open file handle on this keep-alive stream if it's the same file.
-                let need_open = cached_file.as_ref().is_none_or(|(id, _, s)| *id != entry.id || s.path != entry.path);
+                let need_open = cached_file.as_ref().is_none_or(|(id, _, s)| {
+                    *id != entry.id || s.path != entry.path || s.zip_entry != entry.zip_entry
+                });
                 if need_open {
-                    match File::open(&entry.path) {
-                        Ok(f) => cached_file = Some((entry.id, f, entry.clone())),
+                    match open_shared_file(&entry) {
+                        Ok((f, _, _)) => cached_file = Some((entry.id, f, entry.clone())),
                         Err(_) => {
                             let _ = write_json(&mut writer, &json!({ "ok": false, "error": "Couldn't read that file." }));
                             break;
                         }
                     }
                 }
-                let (_, ref mut file, _) = cached_file.as_mut().unwrap();
-                let Ok(meta_before) = file.metadata() else {
+                let (_, ref mut file, ref cached_entry) = cached_file.as_mut().unwrap();
+                let Ok(meta_file) = file.metadata() else {
                     let _ = write_json(&mut writer, &json!({ "ok": false, "error": "Couldn't read that file." }));
                     break;
                 };
-                let total = meta_before.len();
-                let ver_before = version(&meta_before);
+                let total = meta_file.len();
+                let ver_before = if cached_entry.zip_entry.is_some() {
+                    let Ok(zm) = std::fs::metadata(&cached_entry.path) else {
+                        let _ = write_json(&mut writer, &json!({ "ok": false, "error": "Couldn't read that file." }));
+                        break;
+                    };
+                    shared_ver_from_meta(cached_entry, &zm)
+                } else {
+                    version(&meta_file)
+                };
                 if !req.ver.is_empty() && req.ver != ver_before {
                     let _ = write_json(
                         &mut writer,
@@ -912,7 +1152,11 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                 if aborted {
                     break;
                 }
-                let ver_after = file.metadata().ok().map(|m| version(&m));
+                let ver_after = if cached_entry.zip_entry.is_some() {
+                    std::fs::metadata(&cached_entry.path).ok().map(|zm| shared_ver_from_meta(cached_entry, &zm))
+                } else {
+                    file.metadata().ok().map(|m| version(&m))
+                };
                 if let Some(va) = ver_after.filter(|v| v != &ver_before) {
                     let new_size = file.metadata().ok().map(|m| m.len()).unwrap_or(total);
                     let _ = write_json(&mut writer, &json!({ "ok": false, "changed": true, "size": new_size, "ver": va }));
@@ -935,17 +1179,14 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                     break;
                 }
                 let entry = state.lib.lock().unwrap().iter().find(|s| s.id == req.id).cloned();
-                let opened = entry.as_ref().map(|e| File::open(&e.path));
-                let (entry, mut file) = match (entry, opened) {
-                    (Some(e), Some(Ok(f))) => (e, f),
+                let opened = entry.as_ref().map(open_shared_file);
+                let (entry, mut file, total, ver) = match (entry, opened) {
+                    (Some(e), Some(Ok((f, t, v)))) => (e, f, t, v),
                     _ => {
                         let _ = write_json(&mut writer, &json!({ "ok": false, "error": "That file isn't shared any more." }));
                         break;
                     }
                 };
-                let meta = file.metadata().ok();
-                let total = meta.as_ref().map(|m| m.len()).unwrap_or(entry.size);
-                let ver = meta.as_ref().map(version).unwrap_or_default();
                 let from = if req.from > 0 && req.from <= total && !ver.is_empty() && req.ver == ver { req.from } else { 0 };
                 if from > 0 && file.seek(SeekFrom::Start(from)).is_err() {
                     let _ = write_json(&mut writer, &json!({ "ok": false, "error": "Couldn't read that file." }));
@@ -993,7 +1234,9 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                 };
                 let ok = result.is_ok() && (from + sent) == total;
                 if let (true, Some(h)) = (ok, hasher) {
-                    keep_hash(&entry.path, &ver, hex(&h.finalize()));
+                    if entry.zip_entry.is_none() {
+                        keep_hash(&entry.path, &ver, hex(&h.finalize()));
+                    }
                 }
                 let _ = writer.flush();
                 guard.attached.remove(&xfer);
@@ -1016,17 +1259,11 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
             }
             "hash" => {
                 let entry = state.lib.lock().unwrap().iter().find(|s| s.id == req.id).cloned();
-                let reply = match entry.as_ref().and_then(|e| std::fs::metadata(&e.path).ok().map(|m| (e, version(&m)))) {
-                    Some((e, ver)) => {
-                        let hash = match known_hash(&e.path, &ver) {
-                            Some(h) => Ok(h),
-                            None => hash_file(&e.path, &state.stop).inspect(|h| keep_hash(&e.path, &ver, h.clone())),
-                        };
-                        match hash {
-                            Ok(h) => json!({ "ok": true, "sha256": h, "ver": ver }),
-                            Err(_) => json!({ "ok": false, "error": "Couldn't read that file." }),
-                        }
-                    }
+                let reply = match entry {
+                    Some(e) => match hash_shared_entry(&e, &state.stop) {
+                        Ok((h, ver)) => json!({ "ok": true, "sha256": h, "ver": ver }),
+                        Err(_) => json!({ "ok": false, "error": "Couldn't read that file." }),
+                    },
                     None => json!({ "ok": false, "error": "That file isn't shared any more." }),
                 };
                 write_json(&mut writer, &reply)?;
@@ -1053,6 +1290,7 @@ pub struct ListData {
     pub v: u8,
     pub rev: u64,
     pub files: Vec<Remote>,
+    pub packs: Vec<crate::pack::PackSummary>,
 }
 
 #[derive(Deserialize)]
@@ -1062,6 +1300,8 @@ struct ListReply {
     #[serde(default)]
     rev: u64,
     files: Vec<Remote>,
+    #[serde(default)]
+    packs: Vec<crate::pack::PackSummary>,
 }
 
 fn default_proto_v() -> u8 {
@@ -1344,7 +1584,34 @@ fn list_once_timeout(port: u16, read_timeout: Duration) -> Result<ListData, Stri
     }
     let r: ListReply = serde_json::from_value(val)
         .map_err(|_| "Got a reply that isn't from Portside file sharing. Is this a port code?".to_string())?;
-    Ok(ListData { v: r.v.max(1), rev: r.rev, files: r.files })
+    Ok(ListData { v: r.v.max(1), rev: r.rev, files: r.files, packs: r.packs })
+}
+
+/// Fetches per-file SHA-256 hashes for a versioned pack (`version.kittyconnect`)
+/// from the connected sharer so the receiver can skip unchanged files.
+pub fn fetch_pack_manifest(port: u16, root: &str, cancel: &Arc<AtomicBool>) -> Result<crate::pack::PackManifest, String> {
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
+    let mut s = TcpStream::connect_timeout(&local(port), Duration::from_secs(6))
+        .map_err(|_| "Couldn't reach the sharer to inspect pack.".to_string())?;
+    s.set_nodelay(true).ok();
+    s.set_read_timeout(Some(Duration::from_secs(180))).ok();
+    s.set_write_timeout(Some(Duration::from_secs(10))).ok();
+    let req = json!({ "op": "pack_manifest", "root": root });
+    s.write_all(format!("{req}\n").as_bytes()).map_err(|e| e.to_string())?;
+    s.flush().ok();
+    let mut reader = BufReader::new(s.take(64 * 1024 * 1024));
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|_| "The sharer didn't answer pack manifest request.".to_string())?;
+    if cancel.load(Ordering::Relaxed) {
+        return Err("Cancelled.".into());
+    }
+    let val: serde_json::Value = serde_json::from_str(&line).map_err(|_| "Bad pack manifest reply.".to_string())?;
+    if val["ok"] != true {
+        return Err(val["error"].as_str().unwrap_or("Couldn't inspect pack.").to_string());
+    }
+    serde_json::from_value(val["manifest"].clone()).map_err(|_| "Invalid pack manifest.".to_string())
 }
 
 /// Optional hub swarm context attached to a download job when in a live hub.
@@ -1365,6 +1632,12 @@ pub struct Job {
     pub dest: PathBuf,
     pub proto_v: u8,
     pub swarm_ctx: Option<SwarmJobCtx>,
+    /// When `true` (versioned pack update), replace `<dest>/<rel>` atomically in place
+    /// instead of disambiguating to `file (1).ext`.
+    pub overwrite: bool,
+    /// Optional relative path override under `dest` (e.g. `mods/a.jar` when saving
+    /// directly into a chosen pack folder instead of `<inbox>/MyPack/mods/a.jar`).
+    pub dest_rel_override: Option<PathBuf>,
 }
 
 struct CurrentJob {
@@ -1548,7 +1821,7 @@ fn try_download_swarm(
     if !crate::swarm::swarm_enabled() {
         return None;
     }
-    let rel = safe_relative(&job.file.name)?;
+    let rel = job.dest_rel_override.clone().or_else(|| safe_relative(&job.file.name))?;
     let (manifest, ver) = match crate::swarm::fetch_manifest_from_share_cancellable(port, job.file.id, job_cancel, sockets) {
         Ok(pair) => pair,
         Err(_) => {
@@ -1595,7 +1868,7 @@ fn try_download_swarm(
     }
 
     let id = job.file.id;
-    let out = crate::swarm::download_swarm(
+    let out = crate::swarm::download_swarm_with_overwrite(
         manifest,
         &job.dest,
         &rel,
@@ -1605,6 +1878,7 @@ fn try_download_swarm(
         Some(ctx.registry.clone()),
         ctx.peers.clone(),
         conns_setting(),
+        job.overwrite,
         job_cancel,
         session_cancel,
         sockets,
@@ -1651,6 +1925,19 @@ pub fn part_paths_v2(dest: &Path, rel: &Path, display_name: &str) -> (PathBuf, P
     let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
     let fp = hex(&Sha256::digest(display_name.as_bytes())[..4]);
     (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
+}
+
+fn part_paths_v2_for_job(job: &Job, rel: &Path) -> (PathBuf, PathBuf) {
+    if job.overwrite {
+        let parts_dir = crate::portable::swarm_dir().join("parts");
+        let _ = std::fs::create_dir_all(&parts_dir);
+        let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
+        let key = format!("{}|{}", job.dest.display(), job.file.name);
+        let fp = hex(&Sha256::digest(key.as_bytes())[..4]);
+        (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
+    } else {
+        part_paths_v2(&job.dest, rel, &job.file.name)
+    }
 }
 
 // --------------------------------------------------------- chunk bitset v2
@@ -1820,7 +2107,7 @@ fn download_v2(
     wake: &Arc<(Mutex<()>, Condvar)>,
     emit: &dyn Fn(RecvEvent),
 ) -> DlOutcome {
-    let rel = match safe_relative(&job.file.name) {
+    let rel = match job.dest_rel_override.clone().or_else(|| safe_relative(&job.file.name)) {
         Some(r) => r,
         None => {
             return DlOutcome {
@@ -1840,7 +2127,7 @@ fn download_v2(
             };
         }
     }
-    let (part_path, info_path) = part_paths_v2(&job.dest, &rel, &job.file.name);
+    let (part_path, info_path) = part_paths_v2_for_job(job, &rel);
     let mut total = job.file.size;
     let mut ver_seed = String::new();
     let mut xfer = initial_xfer;
@@ -1891,10 +2178,15 @@ fn download_v2(
 
         if pending.is_empty() {
             // Already complete on disk from a crash right before rename.
-            let target = unique(&base);
-            if let Err(e) = std::fs::rename(&part_path, &target) {
+            let target = if job.overwrite { base.clone() } else { unique(&base) };
+            let save_res = if job.overwrite {
+                crate::pack::replace_file_safely(&part_path, &target)
+            } else {
+                std::fs::rename(&part_path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
+            };
+            if let Err(e) = save_res {
                 return DlOutcome {
-                    result: Err(format!("Couldn't finish saving: {e}")),
+                    result: Err(e),
                     cancelled: false,
                     host_stopped: false,
                 };
@@ -2043,10 +2335,15 @@ fn download_v2(
         }
 
         if all_done && fatal.is_none() {
-            let target = unique(&base);
-            if let Err(e) = std::fs::rename(&part_path, &target) {
+            let target = if job.overwrite { base } else { unique(&base) };
+            let save_res = if job.overwrite {
+                crate::pack::replace_file_safely(&part_path, &target)
+            } else {
+                std::fs::rename(&part_path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
+            };
+            if let Err(e) = save_res {
                 return DlOutcome {
-                    result: Err(format!("Couldn't finish saving: {e}")),
+                    result: Err(e),
                     cancelled: false,
                     host_stopped: false,
                 };
@@ -2627,7 +2924,7 @@ fn download_v1(
     sockets: &Mutex<Vec<TcpStream>>,
     emit: &dyn Fn(RecvEvent),
 ) -> DlOutcome {
-    let rel = match safe_relative(&job.file.name) {
+    let rel = match job.dest_rel_override.clone().or_else(|| safe_relative(&job.file.name)) {
         Some(r) => r,
         None => {
             return DlOutcome {
@@ -2743,12 +3040,17 @@ fn download_v1(
             }
             _ => {}
         }
-        let target = unique(&base);
+        let target = if job.overwrite { base } else { unique(&base) };
         let Part { path, info_path, file, .. } = part;
         drop(file);
-        if let Err(e) = std::fs::rename(&path, &target) {
+        let save_res = if job.overwrite {
+            crate::pack::replace_file_safely(&path, &target)
+        } else {
+            std::fs::rename(&path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
+        };
+        if let Err(e) = save_res {
             return DlOutcome {
-                result: Err(format!("Couldn't finish saving: {e}")),
+                result: Err(e),
                 cancelled: false,
                 host_stopped: false,
             };
@@ -3032,7 +3334,14 @@ mod tests {
         set_resume(true, 60);
 
         let inbox = dir.join("inbox");
-        let job = || Job { file: Remote { id: file.id, name: "src.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 1, swarm_ctx: None };
+        let job = || Job {
+            file: Remote { id: file.id, name: "src.bin".into(), size: file.size },
+            dest: inbox.clone(),
+            proto_v: 1,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        };
         let events = Mutex::new(Vec::new());
         let emit = |e: RecvEvent| {
             let what = match e {
@@ -3109,7 +3418,14 @@ mod tests {
 
         let saw_multi = Arc::new(AtomicBool::new(false));
         let sm = saw_multi.clone();
-        let job = Job { file: Remote { id: file.id, name: "big.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2, swarm_ctx: None };
+        let job = Job {
+            file: Remote { id: file.id, name: "big.bin".into(), size: file.size },
+            dest: inbox.clone(),
+            proto_v: 2,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        };
         let outcome = download_v2(
             server.port,
             42,
@@ -3154,7 +3470,14 @@ mod tests {
 
         let port = flaky_tunnel_n(server.port, 4, 200 * 1024);
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "drop.bin".into(), size: file.size }, dest: inbox, proto_v: 2, swarm_ctx: None };
+        let job = Job {
+            file: Remote { id: file.id, name: "drop.bin".into(), size: file.size },
+            dest: inbox,
+            proto_v: 2,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        };
         let outcome = download_v2(
             port,
             7,
@@ -3190,7 +3513,14 @@ mod tests {
         let xfer = new_xfer_id();
         server.cancel_xfer(xfer);
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "c.bin".into(), size: file.size }, dest: inbox.clone(), proto_v: 2, swarm_ctx: None };
+        let job = Job {
+            file: Remote { id: file.id, name: "c.bin".into(), size: file.size },
+            dest: inbox.clone(),
+            proto_v: 2,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        };
         let outcome = download_v2(
             server.port,
             10,
@@ -3244,7 +3574,14 @@ mod tests {
                 }
             }),
         );
-        q.enqueue(Job { file: Remote { id: file2.id, name: "c.bin".into(), size: file2.size }, dest: inbox, proto_v: 2, swarm_ctx: None });
+        q.enqueue(Job {
+            file: Remote { id: file2.id, name: "c.bin".into(), size: file2.size },
+            dest: inbox,
+            proto_v: 2,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        });
         std::thread::sleep(Duration::from_millis(150));
         let _ = q.cancel_file(file2.id);
         let (mu, cv) = &*done_ev;
@@ -3270,7 +3607,14 @@ mod tests {
         let rev_before = rev.load(Ordering::Relaxed);
 
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "twice.bin".into(), size: file.size }, dest: inbox, proto_v: 2, swarm_ctx: None };
+        let job = Job {
+            file: Remote { id: file.id, name: "twice.bin".into(), size: file.size },
+            dest: inbox,
+            proto_v: 2,
+            swarm_ctx: None,
+            overwrite: false,
+            dest_rel_override: None,
+        };
         let get = || {
             download_v2(
                 server.port,
@@ -3296,6 +3640,106 @@ mod tests {
         assert_eq!(lib.lock().unwrap().len(), 1);
         assert_eq!(rev.load(Ordering::Relaxed), rev_before, "the list didn't change");
         assert_eq!(host_events.lock().unwrap().iter().filter(|e| e.starts_with("done:")).count(), 2);
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn versioned_zip_pack_updates_only_changed_files_in_place() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = scratch("zip_pack_sync");
+        let zip_path = dir.join("MyPack.zip");
+        {
+            let f = File::create(&zip_path).unwrap();
+            let mut zw = zip::ZipWriter::new(f);
+            let opts = zip::write::SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+            zw.start_file("MyPack/version.kittyconnect", opts).unwrap();
+            zw.write_all(b"1.0\n").unwrap();
+            zw.start_file("MyPack/mods/same.bin", opts).unwrap();
+            zw.write_all(b"same-bytes-unchanged").unwrap();
+            zw.start_file("MyPack/mods/changed.bin", opts).unwrap();
+            zw.write_all(b"new-bytes-v1").unwrap();
+            zw.start_file("MyPack/mods/added.bin", opts).unwrap();
+            zw.write_all(b"brand-new-file").unwrap();
+            zw.finish().unwrap();
+        }
+
+        let lib: Library = Arc::default();
+        assert_eq!(add_paths(&lib, std::slice::from_ref(&zip_path)), 4);
+        let (server, _, _) = start_test_server(lib);
+
+        let list = list_once(server.port).unwrap();
+        assert_eq!(list.packs.len(), 1);
+        assert_eq!(list.packs[0].root, "MyPack");
+        assert_eq!(list.packs[0].version, "1.0");
+        assert!(list.packs[0].from_zip);
+
+        // Receiver already has v0.8 unpacked in inbox/MyPack.
+        let inbox = dir.join("inbox");
+        let pack_dir = inbox.join("MyPack");
+        let swarm_dir = inbox.join(".swarm");
+        std::fs::create_dir_all(pack_dir.join("mods")).unwrap();
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+        std::fs::write(pack_dir.join("version.kittyconnect"), b"0.8\n").unwrap();
+        std::fs::write(pack_dir.join("mods/same.bin"), b"same-bytes-unchanged").unwrap();
+        std::fs::write(pack_dir.join("mods/changed.bin"), b"old-bytes-v08").unwrap();
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let manifest = fetch_pack_manifest(server.port, "MyPack", &cancel).unwrap();
+        let diff = crate::pack::compute_pack_diff(&manifest, &inbox, None, &swarm_dir, &cancel);
+        assert_eq!(diff.status, "update");
+        assert_eq!(diff.local_version.as_deref(), Some("0.8"));
+        assert_eq!(diff.unchanged_ids.len(), 1);
+        assert_eq!(diff.changed_ids.len(), 2); // changed.bin + version.kittyconnect
+        assert_eq!(diff.new_ids.len(), 1);     // added.bin
+
+        // Download only changed + new files with overwrite=true (version file last).
+        let mut to_dl: Vec<u64> = Vec::new();
+        for id in diff.changed_ids.iter().chain(diff.new_ids.iter()) {
+            if Some(*id) != diff.version_file_id {
+                to_dl.push(*id);
+            }
+        }
+        if let Some(vid) = diff.version_file_id {
+            if diff.changed_ids.contains(&vid) || diff.new_ids.contains(&vid) {
+                to_dl.push(vid);
+            }
+        }
+
+        for id in to_dl {
+            let entry = manifest.entries.iter().find(|e| e.id == id).unwrap();
+            let job = Job {
+                file: Remote { id: entry.id, name: entry.name.clone(), size: entry.size },
+                dest: diff.target_dir.clone(),
+                proto_v: 2,
+                swarm_ctx: None,
+                overwrite: true,
+                dest_rel_override: safe_relative(&entry.rel),
+            };
+            let out = download_v2(
+                server.port,
+                99,
+                new_xfer_id(),
+                &job,
+                &cancel,
+                &cancel,
+                &Arc::new(Mutex::new(Vec::new())),
+                &Arc::new((Mutex::new(()), Condvar::new())),
+                &|_| {},
+            );
+            out.result.unwrap();
+        }
+
+        assert_eq!(std::fs::read(pack_dir.join("version.kittyconnect")).unwrap(), b"1.0\n");
+        assert_eq!(std::fs::read(pack_dir.join("mods/same.bin")).unwrap(), b"same-bytes-unchanged");
+        assert_eq!(std::fs::read(pack_dir.join("mods/changed.bin")).unwrap(), b"new-bytes-v1");
+        assert_eq!(std::fs::read(pack_dir.join("mods/added.bin")).unwrap(), b"brand-new-file");
+
+        // Re-diffing now reports up_to_date with zero downloads needed!
+        let diff2 = crate::pack::compute_pack_diff(&manifest, &inbox, None, &swarm_dir, &cancel);
+        assert_eq!(diff2.status, "up_to_date");
+        assert_eq!(diff2.download_bytes, 0);
+
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
