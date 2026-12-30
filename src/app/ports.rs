@@ -2,6 +2,15 @@
 
 use crate::*;
 
+/// How a port's TailCat argument says what it carries (see `tailcat::spawn`).
+fn suffix(proto: Proto) -> &'static str {
+    match proto {
+        Proto::Tcp => "",
+        Proto::Udp => "/udp",
+        Proto::Both => "/both",
+    }
+}
+
 impl App {
     pub(crate) fn key(&mut self) -> u64 {
         self.next_key += 1;
@@ -9,7 +18,7 @@ impl App {
     }
 
     /// Opens another port set; each one is listed with its own code and Stop.
-    pub(crate) fn start_port_host(&mut self, input: &str, game: Option<String>) {
+    pub(crate) fn start_port_host(&mut self, input: &str, proto: Proto, game: Option<String>) {
         self.host_error.clear();
         let ports = match code::parse_ports(input) {
             Ok(p) => p,
@@ -22,14 +31,14 @@ impl App {
         if game.as_deref() == Some("minecraft") && !lan::listen() {
             self.host_error = "Couldn't listen for Minecraft LAN worlds (UDP 4445). The port still opens; friends can add the server by address.".into();
         }
-        if let Some(p) = ports.iter().find(|p| self.hosts.iter().any(|h| h.proc.is_some() && h.ports.contains(p))) {
+        if let Some(p) = ports.iter().find(|p| self.hosts.iter().any(|h| h.proc.is_some() && h.proto.overlaps(proto) && h.ports.contains(p))) {
             return self.host_error = format!("Port {p} is already open below.");
         }
         // Whether a server is running there yet is checked in the background (`probe`).
         let warn = String::new();
-        let mut list: Vec<String> = ports.iter().map(|p| p.to_string()).collect();
+        let mut list: Vec<String> = ports.iter().map(|p| format!("{p}{}", suffix(proto))).collect();
         // The beacon rides in the same tunnel so the friend can tell we're still here.
-        if let Some(b) = beacon::ensure(&self.proxy).filter(|b| !ports.contains(b)) {
+        if let Some(b) = beacon::ensure(&self.proxy).filter(|b| !proto.tcp() || !ports.contains(b)) {
             list.push(b.to_string());
         }
         let args = vec!["serve".into(), "--key=new".into(), list.join(",")];
@@ -43,6 +52,7 @@ impl App {
                     warn,
                     proc: Some(p),
                     ports,
+                    proto,
                     addr: None,
                     link: Link::default(),
                     peers: Peers::default(),
@@ -60,7 +70,8 @@ impl App {
 
     /// `from` says which form: Game servers and Mounts take codes that carry
     /// their port, and pick a free local port themselves.
-    pub(crate) fn start_port_join(&mut self, input: &str, ports_input: &str, locals: &[u16], lan: bool, from: JoinFrom) {
+    /// `proto` is what was picked there; without one, the code says.
+    pub(crate) fn start_port_join(&mut self, input: &str, ports_input: &str, locals: &[u16], proto: Option<Proto>, lan: bool, from: JoinFrom) {
         self.join_error.clear();
         let game_mode = from != JoinFrom::Manual;
         let c = match code::parse(input) {
@@ -83,6 +94,7 @@ impl App {
             Err(e) => return self.join_error = e,
         };
         let game = c.game.clone();
+        let proto = proto.unwrap_or(c.proto);
         // The port numbers come from the box; an older kitty:port code carries its own.
         let remotes = if ports_input.trim().is_empty() && !c.ports.is_empty() {
             c.ports.clone()
@@ -101,7 +113,7 @@ impl App {
         // A port this PC opens above: joining it here too (your own code, to
         // test it) would have TailCat's far end hand each connection straight
         // back to its near end, round and round.
-        let hosted = |p: u16| self.hosts.iter().any(|h| h.proc.is_some() && h.ports.contains(&p));
+        let hosted = |p: u16| self.hosts.iter().any(|h| h.proc.is_some() && h.proto.overlaps(proto) && h.ports.contains(&p));
         let mut maps = Vec::new();
         for (i, remote) in remotes.iter().enumerate() {
             let mut local = locals.get(i).copied().filter(|p| *p > 0).unwrap_or(*remote);
@@ -113,13 +125,13 @@ impl App {
             }
             // A game join picks another port itself (Minecraft finds it through
             // LAN anyway); a mount always does, as nobody types its address.
-            if from == JoinFrom::Mount || (game_mode && (!port_free(local, lan) || hosted(local))) {
-                local = match free_port() {
+            if from == JoinFrom::Mount || (game_mode && (!port_free(local, lan, proto) || hosted(local))) {
+                local = match free_port_for(proto) {
                     Ok(p) => p,
                     Err(e) => return self.join_error = e,
                 };
             }
-            if !port_free(local, lan) {
+            if !port_free(local, lan, proto) {
                 return self.join_error =
                     format!("Port {local} is already in use on this PC. Pick another local port for {remote}.");
             }
@@ -136,20 +148,20 @@ impl App {
                 tc_maps.push((*local, *remote));
                 continue;
             }
-            let near = match free_port() {
+            let near = match free_port_for(proto) {
                 Ok(p) => p,
                 Err(e) => return self.join_error = e,
             };
-            match loopback::LanRelay::start(*local, near) {
-                Ok(r) => relays.push(r),
+            match loopback::share_on_lan(*local, near, proto) {
+                Ok(r) => relays.extend(r),
                 Err(e) => return self.join_error = format!("Couldn't share port {local} on your network: {e}"),
             }
             tc_maps.push((near, *remote));
         }
         let mut args: Vec<String> = vec!["forward".into(), c.addr.clone()];
-        args.extend(tc_maps.iter().map(|(l, r)| format!("{l}:{r}")));
+        args.extend(tc_maps.iter().map(|(l, r)| format!("{l}:{r}{}", suffix(proto))));
         // A private local port to the host's beacon, for the 30-second check.
-        let beacon = (!remotes.contains(&beacon::PORT)).then(free_port).and_then(Result::ok);
+        let beacon = (!proto.tcp() || !remotes.contains(&beacon::PORT)).then(free_port).and_then(Result::ok);
         if let Some(b) = beacon {
             args.push(format!("{b}:{}", beacon::PORT));
         }
@@ -164,6 +176,7 @@ impl App {
                     error: String::new(),
                     proc: Some(p),
                     maps,
+                    proto,
                     lan,
                     started: Instant::now(),
                     beacon,

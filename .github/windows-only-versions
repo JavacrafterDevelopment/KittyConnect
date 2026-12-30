@@ -1,0 +1,4 @@
+# Versions (from Cargo.toml) that are built and released for Windows only, one
+# a line, to be quicker. Macs stay on the last version that had a Mac build.
+# Any version not listed here builds and releases for both.
+0.21.9

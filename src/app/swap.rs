@@ -182,6 +182,7 @@ impl App {
             warn: String::new(),
             proc: Some(proc),
             ports: vec![port],
+            proto: Proto::Tcp,
             addr: None,
             link: Link::default(),
             peers: Peers::default(),
@@ -207,7 +208,7 @@ impl App {
     fn swap_accept(&mut self) {
         let Some(Swap { st: SwapSt::Offered { code, .. }, .. }) = &self.swap else { return };
         let code = code.clone();
-        self.start_port_join(&code, "", &[], false, JoinFrom::Mount);
+        self.start_port_join(&code, "", &[], None, false, JoinFrom::Mount);
         let err = std::mem::take(&mut self.join_error);
         let Some(s) = self.swap.as_mut() else { return };
         if !err.is_empty() {

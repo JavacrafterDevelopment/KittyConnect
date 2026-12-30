@@ -23,6 +23,12 @@
 //! still never tells anyone which ports it opened, and it answers a few times
 //! a minute at most ("busy" after that), so nobody can guess through them.
 //!
+//! The check also says what the joiner wants the ports for (`"proto":"udp"`;
+//! an older joiner says nothing and means TCP), and the answer says what they
+//! carry. Right numbers opened for something else are `"ports":"wrong"` with
+//! that `"proto"`, so the joiner can say what to pick instead. A host that
+//! says "open" without a proto is an older one, which only carries TCP.
+//!
 //! Older versions send a bare `{"op":"ping"}` and get `{"pong":true}`; they
 //! still work, they just aren't listed.
 
@@ -32,6 +38,8 @@ use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 use serde_json::{json, Value};
+
+use crate::code::Proto;
 
 /// The longest name anyone sees, the same as in rooms.
 pub const MAX_NAME: usize = 32;
@@ -98,6 +106,8 @@ pub struct Report<'a> {
     pub rtt: Option<u32>,
     /// The port numbers to check, until the host has said they're open.
     pub ports: Vec<u16>,
+    /// What those ports are wanted for.
+    pub proto: Proto,
 }
 
 impl Report<'_> {
@@ -105,6 +115,7 @@ impl Report<'_> {
         let mut v = json!({ "op": "ping", "peer": self.peer, "name": my_name(), "path": self.path, "rtt": self.rtt, "addr": self.addr });
         if !self.ports.is_empty() {
             v["ports"] = json!(self.ports);
+            v["proto"] = json!(self.proto.name());
         }
         v.to_string()
     }
@@ -139,6 +150,9 @@ pub fn pong(peer: u64, ports: Option<PortCheck>) -> String {
     }
     if let Some(p) = ports {
         v["ports"] = json!(p.as_str());
+        if let PortCheck::Open(proto) | PortCheck::OtherProto(proto) = p {
+            v["proto"] = json!(proto.name());
+        }
     }
     format!("{v}\n")
 }
@@ -169,8 +183,12 @@ const CHECK_WINDOW: Duration = Duration::from_secs(20);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PortCheck {
-    /// The code opened every port asked about.
-    Open,
+    /// The code opened every port asked about, for this.
+    Open(Proto),
+    /// An older host opened every port asked about. It only carries TCP.
+    OpenOld,
+    /// It opened those ports, but not for what was asked: for this.
+    OtherProto(Proto),
     /// It didn't (or there is no such code here).
     Wrong,
     /// Asked too often just now; ask again in a moment.
@@ -180,16 +198,17 @@ pub enum PortCheck {
 impl PortCheck {
     pub fn as_str(self) -> &'static str {
         match self {
-            PortCheck::Open => "open",
-            PortCheck::Wrong => "wrong",
+            PortCheck::Open(_) | PortCheck::OpenOld => "open",
+            PortCheck::Wrong | PortCheck::OtherProto(_) => "wrong",
             PortCheck::Busy => "busy",
         }
     }
 
-    pub fn parse(s: &str) -> Option<PortCheck> {
+    /// From an answer's `ports` and `proto`.
+    pub fn parse(s: &str, proto: Option<Proto>) -> Option<PortCheck> {
         match s {
-            "open" => Some(PortCheck::Open),
-            "wrong" => Some(PortCheck::Wrong),
+            "open" => Some(proto.map_or(PortCheck::OpenOld, PortCheck::Open)),
+            "wrong" => Some(proto.map_or(PortCheck::Wrong, PortCheck::OtherProto)),
             "busy" => Some(PortCheck::Busy),
             _ => None,
         }
@@ -199,6 +218,7 @@ impl PortCheck {
 struct Served {
     addr: String,
     ports: Vec<u16>,
+    proto: Proto,
     checks: VecDeque<Instant>,
 }
 
@@ -206,10 +226,10 @@ struct Served {
 static SERVED: Mutex<Vec<Served>> = Mutex::new(Vec::new());
 
 /// A code is open (TailCat printed its address): its ports can be checked.
-pub fn serve(addr: &str, ports: &[u16]) {
+pub fn serve(addr: &str, ports: &[u16], proto: Proto) {
     let mut s = SERVED.lock().unwrap();
     s.retain(|e| e.addr != addr);
-    s.push(Served { addr: addr.to_string(), ports: ports.to_vec(), checks: VecDeque::new() });
+    s.push(Served { addr: addr.to_string(), ports: ports.to_vec(), proto, checks: VecDeque::new() });
 }
 
 /// The code closed: every check on it is "wrong" from now on.
@@ -217,9 +237,9 @@ pub fn unserve(addr: &str) {
     SERVED.lock().unwrap().retain(|e| e.addr != addr);
 }
 
-/// Whether the code `addr` opened every one of `asked`. None if nothing was
+/// Whether the code `addr` opened every one of `asked` for `proto`. None if nothing was
 /// asked (an older joiner, or one whose check already passed).
-pub fn check_ports(addr: &str, asked: &[u16]) -> Option<PortCheck> {
+pub fn check_ports(addr: &str, asked: &[u16], proto: Proto) -> Option<PortCheck> {
     if asked.is_empty() {
         return None;
     }
@@ -236,7 +256,11 @@ pub fn check_ports(addr: &str, asked: &[u16]) -> Option<PortCheck> {
     }
     e.checks.push_back(now);
     let open = asked.len() <= MAX_CHECKED && asked.iter().all(|p| e.ports.contains(p));
-    Some(if open { PortCheck::Open } else { PortCheck::Wrong })
+    Some(match open {
+        true if e.proto.covers(proto) => PortCheck::Open(e.proto),
+        true => PortCheck::OtherProto(e.proto),
+        false => PortCheck::Wrong,
+    })
 }
 
 /// A check or goodbye as the host receives it.
@@ -250,9 +274,15 @@ pub struct Heard {
     pub rtt: Option<u32>,
     pub addr: String,
     pub ports: Vec<u16>,
+    /// What the ports are wanted for; an older version says nothing (TCP).
+    pub proto: String,
 }
 
 impl Heard {
+    pub fn wants(&self) -> Proto {
+        Proto::parse(&self.proto).unwrap_or_default()
+    }
+
     pub fn parse(line: &str) -> Option<Heard> {
         serde_json::from_str(line.trim()).ok()
     }
@@ -400,7 +430,7 @@ mod tests {
     #[test]
     fn report_round_trips() {
         set_my_name(" Kit ");
-        let r = Report { peer: 42, addr: "tcabc", path: "relay", rtt: Some(31), ports: vec![25565] };
+        let r = Report { peer: 42, addr: "tcabc", path: "relay", rtt: Some(31), ports: vec![25565], proto: Proto::Tcp };
         let h = Heard::parse(&r.ping()).unwrap();
         assert!(h.is_named());
         assert_eq!((h.peer, h.name.as_str(), h.path.as_str(), h.rtt, h.addr.as_str()), (42, "Kit", "relay", Some(31), "tcabc"));
@@ -429,29 +459,53 @@ mod tests {
 
     #[test]
     fn a_port_the_code_did_not_open_is_wrong() {
-        serve("tcports1", &[25565, 47474]);
-        assert_eq!(check_ports("tcports1", &[25565]), Some(PortCheck::Open));
-        assert_eq!(check_ports("tcports1", &[25566]), Some(PortCheck::Wrong));
+        serve("tcports1", &[25565, 47474], Proto::Tcp);
+        assert_eq!(check_ports("tcports1", &[25565], Proto::Tcp), Some(PortCheck::Open(Proto::Tcp)));
+        assert_eq!(check_ports("tcports1", &[25566], Proto::Tcp), Some(PortCheck::Wrong));
         // All or nothing: which one is wrong isn't said.
-        assert_eq!(check_ports("tcports1", &[25565, 25566]), Some(PortCheck::Wrong));
-        assert_eq!(check_ports("tcports1", &[]), None);
+        assert_eq!(check_ports("tcports1", &[25565, 25566], Proto::Tcp), Some(PortCheck::Wrong));
+        assert_eq!(check_ports("tcports1", &[], Proto::Tcp), None);
         // Another code's ports don't count, nor a code that isn't open here.
-        serve("tcports2", &[7777]);
-        assert_eq!(check_ports("tcports2", &[25565]), Some(PortCheck::Wrong));
-        assert_eq!(check_ports("tcnothere", &[25565]), Some(PortCheck::Wrong));
-        assert_eq!(check_ports("", &[25565]), Some(PortCheck::Wrong));
+        serve("tcports2", &[7777], Proto::Tcp);
+        assert_eq!(check_ports("tcports2", &[25565], Proto::Tcp), Some(PortCheck::Wrong));
+        assert_eq!(check_ports("tcnothere", &[25565], Proto::Tcp), Some(PortCheck::Wrong));
+        assert_eq!(check_ports("", &[25565], Proto::Tcp), Some(PortCheck::Wrong));
         unserve("tcports1");
-        assert_eq!(check_ports("tcports1", &[25565]), Some(PortCheck::Wrong));
+        assert_eq!(check_ports("tcports1", &[25565], Proto::Tcp), Some(PortCheck::Wrong));
         unserve("tcports2");
         assert!(pong(0, Some(PortCheck::Wrong)).contains("\"ports\":\"wrong\""));
     }
 
     #[test]
+    fn a_port_opened_for_something_else_says_for_what() {
+        let answer = |addr: &str, want: Proto| {
+            let v: Value = serde_json::from_str(&pong(0, check_ports(addr, &[7777], want))).unwrap();
+            PortCheck::parse(v["ports"].as_str().unwrap(), v["proto"].as_str().and_then(Proto::parse)).unwrap()
+        };
+        serve("tcudp1", &[7777], Proto::Udp);
+        assert_eq!(answer("tcudp1", Proto::Udp), PortCheck::Open(Proto::Udp));
+        assert_eq!(answer("tcudp1", Proto::Tcp), PortCheck::OtherProto(Proto::Udp));
+        assert_eq!(answer("tcudp1", Proto::Both), PortCheck::OtherProto(Proto::Udp));
+        serve("tcudp1", &[7777], Proto::Both);
+        for want in [Proto::Tcp, Proto::Udp, Proto::Both] {
+            assert_eq!(answer("tcudp1", want), PortCheck::Open(Proto::Both));
+        }
+        // A wrong number never says what the code carries.
+        assert_eq!(check_ports("tcudp1", &[7778], Proto::Udp), Some(PortCheck::Wrong));
+        assert!(!pong(0, Some(PortCheck::Wrong)).contains("proto"));
+        unserve("tcudp1");
+        // Older versions: a joiner that doesn't say means TCP, and a host
+        // that doesn't say only carries TCP.
+        assert_eq!(Heard::parse(r#"{"op":"ping","peer":7,"ports":[7777]}"#).unwrap().wants(), Proto::Tcp);
+        assert_eq!(PortCheck::parse("open", None), Some(PortCheck::OpenOld));
+    }
+
+    #[test]
     fn port_checks_cannot_be_used_to_guess() {
-        serve("tcports3", &[40000]);
+        serve("tcports3", &[40000], Proto::Tcp);
         let mut answered = 0;
         for p in 1..=50u16 {
-            match check_ports("tcports3", &[p]) {
+            match check_ports("tcports3", &[p], Proto::Tcp) {
                 Some(PortCheck::Busy) => {}
                 _ => answered += 1,
             }
@@ -459,9 +513,9 @@ mod tests {
         assert_eq!(answered, CHECKS_PER_WINDOW);
         let many: Vec<u16> = (39990..40010).collect();
         unserve("tcports3");
-        serve("tcports3", &(39990..40010).collect::<Vec<_>>());
+        serve("tcports3", &(39990..40010).collect::<Vec<_>>(), Proto::Tcp);
         // More than MAX_CHECKED at once is never "open".
-        assert_eq!(check_ports("tcports3", &many), Some(PortCheck::Wrong));
+        assert_eq!(check_ports("tcports3", &many, Proto::Tcp), Some(PortCheck::Wrong));
         unserve("tcports3");
     }
 

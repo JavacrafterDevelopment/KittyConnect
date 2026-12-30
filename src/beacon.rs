@@ -21,7 +21,7 @@ use std::time::Duration;
 
 use tao::event_loop::EventLoopProxy;
 
-use crate::peers::Heard;
+use crate::peers::{Heard, PortCheck};
 use crate::UserEvent;
 
 /// The tunnel port the joiner forwards to. If something else on the host
@@ -79,11 +79,11 @@ fn answer(line: &str) -> (Option<String>, Option<Heard>) {
     if let Some(h) = heard.as_ref().filter(|h| h.op == "lan") {
         return (Some(crate::lan::reply(&h.addr)), None);
     }
-    let check = heard.as_ref().and_then(|h| crate::peers::check_ports(&h.addr, &h.ports));
+    let check = heard.as_ref().and_then(|h| crate::peers::check_ports(&h.addr, &h.ports, h.wants()));
     let reply = line.contains("\"ping\"").then(|| crate::peers::pong(heard.as_ref().map_or(0, |h| h.peer), check));
     // Someone who typed a port this code didn't open isn't connected to it:
     // they aren't listed (they stop on this answer).
-    let listed = heard.filter(Heard::is_named).filter(|_| check != Some(crate::peers::PortCheck::Wrong));
+    let listed = heard.filter(Heard::is_named).filter(|_| !matches!(check, Some(PortCheck::Wrong | PortCheck::OtherProto(_))));
     (reply, listed)
 }
 
@@ -113,7 +113,7 @@ mod tests {
 
     #[test]
     fn a_wrong_port_gets_wrong_and_is_not_listed() {
-        crate::peers::serve("tcbeacon1", &[25565, super::PORT]);
+        crate::peers::serve("tcbeacon1", &[25565, super::PORT], crate::code::Proto::Tcp);
         let ask = |ports: &str| answer(&format!(r#"{{"op":"ping","peer":9,"name":"Jo","path":"direct","addr":"tcbeacon1","ports":{ports}}}"#));
         let (reply, heard) = ask("[25566]");
         assert!(reply.unwrap().contains(r#""ports":"wrong""#));

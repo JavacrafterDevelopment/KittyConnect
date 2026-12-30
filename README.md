@@ -154,21 +154,26 @@ each thing.
 - Terraria/tModLoader (7777), Starbound (21025) and Vintage Story (42420) open
   their port; friends join with the address Portside shows them.
 
-*Manual port forward*: any TCP port by number.
+*Manual port forward*: any port by number, for **TCP**, **UDP** or **Both**.
+Unreal Engine games use UDP (port 7777 unless changed); web apps mostly use TCP.
 - *Open a port*: enter the port your server listens on (e.g. `8080`) and press
   **Open port**. Send your friend the TailCat code (`tc…`) and the port number,
   or tick **Include port numbers** before **Copy code** to put them in the code
-  (`kitty:port:8080:tc…`): they fill in by themselves when your friend joins.
+  (`kitty:port:8080:tc…`, or `kitty:port.udp:…` and `kitty:port.both:…`): they
+  fill in by themselves when your friend joins, and pick TCP, UDP or Both too.
   Everyone who joins is listed under that port by name, each with **Direct** or
   **Relay**.
-- *Join a port*: paste the TailCat code, type the port number, and press **Connect**. Then connect your game or
+- *Join a port*: paste the TailCat code, type the port number, pick
+  what your friend picked, and press **Connect**. Then connect your game or
   app to `127.0.0.1:<port>`. It says **Connected** once your friend's
   Portside has answered through the tunnel **and said that port is one it
   opened**; until then **Reaching**, and if nothing answers within 30 seconds,
   **Not reached** (check the code, and that they still have the port open; it
   keeps trying). A port number your friend didn't open stops with an error
   ("Port 25566 isn't open on this code") instead of connecting, and nothing
-  is left listening for it on your PC. Turn on *Share with my network* to let
+  is left listening for it on your PC. The same goes for a port that's open for
+  UDP when you picked TCP (or the other way round), and it says what to pick. Both of you need
+  0.21.9 or newer for UDP. Turn on *Share with my network* to let
   a console or another device on your Wi-Fi use it too (only the ports you
   joined; nothing else).
 - **Only the ports you open can be reached.** TailCat is given exactly those
@@ -177,7 +182,9 @@ each thing.
   own code on the same PC picks another local port by itself, so the tunnel
   never feeds back into itself.
 
-TailCat forwards **TCP** ports. Games that only use UDP won't work this way.
+UDP packets can be up to 1232 bytes. Bigger ones are lost, but Unreal Engine's
+are about 1024 by default. Every friend who joins reaches your game from their own local
+port, so the game sees them as different players. *Game servers* are all TCP.
 
 **VOIP**
 - *Host a room* (you get a single `kitty:voip:` code) or paste a code to *Join a room*.
@@ -537,10 +544,13 @@ runtime into a `WebView2\` folder beside the exe.
 
 - **Port Forward**: the host runs `tailcat serve <ports>,47474` (the beacon,
   below), and the joiner runs `tailcat forward <addr> <local>:<remote>…`.
+  UDP ports go through the same tunnel, carried the way voice is: a lost packet
+  is just lost, and nothing waits for it. The beacon stays TCP.
   TailCat admits only the listed ports (its packet filter drops anything
   else, with no reply) and hands each to `localhost:<port>`. Until it has
   passed, the joiner's check carries the port numbers it typed, and the host
-  answers `open` only if that code opened every one of them, else `wrong`,
+  answers `open` only if that code opened every one of them (for what the
+  joiner picked: TCP, UDP or both), else `wrong`,
   and the joiner stops. The host answers for the ports asked and nothing
   else, at most 10 times in 20 seconds per code, so the code itself never says
   which ports it opened, and they can't be guessed through it.
@@ -781,7 +791,10 @@ both on GitHub, attaches `KittyConnect-windows-x64.zip` and
 `Portside-macos.dmg` to the release, and updates `update.json` and
 `update-macos.json` on the `updates` branch, which is where the Launcher looks
 for new versions. [`check.yml`](.github/workflows/check.yml) builds and tests
-both on every push/PR, and keeps test artifacts as downloads.
+both on every push/PR, and keeps test artifacts as downloads. A version listed
+in [`.github/windows-only-versions`](.github/windows-only-versions) is built and
+released for Windows alone, and Macs stay on the last version that had a Mac
+build.
 
 TailCat is © Tailscale Inc & contributors, BSD 3-Clause.
 The licenses of everything compiled into `portside_net` (TailCat, Tailscale,

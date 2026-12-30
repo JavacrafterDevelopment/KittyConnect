@@ -536,14 +536,14 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
             });
         }
     });
-    d.on(move |a| a.host.start_port_host(&echo_port.to_string(), None));
+    d.on(move |a| a.host.start_port_host(&echo_port.to_string(), Proto::Tcp, None));
     d.wait("the port to open", 60, move |a| a.host.hosts.iter().any(|h| h.ports == [echo_port] && h.addr.is_some()))?;
     let port_code =
         d.on(move |a| a.host.hosts.iter().find(|h| h.ports == [echo_port]).and_then(|h| h.addr.clone()).unwrap_or_default());
     codes.insert("port".into(), json!(port_code));
     let local = free_port()?;
     let pc = port_code.clone();
-    d.on(move |a| a.friend.start_port_join(&pc, &echo_port.to_string(), &[local], false, JoinFrom::Manual));
+    d.on(move |a| a.friend.start_port_join(&pc, &echo_port.to_string(), &[local], Some(Proto::Tcp), false, JoinFrom::Manual));
     d.wait("the port join to pass its port check", 60, move |a| {
         a.friend.joins.iter().any(|j| j.maps == [(local, echo_port)] && j.st == St::Live)
     })?;
@@ -563,7 +563,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     let wrong = if echo_port == 65535 { echo_port - 1 } else { echo_port + 1 };
     let wrong_local = free_port()?;
     let pc = port_code.clone();
-    d.on(move |a| a.friend.start_port_join(&pc, &wrong.to_string(), &[wrong_local], false, JoinFrom::Manual));
+    d.on(move |a| a.friend.start_port_join(&pc, &wrong.to_string(), &[wrong_local], Some(Proto::Tcp), false, JoinFrom::Manual));
     d.wait("the wrong port to be refused", 60, move |a| {
         a.friend.joins.iter().any(|j| j.maps == [(wrong_local, wrong)] && j.st == St::Error && j.error.contains("isn't open"))
     })?;
@@ -573,13 +573,65 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     }
     results.insert("wrong_port".into(), json!(format!("port {wrong}: refused by the host's check, nothing left listening")));
 
+    // ----------------------------------------------------------- UDP ports
+    // A game that talks UDP: opened for UDP, then for both, joined from the
+    // code with the port in it. The far side answers each packet in capitals.
+    let game = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+    let game_port = game.local_addr().map_err(|e| e.to_string())?.port();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 2048];
+        while let Ok((n, from)) = game.recv_from(&mut buf) {
+            let _ = game.send_to(&buf[..n].to_ascii_uppercase(), from);
+        }
+    });
+    let mut udp_ok = Vec::new();
+    for (proto, lan) in [(Proto::Udp, false), (Proto::Both, true)] {
+        d.on(move |a| a.host.start_port_host(&game_port.to_string(), proto, None));
+        d.wait("the UDP port to open", 60, move |a| a.host.hosts.iter().any(|h| h.proto == proto && h.ports == [game_port] && h.addr.is_some()))?;
+        let addr = d.on(move |a| a.host.hosts.iter().find(|h| h.proto == proto && h.ports == [game_port]).and_then(|h| h.addr.clone()).unwrap_or_default());
+        codes.insert(format!("port_{}", proto.name()), json!(addr));
+
+        // Picked TCP for a UDP port: told what to pick, nothing left open.
+        if proto == Proto::Udp {
+            let bare = addr.clone();
+            let near = free_port()?;
+            d.on(move |a| a.friend.start_port_join(&bare, &game_port.to_string(), &[near], Some(Proto::Tcp), false, JoinFrom::Manual));
+            d.wait("TCP to a UDP port to be refused", 60, |a| a.friend.joins.iter().any(|j| j.st == St::Error && j.error.contains("open for UDP, not TCP")))?;
+        }
+
+        let local = free_port_for(proto)?;
+        let code = crate::code::port(&[game_port], proto, &addr);
+        d.on(move |a| a.friend.start_port_join(&code, "", &[local], None, lan, JoinFrom::Manual));
+        d.wait("the UDP join to pass its port check", 60, move |a| {
+            a.friend.joins.iter().any(|j| j.maps == [(local, game_port)] && j.proto == proto && j.st == St::Live)
+        })?;
+        let c = std::net::UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).map_err(|e| e.to_string())?;
+        c.set_read_timeout(Some(Duration::from_millis(500))).ok();
+        // As big as an Unreal packet gets (1024 bytes), all of it the marker.
+        let sent: Vec<u8> = port_data.bytes().cycle().take(1024).collect();
+        let mut buf = [0u8; 2048];
+        let back = (0..60).find_map(|_| {
+            c.send_to(&sent, (Ipv4Addr::LOCALHOST, local)).ok()?;
+            c.recv(&mut buf).ok()
+        });
+        if back.map(|n| &buf[..n]) != Some(&sent.to_ascii_uppercase()[..]) {
+            return Err(format!("no UDP answer through a {} port", proto.label()));
+        }
+        udp_ok.push(proto.label());
+        d.on(move |a| {
+            a.friend.joins.retain(|j| j.proto == Proto::Tcp);
+            a.host.hosts.retain(|h| h.proto == Proto::Tcp);
+        });
+    }
+    results.insert("port_forward_udp".into(), json!(format!("1024-byte packets there and back, open for {}", udp_ok.join(" and for "))));
+
     // ------------------------------------------------- Minecraft LAN world
     // The host opens a Minecraft port; "Minecraft" on the host announces a
     // LAN world on UDP 4445, from 127.0.0.1; the friend joins with the game
     // code, asks the host's beacon through the tunnel, and announces the
     // world to its own Minecraft on 127.0.0.1.
     let mc_port = free_port()?;
-    d.on(move |a| a.host.start_port_host(&mc_port.to_string(), Some("minecraft".into())));
+    d.on(move |a| a.host.start_port_host(&mc_port.to_string(), Proto::Tcp, Some("minecraft".into())));
     d.wait("the Minecraft port to open", 60, move |a| a.host.hosts.iter().any(|h| h.ports == [mc_port] && h.addr.is_some()))?;
     let mc_code = d.on(move |a| {
         a.host.hosts.iter().find(|h| h.ports == [mc_port]).and_then(|h| h.addr.clone()).map(|ad| code::game("minecraft", mc_port, &ad)).unwrap_or_default()
@@ -594,7 +646,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
             std::thread::sleep(Duration::from_millis(1500));
         }
     });
-    d.on(move |a| a.friend.start_port_join(&mc_code, "", &[], false, JoinFrom::Game));
+    d.on(move |a| a.friend.start_port_join(&mc_code, "", &[], None, false, JoinFrom::Game));
     let wm = world.clone();
     let shown = d.wait("the host's LAN world announced on the friend's PC", 90, move |a| {
         a.friend.adverts.iter().any(|(_, motd)| motd.contains(&wm))
@@ -620,7 +672,7 @@ fn script(d: &Drive, work: &std::path::Path) -> Result<Value, String> {
     });
     codes.insert("mount".into(), json!(mount_code));
     let mc = mount_code.clone();
-    d.on(move |a| a.friend.start_port_join(&mc, "", &[], false, JoinFrom::Mount));
+    d.on(move |a| a.friend.start_port_join(&mc, "", &[], None, false, JoinFrom::Mount));
     d.wait("the mount join and its info", 60, |a| {
         a.friend.joins.iter().any(|j| j.st == St::Live && j.mount.as_ref().is_some_and(|m| m.info.is_some()))
     })?;

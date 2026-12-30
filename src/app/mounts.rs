@@ -33,6 +33,7 @@ impl App {
                     warn: String::new(),
                     proc: Some(p),
                     ports: vec![server.port],
+                    proto: Proto::Tcp,
                     addr: None,
                     link: Link::default(),
                     peers: Peers::default(),

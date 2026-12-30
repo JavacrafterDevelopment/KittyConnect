@@ -365,8 +365,8 @@
           <!-- Pick one: game servers or manual. -->
           <div id="pf-home">
             <p class="lib-note">Let friends reach a server on your PC as if it were on their own
-              machine, with no port forwarding on your router. TailCat carries <b>TCP</b>; games
-              that only use UDP won't work this way.</p>
+              machine, with no port forwarding on your router. It carries <b>TCP</b>,
+              <b>UDP</b> or both.</p>
             <div class="panes">
               <button class="card pane choice" data-pf="games">
                 <span class="choice-ico">
@@ -382,7 +382,7 @@
                   <svg width="22" height="22" viewBox="0 0 24 24" fill="none"><rect x="2.5" y="7" width="19" height="10" rx="2.4" stroke="currentColor" stroke-width="1.6"/><path d="M7 12h2M11 12h2M15 12h2" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/></svg>
                 </span>
                 <span class="choice-title">Manual port forward</span>
-                <span class="set-desc">Open or join any TCP port by number: a web app, a dev server, or
+                <span class="set-desc">Open or join any TCP or UDP port by number: a web app, a dev server, or
                   a game that isn't in the list.</span>
                 <span class="meta" id="pf-manual-count"></span>
               </button>
@@ -432,8 +432,8 @@
           <!-- Manual: any port by number. -->
           <div id="pf-manual" class="hide">
           <p class="lib-note">Let a friend reach a server on your PC (a web app, a dev server) as if
-            it were on their own machine, with no port forwarding on your router. TailCat carries
-            <b>TCP</b> ports; games that only use UDP won't work this way.</p>
+            it were on their own machine, with no port forwarding on your router. Pick
+            <b>TCP</b>, <b>UDP</b> or <b>Both</b>, whichever the game or app uses.</p>
 
           <div class="panes">
             <!-- Host -->
@@ -444,13 +444,20 @@
 
               <label class="field-label" for="host-ports">Port numbers on this PC</label>
               <input id="host-ports" class="input" spellcheck="false" autocomplete="off" placeholder="25565, 8080">
+              <div class="seg" id="host-proto" role="radiogroup" aria-label="TCP, UDP or both">
+                <button type="button" class="seg-btn on" data-proto="tcp" role="radio" aria-checked="true">TCP</button>
+                <button type="button" class="seg-btn" data-proto="udp" role="radio" aria-checked="false">UDP</button>
+                <button type="button" class="seg-btn" data-proto="both" role="radio" aria-checked="false">Both</button>
+              </div>
+              <p class="set-desc proto-tip">Most web apps use TCP. Unreal Engine games use UDP. Not sure? Pick Both.</p>
               <div class="presets">
                 <span class="meta">Common:</span>
+                <button class="tag" data-preset="7777" data-preset-proto="udp">Unreal 7777</button>
                 <button class="tag" data-preset="25565">Minecraft 25565</button>
                 <button class="tag" data-preset="8080">Web 8080</button>
                 <button class="tag" data-preset="3000">Dev 3000</button>
                 <button class="tag" data-preset="7777">Terraria 7777</button>
-                <button class="tag" data-preset="27015">Source 27015</button>
+                <button class="tag" data-preset="27015" data-preset-proto="both">Source 27015</button>
               </div>
 
               <p class="err" id="host-error"></p>
@@ -475,6 +482,13 @@
 
               <label class="field-label" for="join-ports">Their port numbers</label>
               <input id="join-ports" class="input" spellcheck="false" autocomplete="off" placeholder="25565">
+
+              <div class="seg" id="join-proto" role="radiogroup" aria-label="TCP, UDP or both">
+                <button type="button" class="seg-btn on" data-proto="tcp" role="radio" aria-checked="true">TCP</button>
+                <button type="button" class="seg-btn" data-proto="udp" role="radio" aria-checked="false">UDP</button>
+                <button type="button" class="seg-btn" data-proto="both" role="radio" aria-checked="false">Both</button>
+              </div>
+              <p class="set-desc proto-tip">Pick the same one your friend did. A code with the port number in it picks for you.</p>
 
               <div class="maps" id="join-maps"></div>
 

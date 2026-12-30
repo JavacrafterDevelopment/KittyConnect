@@ -4,12 +4,15 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"fmt"
 	"io"
 	"net"
 	"net/http/httptest"
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -436,5 +439,73 @@ func TestGenKeyFileAndServeSavedKey(t *testing.T) {
 	}); err == nil {
 		s2.Close()
 		t.Fatal("refused expected for key file without pre-shared key")
+	}
+}
+
+// Port Forward carries other programs' UDP (a game's), which may send
+// datagrams bigger than the tunnel carries (tailcat.MaxUDPPayload). Those are
+// lost, but one of them must never end the flow, whichever side sent it.
+func TestUDPFlowSurvivesBigDatagrams(t *testing.T) {
+	region := localRelay(t)
+	// Echoes, and answers "big N" with N bytes.
+	server, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer server.Close()
+	port := uint16(server.LocalAddr().(*net.UDPAddr).Port)
+	go func() {
+		buf := make([]byte, 65535)
+		for {
+			n, src, err := server.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				return
+			}
+			out := buf[:n]
+			if size, ok := strings.CutPrefix(string(out), "big "); ok {
+				n, _ := strconv.Atoi(size)
+				out = make([]byte, n)
+			}
+			server.WriteToUDPAddrPort(out, src)
+		}
+	}()
+
+	srv, addr, err := serveTunnels(t.Context(), logger.Discard, nil, serveOpts{Key: "new", UDPPorts: []uint16{port}, Region: region})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	local := freePort(t)
+	f, err := forwardTunnels(t.Context(), logger.Discard, nil, forwardOpts{Addr: addr, UDP: []portMap{{Local: local, Remote: port}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	c, err := net.DialUDP("udp4", nil, &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: int(local)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+	udpEcho(t, c, []byte("first"))
+	drain := func() {
+		buf := make([]byte, 65535)
+		for {
+			c.SetReadDeadline(time.Now().Add(500 * time.Millisecond))
+			if _, err := c.Read(buf); err != nil {
+				return
+			}
+		}
+	}
+	for _, size := range []int{1400, 8000, 60000} {
+		c.Write(make([]byte, size))
+		drain()
+		udpEcho(t, c, []byte("after a big one sent"))
+		fmt.Fprintf(c, "big %d", size)
+		drain()
+		start := time.Now()
+		udpEcho(t, c, []byte("after a big one received"))
+		if d := time.Since(start); d > 5*time.Second {
+			t.Errorf("%d bytes from the server stalled the flow for %v", size, d)
+		}
 	}
 }
