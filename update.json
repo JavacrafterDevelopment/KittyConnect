@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.21.8",
-      "published": "2026-12-30T05:08:46Z",
-      "notes": "## What's Changed\n* Shared files stay listed after a download (0.21.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/33\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.7...v0.21.8",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.8",
+      "version": "0.21.9",
+      "published": "2026-12-30T05:52:31Z",
+      "notes": "## What's Changed\n* Port Forward carries TCP, UDP or both (0.21.9, Windows only) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/34\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.8...v0.21.9",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.9",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.8/KittyConnect-windows-x64.zip",
-        "size": 15430430,
-        "sha256": "8ece0437e0857dc190847d6d49e43c921f056bd509b26b456a2bd7dc4c3af108"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.9/KittyConnect-windows-x64.zip",
+        "size": 15440888,
+        "sha256": "ce7bff5675a128d9efaf217898e787127a4f93d7420d8c1d209ea6f3680ee0f0"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6512640,
-          "sha256": "b065d9f4679a1d92b332b70a133fe28124255339827dc4facd456afc782e9bb6"
+          "size": 6538240,
+          "sha256": "6af50e1d3e1560fc9cfb74784dac9347ab99d766ade39ee73ec196a111521c2f"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "6323e23a00cdb8396705fac68a470e577207e8c97436d0f44db524555131778f"
+          "sha256": "3a73c8684567fe3b161575862eef2f1dcd0ee198bfe6ae4332bab826c935541a"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.21.8",
-      "published": "2026-12-30T05:08:46Z",
-      "notes": "## What's Changed\n* Shared files stay listed after a download (0.21.8) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/33\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.7...v0.21.8",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.8",
+      "version": "0.21.9",
+      "published": "2026-12-30T05:52:31Z",
+      "notes": "## What's Changed\n* Port Forward carries TCP, UDP or both (0.21.9, Windows only) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/34\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.8...v0.21.9",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.21.9",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.8/KittyConnect-windows-x64.zip",
-        "size": 15430430,
-        "sha256": "8ece0437e0857dc190847d6d49e43c921f056bd509b26b456a2bd7dc4c3af108"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.21.9/KittyConnect-windows-x64.zip",
+        "size": 15440888,
+        "sha256": "ce7bff5675a128d9efaf217898e787127a4f93d7420d8c1d209ea6f3680ee0f0"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6512640,
-          "sha256": "b065d9f4679a1d92b332b70a133fe28124255339827dc4facd456afc782e9bb6"
+          "size": 6538240,
+          "sha256": "6af50e1d3e1560fc9cfb74784dac9347ab99d766ade39ee73ec196a111521c2f"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "6323e23a00cdb8396705fac68a470e577207e8c97436d0f44db524555131778f"
+          "sha256": "3a73c8684567fe3b161575862eef2f1dcd0ee198bfe6ae4332bab826c935541a"
         },
         {
           "path": "Start KittyConnect.bat",
