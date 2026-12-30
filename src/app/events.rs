@@ -161,14 +161,13 @@ impl App {
                 }
                 (true, None)
             }
-            ShareEvent::Completed { xfer, file_id, name, size, peer_name, removed } => {
+            ShareEvent::Completed { xfer, file_id, name, size, peer_name } => {
                 self.share.sending.remove(&xfer);
                 self.share.sent += 1;
                 self.share.completed.insert(0, ShareDone { id: file_id, name: name.clone(), size, peer_name: peer_name.clone() });
                 self.share.completed.truncate(100);
                 let who = if peer_name.is_empty() { String::new() } else { format!(" to {peer_name}") };
-                let note = if removed { " (removed from share)" } else { "" };
-                self.share.log.push(format!("Portside: sent {name}{who}{note}"));
+                self.share.log.push(format!("Portside: sent {name}{who}"));
                 (true, None)
             }
             ShareEvent::Cancelled { xfer, name, by_peer } => {
@@ -207,11 +206,7 @@ impl App {
                     self.recv.link.peer_seen = true;
                     self.recv.link.next_ping = Some(Instant::now());
                 }
-                let files: Vec<Remote> = data
-                    .files
-                    .into_iter()
-                    .filter(|f| !self.recv.completed_ids.contains(&f.id))
-                    .collect();
+                let files = data.files;
                 let keep_ids: std::collections::HashSet<u64> = files.iter().map(|f| f.id).collect();
                 self.recv.states.retain(|id, st| {
                     keep_ids.contains(id) || matches!(st.st, "queued" | "downloading" | "retrying" | "checking")
@@ -316,9 +311,10 @@ impl App {
                 }
                 match result {
                     Ok(path) => {
-                        self.recv.files.retain(|f| f.id != id);
                         self.recv.states.remove(&id);
                         self.recv.completed_ids.insert(id);
+                        // Downloaded again: the newest copy is the one to show.
+                        self.recv.saved.retain(|s| s.id != id);
                         self.recv.saved.insert(0, RecvSaved { id, name: name.clone(), size, path });
                         self.recv.saved.truncate(200);
                         self.status = (format!("Downloaded {name}"), "ok");

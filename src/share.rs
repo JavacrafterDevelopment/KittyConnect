@@ -7,10 +7,10 @@
 //! Protocol v2 (0.21.6+): keep-alive TCP connections pulling fixed-size chunks
 //! in parallel across multiple streams (aria2 / hf_transfer style), with
 //! inline per-chunk SHA-256 verification, two-way cancellation, infinite retry
-//! until cancelled, and post-save `ack` for 1-to-1 removal:
+//! until cancelled, and a post-save `ack` so the sharer knows it arrived:
 //!
 //!   → {"op":"list"}\n
-//!     ← {"v":2,"rev":3,"oneToOne":true,"files":[{"id":1,"name":"a/b.txt","size":3}]}\n
+//!     ← {"v":2,"rev":3,"files":[{"id":1,"name":"a/b.txt","size":3}]}\n
 //!   → {"op":"chunk","id":1,"xfer":42,"peer":99,"name":"Alex","ver":"…","from":0,"len":4194304,"have":0}\n
 //!     ← {"ok":true,"size":524288000,"ver":"…","from":0,"len":4194304}\n
 //!     ← <len raw bytes>
@@ -18,7 +18,7 @@
 //!   → {"op":"cancel","id":1,"xfer":42,"peer":99}\n
 //!     ← {"ok":true}\n
 //!   → {"op":"ack","id":1,"xfer":42,"peer":99}\n
-//!     ← {"ok":true,"removed":true}\n
+//!     ← {"ok":true}\n
 //!   → {"op":"ping",…}\n
 //!     ← {"pong":true,"name":…,"rev":3}\n   (or "stopped":true when closing)
 //!
@@ -211,7 +211,6 @@ pub enum ShareEvent {
         name: String,
         size: u64,
         peer_name: String,
-        removed: bool,
     },
     /// Transfer explicitly cancelled by either side (or peer sent bye).
     Cancelled {
@@ -260,7 +259,6 @@ impl HostXfer {
 struct ServerState {
     lib: Library,
     rev: Arc<AtomicU64>,
-    one_to_one: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     stopping: Arc<AtomicBool>,
     active_conns: AtomicUsize,
@@ -459,15 +457,15 @@ impl ServerState {
         }
     }
 
-    fn complete_ack(&self, xfer: u64, file_id: u64, peer_id: u64, peer_name: &str) -> bool {
+    fn complete_ack(&self, xfer: u64, file_id: u64, peer_id: u64, peer_name: &str) {
         if xfer != 0 && self.is_completed(xfer) {
-            return true;
+            return;
         }
         let host_xfer = {
             let mut xfers = self.xfers.lock().unwrap();
             if let Some(x) = xfers.get(&xfer) {
                 if peer_id != 0 && x.peer_id != 0 && x.peer_id != peer_id {
-                    return false;
+                    return;
                 }
             }
             if xfer != 0 {
@@ -477,45 +475,19 @@ impl ServerState {
         };
         if let Some(mut x) = host_xfer {
             x.shutdown_all();
-            let (removed, size) = self.maybe_remove_file(file_id, x.total);
             let pname = if !peer_name.is_empty() { peer_name.to_string() } else { x.peer_name };
-            self.emit(ShareEvent::Completed { xfer, file_id, name: x.name, size, peer_name: pname, removed });
-            return removed;
+            self.emit(ShareEvent::Completed { xfer, file_id, name: x.name, size: x.total, peer_name: pname });
+            return;
         }
         let entry = self.lib.lock().unwrap().iter().find(|s| s.id == file_id).cloned();
         if let Some(e) = entry {
-            let (removed, size) = self.maybe_remove_file(file_id, e.size);
             self.emit(ShareEvent::Completed {
                 xfer,
                 file_id,
                 name: e.name,
-                size,
+                size: e.size,
                 peer_name: peer_name.to_string(),
-                removed,
             });
-            return removed;
-        }
-        false
-    }
-
-    fn maybe_remove_file(&self, file_id: u64, fallback_size: u64) -> (bool, u64) {
-        let mut lib = self.lib.lock().unwrap();
-        let size = lib
-            .iter()
-            .find(|s| s.id == file_id)
-            .and_then(|s| std::fs::metadata(&s.path).ok().map(|m| m.len()).or(Some(s.size)))
-            .unwrap_or(fallback_size);
-        if self.one_to_one.load(Ordering::Relaxed) {
-            let before = lib.len();
-            lib.retain(|s| s.id != file_id);
-            let removed = lib.len() != before;
-            drop(lib);
-            if removed {
-                self.rev.fetch_add(1, Ordering::Relaxed);
-            }
-            (removed, size)
-        } else {
-            (false, size)
         }
     }
 }
@@ -548,14 +520,12 @@ impl Server {
     pub fn start(
         lib: Library,
         rev: Arc<AtomicU64>,
-        one_to_one: Arc<AtomicBool>,
         proxy: EventLoopProxy<UserEvent>,
     ) -> Result<Server, String> {
         let proxy = Mutex::new(proxy);
         Server::start_with(
             lib,
             rev,
-            one_to_one,
             Arc::new(move |e| {
                 let _ = proxy.lock().unwrap().send_event(e);
             }),
@@ -565,7 +535,6 @@ impl Server {
     fn start_with(
         lib: Library,
         rev: Arc<AtomicU64>,
-        one_to_one: Arc<AtomicBool>,
         proxy: Emit,
     ) -> Result<Server, String> {
         let (v4, v6) = crate::loopback::listen().map_err(|e| format!("Couldn't open the file server: {e}"))?;
@@ -573,7 +542,6 @@ impl Server {
         let state = Arc::new(ServerState {
             lib,
             rev,
-            one_to_one,
             stop: Arc::new(AtomicBool::new(false)),
             stopping: Arc::new(AtomicBool::new(false)),
             active_conns: AtomicUsize::new(0),
@@ -795,7 +763,6 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                 let body = json!({
                     "v": 2,
                     "rev": state.rev.load(Ordering::Relaxed),
-                    "oneToOne": state.one_to_one.load(Ordering::Relaxed),
                     "files": files,
                 });
                 write_json(&mut writer, &body)?;
@@ -810,8 +777,8 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
             }
             "ack" => {
                 let peer_name = crate::peers::clean_name(&req.name);
-                let removed = state.complete_ack(req.xfer, req.id, req.peer, &peer_name);
-                let _ = write_json(&mut writer, &json!({ "ok": true, "removed": removed }));
+                state.complete_ack(req.xfer, req.id, req.peer, &peer_name);
+                let _ = write_json(&mut writer, &json!({ "ok": true }));
                 let _ = writer.flush();
                 break;
             }
@@ -828,7 +795,7 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                     let _ = write_json(&mut writer, &json!({ "ok": false, "error": "Missing transfer id." }));
                     break;
                 }
-                // Check file is still in library (might have been removed or consumed).
+                // Check file is still in library (might have been removed).
                 let in_lib = state.lib.lock().unwrap().iter().find(|s| s.id == req.id).cloned();
                 let Some(entry) = in_lib else {
                     let _ = write_json(&mut writer, &json!({ "ok": false, "cancelled": true, "error": "That file isn't shared any more." }));
@@ -1023,7 +990,6 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                         name: entry.name,
                         size: total,
                         peer_name,
-                        removed: false,
                     });
                 } else if !state.is_cancelled(xfer) {
                     state.emit(ShareEvent::Interrupted { xfer, name: entry.name });
@@ -1069,7 +1035,6 @@ pub struct ListData {
     pub v: u8,
     pub rev: u64,
     pub files: Vec<Remote>,
-    pub one_to_one: bool,
 }
 
 #[derive(Deserialize)]
@@ -1078,8 +1043,6 @@ struct ListReply {
     v: u8,
     #[serde(default)]
     rev: u64,
-    #[serde(default, rename = "oneToOne")]
-    one_to_one: bool,
     files: Vec<Remote>,
 }
 
@@ -1221,21 +1184,6 @@ pub fn save_inbox(dir: &Path) {
     crate::prefs::save("downloads", v);
 }
 
-pub fn load_one_to_one() -> bool {
-    if cfg!(test) {
-        return true;
-    }
-    let v = crate::prefs::load("share");
-    v["oneToOne"].as_bool().unwrap_or(true)
-}
-
-pub fn save_one_to_one(on: bool) {
-    if cfg!(test) {
-        return;
-    }
-    crate::prefs::save("share", json!({ "oneToOne": on }));
-}
-
 /// Settings → Downloads, as saved (settings.json "downloads").
 pub fn load_download_prefs() {
     if cfg!(test) {
@@ -1351,7 +1299,7 @@ fn list_once_timeout(port: u16, read_timeout: Duration) -> Result<ListData, Stri
     }
     let r: ListReply = serde_json::from_value(val)
         .map_err(|_| "Got a reply that isn't from Portside file sharing. Is this a port code?".to_string())?;
-    Ok(ListData { v: r.v.max(1), rev: r.rev, files: r.files, one_to_one: r.one_to_one })
+    Ok(ListData { v: r.v.max(1), rev: r.rev, files: r.files })
 }
 
 pub struct Job {
@@ -2865,22 +2813,20 @@ mod tests {
             .collect()
     }
 
-    fn start_test_server(lib: Library, one_to_one: bool) -> (Server, Arc<AtomicU64>, Arc<Mutex<Vec<String>>>) {
+    fn start_test_server(lib: Library) -> (Server, Arc<AtomicU64>, Arc<Mutex<Vec<String>>>) {
         let rev = Arc::new(AtomicU64::new(1));
-        let o2o = Arc::new(AtomicBool::new(one_to_one));
         let events = Arc::new(Mutex::new(Vec::new()));
         let ev_copy = events.clone();
         let srv = Server::start_with(
             lib,
             rev.clone(),
-            o2o,
             Arc::new(move |e| {
                 if let UserEvent::Share(se) = e {
                     let s = match se {
                         ShareEvent::Progress { xfer, done, conns, retrying, .. } => {
                             format!("prog:{xfer}:{done}:{conns}:{retrying}")
                         }
-                        ShareEvent::Completed { xfer, removed, .. } => format!("done:{xfer}:{removed}"),
+                        ShareEvent::Completed { xfer, .. } => format!("done:{xfer}"),
                         ShareEvent::Cancelled { xfer, by_peer, .. } => format!("cancel:{xfer}:{by_peer}"),
                         ShareEvent::Interrupted { xfer, .. } => format!("int:{xfer}"),
                     };
@@ -2904,7 +2850,7 @@ mod tests {
         let lib: Library = Arc::default();
         assert_eq!(add_paths(&lib, std::slice::from_ref(&src)), 1);
         let file = { lib.lock().unwrap()[0].clone() };
-        let (server, _, _) = start_test_server(lib, false);
+        let (server, _, _) = start_test_server(lib);
         set_resume(true, 60);
 
         let inbox = dir.join("inbox");
@@ -2974,7 +2920,7 @@ mod tests {
         let lib: Library = Arc::default();
         assert_eq!(add_paths(&lib, std::slice::from_ref(&src)), 1);
         let file = { lib.lock().unwrap()[0].clone() };
-        let (server, _, host_events) = start_test_server(lib, false);
+        let (server, _, host_events) = start_test_server(lib);
         set_resume(true, 0);
         set_conns(4);
 
@@ -3006,7 +2952,7 @@ mod tests {
         let saved = outcome.result.unwrap();
         assert_eq!(std::fs::read(&saved).unwrap(), data);
         assert!(saw_multi.load(Ordering::Relaxed), "expected multiple connections");
-        assert!(host_events.lock().unwrap().iter().any(|e| e.starts_with("done:") && e.ends_with(":false")));
+        assert!(host_events.lock().unwrap().iter().any(|e| e.starts_with("done:")));
         let (part, info) = part_paths_v2(&inbox, Path::new("big.bin"), "big.bin");
         assert!(!part.exists() && !info.exists());
         set_conns(6);
@@ -3024,7 +2970,7 @@ mod tests {
         let lib: Library = Arc::default();
         assert_eq!(add_paths(&lib, std::slice::from_ref(&src)), 1);
         let file = { lib.lock().unwrap()[0].clone() };
-        let (server, _, _) = start_test_server(lib, false);
+        let (server, _, _) = start_test_server(lib);
         set_resume(true, 0); // retry forever until cancelled
         set_conns(3);
 
@@ -3058,7 +3004,7 @@ mod tests {
         let lib: Library = Arc::default();
         assert_eq!(add_paths(&lib, std::slice::from_ref(&src)), 1);
         let file = { lib.lock().unwrap()[0].clone() };
-        let (server, _, _) = start_test_server(lib, false);
+        let (server, _, _) = start_test_server(lib);
         set_resume(true, 0);
         set_conns(2);
 
@@ -3104,7 +3050,7 @@ mod tests {
         let lib2: Library = Arc::default();
         add_paths(&lib2, std::slice::from_ref(&src));
         let file2 = { lib2.lock().unwrap()[0].clone() };
-        let (server2, _, host_events2) = start_test_server(lib2, false);
+        let (server2, _, host_events2) = start_test_server(lib2);
         let port_bad = flaky_tunnel_n(server2.port, 100, 0);
         let done_ev = Arc::new((Mutex::new(None::<(bool, bool)>), Condvar::new()));
         let de = done_ev.clone();
@@ -3133,35 +3079,45 @@ mod tests {
     }
 
     #[test]
-    fn one_to_one_ack_removes_file_and_bumps_rev() {
+    fn a_file_stays_shared_and_downloads_again() {
         let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let dir = scratch("o2o");
-        let src = dir.join("once.bin");
+        let dir = scratch("again");
+        let src = dir.join("twice.bin");
         let data = sample(128 * 1024);
         std::fs::write(&src, &data).unwrap();
         let lib: Library = Arc::default();
         assert_eq!(add_paths(&lib, std::slice::from_ref(&src)), 1);
         let file = { lib.lock().unwrap()[0].clone() };
-        let (server, rev, host_events) = start_test_server(lib.clone(), true);
+        let (server, rev, host_events) = start_test_server(lib.clone());
         let rev_before = rev.load(Ordering::Relaxed);
 
         let inbox = dir.join("inbox");
-        let job = Job { file: Remote { id: file.id, name: "once.bin".into(), size: file.size }, dest: inbox, proto_v: 2 };
-        let outcome = download_v2(
-            server.port,
-            88,
-            new_xfer_id(),
-            &job,
-            &Arc::new(AtomicBool::new(false)),
-            &Arc::new(AtomicBool::new(false)),
-            &Arc::new(Mutex::new(Vec::new())),
-            &Arc::new((Mutex::new(()), Condvar::new())),
-            &|_| {},
-        );
-        assert_eq!(std::fs::read(outcome.result.unwrap()).unwrap(), data);
-        assert!(lib.lock().unwrap().is_empty(), "1-to-1 ack removes file from library");
-        assert!(rev.load(Ordering::Relaxed) > rev_before, "rev bumped after removal");
-        assert!(host_events.lock().unwrap().iter().any(|e| e.starts_with("done:") && e.ends_with(":true")));
+        let job = Job { file: Remote { id: file.id, name: "twice.bin".into(), size: file.size }, dest: inbox, proto_v: 2 };
+        let get = || {
+            download_v2(
+                server.port,
+                88,
+                new_xfer_id(),
+                &job,
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(AtomicBool::new(false)),
+                &Arc::new(Mutex::new(Vec::new())),
+                &Arc::new((Mutex::new(()), Condvar::new())),
+                &|_| {},
+            )
+            .result
+            .unwrap()
+        };
+        let first = get();
+        let listed = list_once_timeout(server.port, Duration::from_secs(5)).unwrap().files;
+        assert!(listed.iter().any(|f| f.id == file.id), "still listed after a download");
+        let second = get();
+        assert_ne!(first, second, "the second copy doesn't replace the first");
+        assert_eq!(std::fs::read(&first).unwrap(), data);
+        assert_eq!(std::fs::read(&second).unwrap(), data);
+        assert_eq!(lib.lock().unwrap().len(), 1);
+        assert_eq!(rev.load(Ordering::Relaxed), rev_before, "the list didn't change");
+        assert_eq!(host_events.lock().unwrap().iter().filter(|e| e.starts_with("done:")).count(), 2);
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -22,7 +22,6 @@ impl App {
         let server = match Server::start(
             self.share.lib.clone(),
             self.share.rev.clone(),
-            self.share.one_to_one.clone(),
             self.proxy.clone(),
         ) {
             Ok(s) => s,
