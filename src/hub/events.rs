@@ -72,12 +72,14 @@ impl Hub {
             return None;
         }
         match ev {
-            HubEvent::Welcome { you, hub, id, expires_in, host, games } => {
+            HubEvent::Welcome { you, hub, id, expires_in, host, games, swarm } => {
                 self.me = you;
                 self.games = games;
-                // A reconnect: the hub hears our games' sessions and activity again.
+                self.swarm_cap = swarm;
+                // A reconnect: the hub hears our games' sessions, activity, and swarms again.
                 self.sessions_sent.clear();
                 self.activity_sent = None;
+                self.swarm_sent = None;
                 if !hub.is_empty() {
                     self.name = hub;
                 }
@@ -184,6 +186,41 @@ impl Hub {
                         }))
                     })
                     .take(MAX_MEMBERS * MAX_SESSIONS_EACH)
+                    .collect();
+            }
+            HubEvent::Swarms(list) => {
+                self.swarms = list
+                    .into_iter()
+                    .filter_map(|s| {
+                        let id = s["id"].as_str().filter(|i| crate::swarm::is_swarm_id(i))?.to_string();
+                        let name = clean(s["name"].as_str().unwrap_or(""), 160);
+                        let size = s["size"].as_u64()?;
+                        let chunk_size = s["chunkSize"].as_u64().filter(|&c| c > 0 && c <= crate::swarm::MAX_CHUNK_LEN)?;
+                        let peers: Vec<crate::swarm::HubSwarmPeer> = s["peers"]
+                            .as_array()?
+                            .iter()
+                            .filter_map(|p| {
+                                let from = p["from"].as_u64()?;
+                                let (kind, code) = invitation(p["code"].as_str()?)?;
+                                if kind != "file" {
+                                    return None;
+                                }
+                                Some(crate::swarm::HubSwarmPeer {
+                                    from,
+                                    name: clean(p["name"].as_str().unwrap_or("Someone"), crate::peers::MAX_NAME),
+                                    code,
+                                    path: p["path"].as_str().unwrap_or("unknown").to_string(),
+                                    have: p["have"].as_u64().unwrap_or(0) as usize,
+                                    total: p["total"].as_u64().unwrap_or(1).max(1) as usize,
+                                    complete: p["complete"] == true,
+                                    origin: p["origin"] == true,
+                                })
+                            })
+                            .take(MAX_MEMBERS)
+                            .collect();
+                        Some(crate::swarm::HubSwarmInfo { id, name, size, chunk_size, peers })
+                    })
+                    .take(MAX_MEMBERS * MAX_SWARMS_EACH)
                     .collect();
             }
             // Taken by the game API before it gets here.

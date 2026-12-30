@@ -1252,7 +1252,7 @@ $('recv-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('re
 $('recv-stop').addEventListener('click', () => post({ cmd: 'recv.stop' }));
 $('recv-refresh').addEventListener('click', () => post({ cmd: 'recv.refresh' }));
 $('recv-all').addEventListener('click', () => post({ cmd: 'recv.getAll' }));
-$('recv-pick').addEventListener('click', () => post({ cmd: 'recv.pickInbox' }));
+$('recv-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-inbox').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-saved-clear').addEventListener('click', () => post({ cmd: 'recv.clearSaved' }));
 $('recv-files').addEventListener('click', (e) => {
@@ -1266,11 +1266,25 @@ $('recv-files').addEventListener('click', (e) => {
 $('recv-saved').addEventListener('click', (e) => {
   const r = e.target.closest('[data-reveal-saved]');
   if (r) post({ cmd: 'recv.revealSaved', id: Number(r.dataset.revealSaved) });
+  const cp = e.target.closest('[data-copy-saved]');
+  if (cp) post({ cmd: 'recv.copySaved', id: Number(cp.dataset.copySaved) });
+  const tg = e.target.closest('[data-toggle-seed]');
+  if (tg) post({ cmd: 'swarm.toggleSeed', swarmId: tg.dataset.toggleSeed, paused: tg.dataset.paused !== '1' });
+});
+$('swarm-seeds').addEventListener('click', (e) => {
+  const o = e.target.closest('[data-open-seed]');
+  if (o) post({ cmd: 'swarm.openSeed', swarmId: o.dataset.openSeed });
+  const cp = e.target.closest('[data-copy-seed]');
+  if (cp) post({ cmd: 'swarm.copySeed', swarmId: cp.dataset.copySeed });
+  const tg = e.target.closest('[data-toggle-seed]');
+  if (tg) post({ cmd: 'swarm.toggleSeed', swarmId: tg.dataset.toggleSeed, paused: tg.dataset.paused !== '1' });
 });
 
 const ICON_X = '<svg width="11" height="11" viewBox="0 0 10 10"><path d="M2 2l6 6M8 2L2 8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 const ICON_DL = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M8 2.5v8M4.6 7.3 8 10.7l3.4-3.4M3 13.5h10" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const ICON_PLAY = '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><path d="M4.5 2.8v10.4L13 8z"/></svg>';
+const ICON_PAUSE = '<svg width="13" height="13" viewBox="0 0 16 16" fill="currentColor"><rect x="4" y="3" width="3" height="10" rx="0.8"/><rect x="9" y="3" width="3" height="10" rx="0.8"/></svg>';
+const ICON_COPY_OUT = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><rect x="5.5" y="5.5" width="8" height="8" rx="1.4" stroke="currentColor" stroke-width="1.4"/><path d="M10.5 5.5V3.7c0-.7-.5-1.2-1.2-1.2H3.7c-.7 0-1.2.5-1.2 1.2v5.6c0 .7.5 1.2 1.2 1.2h1.8" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/></svg>';
 const ICON_FOLDER = '<svg width="13" height="13" viewBox="0 0 16 16" fill="none"><path d="M1.8 4.2c0-.7.5-1.2 1.2-1.2h3l1.5 1.6H13c.7 0 1.2.5 1.2 1.2v6.4c0 .7-.5 1.2-1.2 1.2H3c-.7 0-1.2-.5-1.2-1.2z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/></svg>';
 
 function fmtEta(secs) {
@@ -1286,9 +1300,18 @@ function fmtStreams(conns) {
   return conns > 1 ? `${conns} streams` : '';
 }
 
-function xferMeta(done, total, spd, conns, eta) {
+function fmtPeers(peers, directPeers) {
+  if (!peers || peers <= 1) return '';
+  if (directPeers > 0 && directPeers < peers) return `${peers} peers (${directPeers} direct)`;
+  return `${peers} peers`;
+}
+
+function xferMeta(done, total, spd, conns, eta, peers = 0, directPeers = 0, upSpd = 0) {
   const parts = [`${size(done)} of ${size(total)}`];
-  if (spd) parts.push(speed(spd));
+  if (spd) parts.push(upSpd ? `↓ ${speed(spd)}` : speed(spd));
+  if (upSpd) parts.push(`↑ ${speed(upSpd)}`);
+  const pr = fmtPeers(peers, directPeers);
+  if (pr) parts.push(pr);
   const st = fmtStreams(conns);
   if (st) parts.push(st);
   const et = fmtEta(eta);
@@ -1324,7 +1347,7 @@ function patchFileProgress(msg) {
     if (bar) bar.style.width = `${p}%`;
     if (wrap) wrap.classList.remove('retrying');
     if (pctEl) pctEl.textContent = `${p}%`;
-    if (metaEl) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta);
+    if (metaEl) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta, msg.peers, msg.directPeers, msg.upSpeed);
   }
 }
 
@@ -1427,7 +1450,7 @@ function renderRecv(r) {
       }
       if (f.st === 'downloading') {
         cls = '';
-        meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta);
+        meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta, f.peers, f.directPeers, f.upSpeed);
         btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
         bar = barRowHtml(f.done, f.total, false);
       }
@@ -1462,16 +1485,63 @@ function renderRecv(r) {
 
   hide($('recv-saved-wrap'), !saved.length);
   $('recv-saved-count').textContent = saved.length ? `${saved.length}` : '';
-  setHtml($('recv-saved'), saved.map((f) => `
+  setHtml($('recv-saved'), saved.map((f) => {
+    const parts = [f.seeding ? (f.uploadBps ? `Seeding · ↑ ${speed(f.uploadBps)}` : 'Seeding') : (f.paused ? 'Seeding paused' : 'Downloaded'), size(f.size)];
+    const seedBtn = f.swarmId
+      ? `<button class="iconbtn" data-toggle-seed="${esc(f.swarmId)}" data-paused="${f.paused ? '1' : '0'}" title="${f.paused ? 'Resume seeding to hub' : 'Pause seeding'}">${f.paused ? ICON_PLAY : ICON_PAUSE}</button>`
+      : '';
+    return `
     <div class="file" data-key="rs-${f.id}">
       <span class="file-ico ok">${esc(ext(f.name).slice(0, 4))}</span>
       <div class="file-main">
         <span class="file-name" title="${esc(f.name)}">${nameHtml(f.name)}</span>
-        <span class="file-meta ok">Downloaded · ${size(f.size)}</span>
+        <span class="file-meta ok">${esc(parts.join(' · '))}</span>
       </div>
+      ${seedBtn}
+      <button class="iconbtn" data-copy-saved="${f.id}" title="Save a copy to…">${ICON_COPY_OUT}</button>
       <button class="iconbtn" data-reveal-saved="${f.id}" title="Show in folder">${ICON_FOLDER}</button>
-    </div>`).join(''), true);
+    </div>`;
+  }).join(''), true);
   renderLog('recv', r.log);
+}
+
+function renderSwarm(sw) {
+  if (!sw) return;
+  if (sw.storage) {
+    dl.storage = sw.storage;
+    renderDownloadStorage();
+  }
+  const seeds = sw.seeds || [];
+  hide($('swarm-seeds-wrap'), !seeds.length);
+  if (!seeds.length) return;
+  const activeCount = seeds.filter((s) => s.seeding).length;
+  const metaParts = [`${activeCount}/${seeds.length} active`];
+  if (sw.uploadBps) metaParts.push(`↑ ${speed(sw.uploadBps)}`);
+  else if (sw.uploadedBytes) metaParts.push(`↑ ${size(sw.uploadedBytes)} shared`);
+  $('swarm-seeds-meta').textContent = metaParts.join(' · ');
+  setHtml($('swarm-seeds'), seeds.map((s) => {
+    const parts = [size(s.size)];
+    if (s.source === 'room') parts.push('Room');
+    if (s.seeding) {
+      parts.push(s.uploadBps ? `Seeding · ↑ ${speed(s.uploadBps)}` : 'Seeding');
+    } else if (s.paused) {
+      parts.push('Paused');
+    } else {
+      parts.push('Idle');
+    }
+    if (s.uploadedBytes) parts.push(`↑ ${size(s.uploadedBytes)}`);
+    return `
+      <div class="file" data-key="sw-${esc(s.swarmId)}">
+        <span class="file-ico${s.seeding ? ' ok' : ''}">${esc(ext(s.name).slice(0, 4))}</span>
+        <div class="file-main">
+          <span class="file-name" title="${esc(s.name)}">${nameHtml(s.name)}</span>
+          <span class="file-meta${s.seeding ? ' ok' : ''}">${esc(parts.join(' · '))}</span>
+        </div>
+        <button class="iconbtn" data-toggle-seed="${esc(s.swarmId)}" data-paused="${s.paused ? '1' : '0'}" title="${s.paused ? 'Resume seeding' : 'Pause seeding'}">${s.paused ? ICON_PLAY : ICON_PAUSE}</button>
+        <button class="iconbtn" data-copy-seed="${esc(s.swarmId)}" title="Save a copy to…">${ICON_COPY_OUT}</button>
+        <button class="iconbtn" data-open-seed="${esc(s.swarmId)}" title="Show in folder">${ICON_FOLDER}</button>
+      </div>`;
+  }).join(''), true);
 }
 
 /* ------------------------------------------------------------------ ports */
@@ -2975,6 +3045,8 @@ $('voip-chat').addEventListener('click', (e) => {
   if (ld) return post({ cmd: 'voip.load', aid: Number(ld.dataset.load) });
   const sh = e.target.closest('[data-show]');
   if (sh) return post({ cmd: 'voip.reveal', aid: Number(sh.dataset.show) });
+  const cpv = e.target.closest('[data-copy-voip]');
+  if (cpv) return post({ cmd: 'voip.copySaved', aid: Number(cpv.dataset.copyVoip) });
 
   const img = e.target.closest('.att-img');
   if (img) {
@@ -3565,9 +3637,10 @@ function attachmentHtml(f, v, from) {
   }
   if (d && d.st === 'downloading') {
     action = '';
-    meta = d.size ? `${size(d.got)} of ${size(d.size)} · ${pct(d.got, d.size)}%` : 'Starting…';
+    const pr = fmtPeers(d.peers, d.directPeers);
+    meta = d.size ? `${size(d.got)} of ${size(d.size)} · ${pct(d.got, d.size)}%${pr ? ` · ${pr}` : ''}` : 'Starting…';
   } else if (d && d.st === 'done') {
-    action = `<button class="btn small" data-show="${f.aid}">${ICON_FOLDER} Show in folder</button>`;
+    action = `<button class="btn small ghost" data-copy-voip="${f.aid}" title="Save a copy to…">${ICON_COPY_OUT} Copy to…</button><button class="btn small" data-show="${f.aid}">${ICON_FOLDER} Show in folder</button>`;
     meta = `Saved · ${size(f.size)}`;
   } else if (d && d.st === 'error') {
     meta = d.error;
@@ -4881,6 +4954,7 @@ window.onHost = (msg) => {
       renderConnections(msg.connections || []);
       renderShare(msg.share);
       renderRecv(msg.recv);
+      renderSwarm(msg.swarm);
       renderHosts(msg.hosts, msg.hostError);
       renderJoins(msg.joins, msg.joinError);
       renderPfCounts(msg.hosts, msg.joins);
@@ -5716,19 +5790,45 @@ function openNotified(tag) {
 }
 
 // ---- Settings: downloads
-let dl = { resume: true, retryMins: 0, conns: 6 };
+let dl = { resume: true, retryMins: 0, conns: 6, swarm: true, seedAfter: true, uploadLimitMBs: 0, storage: null };
+function renderDownloadStorage() {
+  const st = dl.storage;
+  const el = $('dl-storage');
+  const btn = $('dl-clear-parts');
+  if (!el) return;
+  if (!st) {
+    el.textContent = 'Saved inside KittyConnect/data/downloads.';
+    if (btn) btn.disabled = true;
+    return;
+  }
+  const doneTxt = `${st.downloadsFiles || 0} file${st.downloadsFiles === 1 ? '' : 's'} (${size(st.downloadsBytes || 0)})`;
+  const partTxt = st.partialFiles
+    ? ` · ${st.partialFiles} unfinished (${size(st.partialBytes || 0)})`
+    : ' · no unfinished parts';
+  el.textContent = `${doneTxt}${partTxt}`;
+  if (btn) btn.disabled = !st.partialFiles;
+}
 function renderDownloads() {
   $('dl-resume').checked = dl.resume !== false;
   const rm = dl.retryMins != null ? dl.retryMins : 0;
   $('dl-retry').value = String(rm);
   $('dl-retry').disabled = dl.resume === false;
   $('dl-conns').value = String(dl.conns || 6);
+  $('dl-swarm').checked = dl.swarm !== false;
+  $('dl-seed-after').checked = dl.seedAfter !== false;
+  $('dl-seed-after').disabled = dl.swarm === false;
+  $('dl-upload-limit').value = String(dl.uploadLimitMBs != null ? dl.uploadLimitMBs : 0);
+  if (dl.inbox) $('dl-inbox').textContent = dl.inbox;
+  renderDownloadStorage();
 }
 $('dl-resume').addEventListener('change', () => post({ cmd: 'downloads.config', config: { resume: $('dl-resume').checked } }));
 $('dl-retry').addEventListener('change', () => post({ cmd: 'downloads.config', config: { retryMins: Number($('dl-retry').value) } }));
 $('dl-conns').addEventListener('change', () => post({ cmd: 'downloads.config', config: { conns: Number($('dl-conns').value) } }));
-$('dl-pick').addEventListener('click', () => post({ cmd: 'recv.pickInbox' }));
+$('dl-swarm').addEventListener('change', () => post({ cmd: 'downloads.config', config: { swarm: $('dl-swarm').checked } }));
+$('dl-seed-after').addEventListener('change', () => post({ cmd: 'downloads.config', config: { seedAfter: $('dl-seed-after').checked } }));
+$('dl-upload-limit').addEventListener('change', () => post({ cmd: 'downloads.config', config: { uploadLimitMBs: Number($('dl-upload-limit').value) } }));
 $('dl-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
+$('dl-clear-parts').addEventListener('click', () => post({ cmd: 'downloads.clearParts' }));
 renderDownloads();
 
 var demoState = null;

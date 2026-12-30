@@ -117,6 +117,12 @@ pub struct Hub {
     pub(super) activity_sent: Option<(String, String)>,
     /// Saved hubs whose room key is being made (None) or failed to be (when).
     pub(super) room_keys: HashMap<String, Option<Instant>>,
+    /// The hub coordinates peer-to-peer swarm downloads ("swarm": 1 in welcome).
+    pub(super) swarm_cap: bool,
+    /// Active swarms advertised in the hub (file manifests & peers).
+    pub(super) swarms: Vec<crate::swarm::HubSwarmInfo>,
+    /// What we last announced to the hub tracker: (swarm_code, announcements).
+    pub(super) swarm_sent: Option<(String, Vec<crate::swarm::Announcement>)>,
 }
 
 /// How long a saved hub's host can be gone before someone else takes over.
@@ -178,6 +184,9 @@ impl Default for Hub {
             sessions_sent: Vec::new(),
             activity_sent: None,
             room_keys: HashMap::new(),
+            swarm_cap: false,
+            swarms: Vec::new(),
+            swarm_sent: None,
         }
     }
 }
@@ -246,6 +255,9 @@ impl Hub {
         self.sessions.clear();
         self.sessions_sent.clear();
         self.activity_sent = None;
+        self.swarm_cap = false;
+        self.swarms.clear();
+        self.swarm_sent = None;
         self.finish = None;
         self.lost_since = None;
         self.watch = None;
@@ -817,6 +829,43 @@ impl Hub {
     /// The hub can carry game sessions and messages.
     pub fn has_games(&self) -> bool {
         self.games
+    }
+
+    /// The hub coordinates peer-to-peer swarm downloads.
+    pub fn has_swarm(&self) -> bool {
+        self.is_live() && self.swarm_cap
+    }
+
+    /// Publishes our active/seeded swarms to the hub tracker (only sends on change).
+    pub fn sync_swarm(&mut self, code: Option<&str>, list: Vec<crate::swarm::Announcement>) {
+        let Some(c) = self.conn.as_ref().filter(|_| self.is_live() && self.swarm_cap) else {
+            self.swarm_sent = None;
+            return;
+        };
+        let want = match (code, list.is_empty()) {
+            (Some(cd), false) if !cd.is_empty() => Some((cd.to_string(), list)),
+            _ => None,
+        };
+        if self.swarm_sent == want {
+            return;
+        }
+        match &want {
+            Some((cd, swarms)) => c.send(json!({ "op": "swarm.announce", "code": cd, "swarms": swarms })),
+            None => c.send(json!({ "op": "swarm.clear" })),
+        }
+        self.swarm_sent = want;
+    }
+
+    /// Other hub members currently serving chunks for `swarm_id`.
+    pub fn swarm_peers_for(&self, swarm_id: &str) -> Vec<crate::swarm::HubSwarmPeer> {
+        if !self.is_live() || !self.swarm_cap {
+            return Vec::new();
+        }
+        self.swarms
+            .iter()
+            .find(|s| s.id == swarm_id)
+            .map(|s| s.peers.iter().filter(|p| p.from != self.me).cloned().collect())
+            .unwrap_or_default()
     }
 
     /// Our id in the hub (0 until welcomed).

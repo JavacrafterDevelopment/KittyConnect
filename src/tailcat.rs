@@ -117,6 +117,10 @@ pub enum Role {
     /// A game session through the game API (carries both TCP and UDP).
     GameHost,
     GameJoin,
+    /// Hub torrent/swarm file seeding server (one per live hub).
+    SwarmHost,
+    /// Forward tunnel to another hub member's swarm server.
+    SwarmPeer,
 }
 
 impl Role {

@@ -230,6 +230,8 @@ struct DownloadState {
     size: u64,
     path: Option<std::path::PathBuf>,
     error: String,
+    peers: usize,
+    direct_peers: usize,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1755,6 +1757,19 @@ impl Voip {
         reply_to: Option<u64>,
         proxy: &EventLoopProxy<UserEvent>,
     ) {
+        let swarms = vec![None; paths.len()];
+        self.attach_with_swarms(paths, swarms, to, text, reply_to, proxy);
+    }
+
+    pub fn attach_with_swarms(
+        &mut self,
+        paths: Vec<std::path::PathBuf>,
+        swarms: Vec<Option<String>>,
+        to: client::Tgt,
+        text: String,
+        reply_to: Option<u64>,
+        proxy: &EventLoopProxy<UserEvent>,
+    ) {
         let text = server::clean(&text, 2000);
         let mut first = json!({ "text": text });
         self.reply_payload(&mut first, reply_to);
@@ -1773,9 +1788,62 @@ impl Voip {
             if let Some(h) = self.hist_record(to, &said, kind, if i == 0 { reply_to } else { None }) {
                 payload["h"] = h;
             }
+            if let Some(Some(sw)) = swarms.get(i) {
+                payload["_swarm"] = json!(sw);
+            }
             self.uploads.push(UploadState { tid, name, sent: 0, size: 0, error: None, done: false });
             let Some(c) = &self.conn else { return };
             c.upload(tid, p, to, payload, if i == 0 { reply_to } else { None }, self.gen, proxy.clone());
+        }
+    }
+
+    pub fn generation(&self) -> u64 {
+        self.gen
+    }
+
+    pub fn saved_room_label(&self) -> Option<(String, String)> {
+        let (room_id, _) = self.saved_room()?;
+        Some((room_id, self.room.clone()))
+    }
+
+    pub fn attachment_meta(&self, aid: u32) -> Option<(String, u64, Option<String>)> {
+        self.conn.as_ref()?.file_meta(aid)
+    }
+
+    pub fn mark_swarm_downloading(&mut self, aid: u32, size: u64) {
+        self.downloads.insert(
+            aid,
+            DownloadState { st: "downloading", got: 0, size, path: None, error: String::new(), peers: 1, direct_peers: 0 },
+        );
+    }
+
+    pub fn on_swarm_progress(&mut self, aid: u32, got: u64, size: u64, peers: usize, direct_peers: usize) {
+        if let Some(d) = self.downloads.get_mut(&aid) {
+            d.st = "downloading";
+            d.got = got;
+            d.size = size;
+            d.peers = peers;
+            d.direct_peers = direct_peers;
+        }
+    }
+
+    pub fn on_swarm_done(&mut self, aid: u32, gen: u64, result: Result<std::path::PathBuf, String>) {
+        if gen != self.gen {
+            return;
+        }
+        if let Some(d) = self.downloads.get_mut(&aid) {
+            match result {
+                Ok(p) => {
+                    d.st = "done";
+                    d.got = d.size;
+                    d.path = Some(p);
+                    d.error.clear();
+                }
+                Err(e) => {
+                    d.st = "error";
+                    d.error = e;
+                }
+            }
         }
     }
 
@@ -1786,11 +1854,11 @@ impl Voip {
             return;
         }
         if !c.fetch(aid, dir.clone(), false) {
-            self.downloads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into() });
+            self.downloads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into(), peers: 0, direct_peers: 0 });
             return;
         }
         self.download_dirs.insert(aid, dir);
-        self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
+        self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new(), peers: 1, direct_peers: 0 });
     }
 
     /// Fetches a photo or video into memory (never to disk) to show or play
@@ -1804,10 +1872,10 @@ impl Voip {
             return;
         }
         if !c.fetch(aid, std::path::PathBuf::new(), true) {
-            self.loads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into() });
+            self.loads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into(), peers: 0, direct_peers: 0 });
             return;
         }
-        self.loads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new() });
+        self.loads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new(), peers: 1, direct_peers: 0 });
     }
 
     pub fn download_path(&self, aid: u32) -> Option<std::path::PathBuf> {
@@ -2575,7 +2643,7 @@ impl Voip {
                 "tid": u.tid, "name": u.name, "sent": u.sent, "size": u.size, "error": u.error,
             })).collect::<Vec<_>>(),
             "downloads": self.downloads.iter().map(|(aid, d)| (aid.to_string(), json!({
-                "st": d.st, "got": d.got, "size": d.size, "error": d.error,
+                "st": d.st, "got": d.got, "size": d.size, "error": d.error, "peers": d.peers, "directPeers": d.direct_peers,
             }))).collect::<serde_json::Map<_, _>>(),
             "loads": self.loads.iter().map(|(aid, d)| (aid.to_string(), json!({
                 "st": d.st, "got": d.got, "size": d.size, "error": d.error,

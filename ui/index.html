@@ -325,10 +325,10 @@
               <p class="err" id="recv-error"></p>
 
               <div class="saveto">
-                <span class="field-label">Save to</span>
+                <span class="field-label">Saved in</span>
                 <a class="link path" id="recv-inbox" title="Open this folder"></a>
                 <span class="grow"></span>
-                <button class="btn small ghost" id="recv-pick">Change</button>
+                <button class="btn small ghost" id="recv-open">Open</button>
               </div>
 
               <div class="filelist remote" id="recv-files"></div>
@@ -345,6 +345,14 @@
                   <button class="btn small ghost" id="recv-saved-clear">Clear</button>
                 </div>
                 <div class="filelist saved-list on" id="recv-saved"></div>
+              </div>
+              <div class="saved-strip hide" id="swarm-seeds-wrap">
+                <div class="saved-head">
+                  <span class="field-label">Seeding to hub</span>
+                  <span class="meta" id="swarm-seeds-meta"></span>
+                  <span class="grow"></span>
+                </div>
+                <div class="filelist saved-list on" id="swarm-seeds"></div>
               </div>
               <div class="logbox" data-log="recv"></div>
             </div>
@@ -1254,7 +1262,7 @@
                     <h3>Resume after a drop</h3>
                     <input type="checkbox" id="dl-resume" class="switch" aria-label="Resume downloads after a drop">
                   </div>
-                  <p class="set-desc ov-lead">If your connection has a hiccup, a download keeps what it already has and carries on when the connection comes back, for File Share and for files in rooms. It all stays inside the same encrypted tunnel. Every finished File Share download is checked against the sharer's copy.</p>
+                  <p class="set-desc ov-lead">If your connection has a hiccup, a download keeps what it already has and carries on when the connection comes back, for File Share and for files in rooms. It all stays inside the same encrypted tunnel. Every finished download is verified chunk-by-chunk against the original sharer's checksums.</p>
                   <div class="ov-rows">
                     <div class="set-row">
                       <span class="set-text">
@@ -1282,15 +1290,54 @@
                         <option value="8">8</option>
                       </select>
                     </div>
-                    <div class="set-row last">
+                    <div class="set-row">
                       <span class="set-text">
-                        <span class="set-title">Save to</span>
+                        <span class="set-title">Downloads folder</span>
                         <span class="set-desc mono" id="dl-inbox"></span>
                       </span>
                       <span class="rc-keys-set">
-                        <button class="btn small" id="dl-pick">Change</button>
                         <button class="btn small ghost" id="dl-open">Open</button>
                       </span>
+                    </div>
+                    <div class="set-row last">
+                      <span class="set-text">
+                        <span class="set-title">Download storage</span>
+                        <span class="set-desc" id="dl-storage">Calculating…</span>
+                      </span>
+                      <span class="rc-keys-set">
+                        <button class="btn small ghost" id="dl-clear-parts">Clear unfinished</button>
+                      </span>
+                    </div>
+                  </div>
+                </div>
+
+                <div class="card">
+                  <div class="card-head">
+                    <h3>Hub swarm sharing</h3>
+                    <input type="checkbox" id="dl-swarm" class="switch" aria-label="Help seed files in hubs">
+                  </div>
+                  <p class="set-desc ov-lead">When multiple people in a hub download the same file (via File Share or a room), verified chunks are shared peer-to-peer inside that hub like a private torrent. Downloads even finish if the original sharer leaves, as long as hub peers hold the rest.</p>
+                  <div class="ov-rows">
+                    <div class="set-row">
+                      <span class="set-text">
+                        <span class="set-title">Keep seeding finished downloads</span>
+                        <span class="set-desc">Automatically resumes seeding files in this hub's downloads folder whenever you are in that hub (including when you rejoin).</span>
+                      </span>
+                      <input type="checkbox" id="dl-seed-after" class="switch" aria-label="Keep seeding finished downloads">
+                    </div>
+                    <div class="set-row last">
+                      <span class="set-text">
+                        <span class="set-title">Upload speed limit</span>
+                        <span class="set-desc">Cap outbound file-sharing &amp; swarm upload speed so voice chat and games stay smooth.</span>
+                      </span>
+                      <select class="input ov-select" id="dl-upload-limit">
+                        <option value="0">Unlimited</option>
+                        <option value="2">2 MB/s</option>
+                        <option value="5">5 MB/s</option>
+                        <option value="10">10 MB/s</option>
+                        <option value="25">25 MB/s</option>
+                        <option value="50">50 MB/s</option>
+                      </select>
                     </div>
                   </div>
                 </div>

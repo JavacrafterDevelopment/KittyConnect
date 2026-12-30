@@ -54,6 +54,7 @@ pub struct FileKey {
     key: [u8; 32],
     name: String,
     size: u64,
+    swarm_id: Option<String>,
 }
 
 /// Where a message goes, as the sender sees it: a text channel or a DM.
@@ -185,9 +186,13 @@ impl Sealing {
         if let (Some(aid), Some(key)) = (m["file"]["aid"].as_u64(), p["file"]["key"].as_str().and_then(super::crypt::key_from_b64)) {
             let name = super::server::clean(p["file"]["name"].as_str().unwrap_or("file"), 120);
             let size = p["file"]["size"].as_u64().unwrap_or(0);
+            let swarm_id = p["file"]["swarm"].as_str().filter(|s| crate::swarm::is_swarm_id(s)).map(str::to_string);
             m["file"]["name"] = json!(name);
             m["file"]["size"] = json!(size);
-            self.files.lock().unwrap().insert(aid as u32, FileKey { key, name, size });
+            if let Some(ref sw) = swarm_id {
+                m["file"]["swarm"] = json!(sw);
+            }
+            self.files.lock().unwrap().insert(aid as u32, FileKey { key, name, size, swarm_id });
         }
         // A saved room's record of it, signed by the sender (checked and
         // kept by `voip::hist`, if we keep this room's history).
@@ -352,6 +357,12 @@ impl Conn {
         true
     }
 
+    /// Metadata for a decrypted room attachment: (name, size, optional swarm_id).
+    pub fn file_meta(&self, aid: u32) -> Option<(String, u64, Option<String>)> {
+        let f = self.sealing.files.lock().unwrap().get(&aid)?.clone();
+        Some((f.name, f.size, f.swarm_id))
+    }
+
     /// A short fingerprint of a file's key, to know it again after reconnecting.
     pub fn file_id(&self, aid: u32) -> Option<String> {
         use sha2::{Digest, Sha256};
@@ -401,7 +412,12 @@ impl Conn {
             let key = super::crypt::file_key();
             let sealed = super::crypt::sealed_size(size);
             let mut payload = payload;
-            payload["file"] = json!({ "name": name, "size": size, "key": super::crypt::key_b64(&key) });
+            let swarm_opt = payload.as_object_mut().and_then(|o| o.remove("_swarm"));
+            let mut file_meta = json!({ "name": name, "size": size, "key": super::crypt::key_b64(&key) });
+            if let Some(sw) = swarm_opt {
+                file_meta["swarm"] = sw;
+            }
+            payload["file"] = file_meta;
             let Some(enc) = sealing.seal_chat(to, &payload) else {
                 return fail("Still setting up encryption with them. Try again in a moment.".into());
             };

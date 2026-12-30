@@ -9,4 +9,5 @@ mod mounts;
 mod ports;
 mod receiving;
 mod sharing;
+pub(crate) mod swarm_mgr;
 pub(crate) mod swap;

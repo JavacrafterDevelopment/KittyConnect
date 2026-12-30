@@ -80,46 +80,51 @@ fn mac_data_candidates(exe: &Path, env_dir: Option<PathBuf>, home: Option<PathBu
     out
 }
 
-/// Where received files land unless the user picks another folder: the user's
-/// Downloads folder, wherever Windows has it (it can be moved to another
-/// drive). Falls back to `Received\` beside the exe if there's no Downloads.
+/// Where KittyConnect saves all received files: always `<data_dir>/downloads`
+/// (`data/downloads` beside the app on Windows/Linux, `KittyConnectData/downloads`
+/// beside `KittyConnect.app` on macOS).
+pub fn downloads_dir() -> PathBuf {
+    let dir = data_dir().join("downloads");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Internal swarm metadata, piece manifests, and in-progress `.part` files:
+/// `<data_dir>/downloads/.swarm`.
+pub fn swarm_dir() -> PathBuf {
+    let dir = downloads_dir().join(".swarm");
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Downloads folder for a saved VOIP room: `<data_dir>/downloads/rooms/<folder>`.
+pub fn room_downloads_dir(room_name: &str, room_id: &str) -> PathBuf {
+    let dir = downloads_dir().join("rooms").join(room_folder_name(room_name, room_id));
+    let _ = std::fs::create_dir_all(&dir);
+    dir
+}
+
+/// Safe, human-readable, collision-free folder name for a saved room.
+pub fn room_folder_name(room_name: &str, room_id: &str) -> String {
+    let clean: String = room_name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|'))
+        .collect();
+    let clean = clean.trim().trim_matches('.').trim();
+    let clean: String = clean.chars().take(48).collect();
+    let clean = clean.trim().trim_matches('.').trim();
+    let short_id: String = room_id.chars().filter(|c| c.is_ascii_alphanumeric()).take(8).collect();
+    match (clean.is_empty(), short_id.is_empty()) {
+        (false, false) => format!("{clean}-{short_id}"),
+        (false, true) => clean.to_string(),
+        (true, false) => short_id,
+        (true, true) => "room".to_string(),
+    }
+}
+
+/// Fixed inbox folder for all KittyConnect downloads (`<data_dir>/downloads`).
 pub fn default_inbox() -> PathBuf {
-    if let Some(dir) = downloads_dir().filter(|d| d.is_dir()) {
-        return dir;
-    }
-    // Not inside a Mac app bundle, which would break its signature.
-    if !cfg!(target_os = "macos") {
-        let beside = app_dir().join("Received");
-        if std::fs::create_dir_all(&beside).is_ok() && writable(&beside) {
-            return beside;
-        }
-    }
-    data_dir().join("Received")
-}
-
-#[cfg(windows)]
-fn downloads_dir() -> Option<PathBuf> {
-    use std::os::windows::ffi::OsStringExt;
-    use windows_sys::Win32::System::Com::CoTaskMemFree;
-    use windows_sys::Win32::UI::Shell::{SHGetKnownFolderPath, FOLDERID_Downloads, KF_FLAG_DEFAULT};
-
-    let mut raw: windows_sys::core::PWSTR = std::ptr::null_mut();
-    let hr = unsafe { SHGetKnownFolderPath(&FOLDERID_Downloads, KF_FLAG_DEFAULT as u32, std::ptr::null_mut(), &mut raw) };
-    let path = if hr >= 0 && !raw.is_null() {
-        let len = (0..).take_while(|&i| unsafe { *raw.add(i) } != 0).count();
-        let wide = unsafe { std::slice::from_raw_parts(raw, len) };
-        Some(PathBuf::from(std::ffi::OsString::from_wide(wide)))
-    } else {
-        None
-    };
-    // The shell allocates the string even when the call fails.
-    unsafe { CoTaskMemFree(raw as *const _) };
-    path.or_else(|| std::env::var_os("USERPROFILE").map(|h| PathBuf::from(h).join("Downloads")))
-}
-
-#[cfg(not(windows))]
-fn downloads_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Downloads"))
+    downloads_dir()
 }
 
 fn writable(dir: &Path) -> bool {
@@ -159,9 +164,12 @@ mod tests {
     }
 
     #[test]
-    fn finds_downloads() {
-        let d = super::downloads_dir().expect("a Downloads folder");
-        assert!(d.is_absolute(), "{}", d.display());
-        assert!(super::default_inbox().is_dir());
+    fn downloads_live_inside_data_dir() {
+        let d = super::default_inbox();
+        assert!(d.is_dir(), "{}", d.display());
+        assert_eq!(d, super::data_dir().join("downloads"));
+        assert_eq!(super::swarm_dir(), d.join(".swarm"));
+        assert_eq!(super::room_folder_name("Raid Night / Squad?", "abcdef123456"), "Raid Night  Squad-abcdef12");
+        assert_eq!(super::room_folder_name("...", "1234567890"), "12345678");
     }
 }

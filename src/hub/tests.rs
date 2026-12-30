@@ -191,6 +191,7 @@ fn the_app_client_end_to_end() {
                 HubEvent::Rtt(_) => "rtt",
                 HubEvent::Moving { .. } => "moving",
                 HubEvent::AlsoOpen { .. } => "alsoOpen",
+                HubEvent::Swarms(_) => "swarms",
             };
             if name == want {
                 return ev;
@@ -653,4 +654,67 @@ fn room_offers_filters_by_active_hub_and_voip_room_id() {
     assert_eq!(hub.active_hub_id(), Some(hub_id.as_str()));
     assert_eq!(hub.room_offers(&hub_id, &room_id), vec![("Alice".to_string(), VOIP.to_string())]);
     assert!(hub.room_offers(&other_hub, &room_id).is_empty());
+}
+
+#[test]
+fn hub_swarm_tracker_announces_merges_and_cleans_up() {
+    let hub = temporary("Swarm Hub");
+    let mut kit = Raw::join(hub.port, json!({ "op": "hello", "v": PROTOCOL, "peer": 1, "name": "Kit", "host": hub.host_token }));
+    let w = kit.wait("welcome");
+    assert_eq!(w["swarm"].as_u64(), Some(1));
+    assert_eq!(kit.wait("swarms")["list"], json!([]));
+
+    let swarm_id = "a".repeat(64);
+    let addr = hubstore::test_addr(5, true);
+    let kit_code = code::file(41001, &addr);
+    kit.send(json!({
+        "op": "swarm.announce",
+        "code": kit_code,
+        "swarms": [{
+            "id": swarm_id,
+            "name": "patch.zip",
+            "size": 8_000_000,
+            "chunkSize": 1_048_576,
+            "have": 8,
+            "total": 8,
+            "complete": true,
+            "origin": true
+        }]
+    }));
+    let sw = kit.wait("swarms");
+    assert_eq!(sw["list"].as_array().unwrap().len(), 1);
+    assert_eq!(sw["list"][0]["peers"].as_array().unwrap().len(), 1);
+
+    // Jo joins and receives the active swarm immediately, then announces partial chunks.
+    let mut jo = Raw::join(hub.port, hello("Jo", 2));
+    jo.wait("welcome");
+    let initial = jo.wait("swarms");
+    assert_eq!(initial["list"][0]["id"], swarm_id);
+
+    let jo_code = code::file(41002, &hubstore::test_addr(6, true));
+    jo.send(json!({
+        "op": "swarm.announce",
+        "code": jo_code,
+        "swarms": [{
+            "id": swarm_id,
+            "name": "patch.zip",
+            "size": 8_000_000,
+            "chunkSize": 1_048_576,
+            "have": 3,
+            "total": 8,
+            "complete": false,
+            "origin": false
+        }]
+    }));
+    let both = kit.wait("swarms");
+    assert_eq!(both["list"][0]["peers"].as_array().unwrap().len(), 2);
+
+    // Jo disconnects -> Jo's swarm entry is removed automatically.
+    jo.send(json!({ "op": "bye" }));
+    let after = kit.wait("swarms");
+    assert_eq!(after["list"][0]["peers"].as_array().unwrap().len(), 1);
+
+    // Kit clears -> swarm list becomes empty.
+    kit.send(json!({ "op": "swarm.clear" }));
+    assert_eq!(kit.wait("swarms")["list"], json!([]));
 }
