@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.22.0",
-      "published": "2026-12-30T10:53:44Z",
-      "notes": "## What's Changed\n* Hub swarm downloads, fixed data/downloads storage & room seeding (v0.22.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/35\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.9...v0.22.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.22.0",
+      "version": "0.23.0",
+      "published": "2026-12-30T21:47:35Z",
+      "notes": "## What's Changed\n* v0.23.0: version.kittyconnect smart folder & .zip pack syncing by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/36\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.22.0...v0.23.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.22.0/KittyConnect-windows-x64.zip",
-        "size": 15568092,
-        "sha256": "c3d8fcb865051370c8a790ba7bcf80a841bb1213188d7d893888bbab8ee47af7"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.0/KittyConnect-windows-x64.zip",
+        "size": 15700586,
+        "sha256": "ab1a6ec88625ca20f4440cc3eaa68f719d2ebb3089a6fcccc113768a68440c76"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6819840,
-          "sha256": "f83450c637f8f2d6c1e9a15de9186954cd109e5651fe7710447fc7180692f65b"
+          "size": 7078912,
+          "sha256": "b92fb2bfaa07237c86cb1af7ecdd5013c0f609fda0470ecefb0fd671f9ede10a"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "4cf1e82d4f986a3532bb9f57088bbb10ea44380545110446ba191bb1e9d82507"
+          "sha256": "9fb8f4eefec9cfefe21823072ca7a8cdd8a18691517bfc623476b108dabd3ff1"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.22.0",
-      "published": "2026-12-30T10:53:44Z",
-      "notes": "## What's Changed\n* Hub swarm downloads, fixed data/downloads storage & room seeding (v0.22.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/35\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.21.9...v0.22.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.22.0",
+      "version": "0.23.0",
+      "published": "2026-12-30T21:47:35Z",
+      "notes": "## What's Changed\n* v0.23.0: version.kittyconnect smart folder & .zip pack syncing by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/36\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.22.0...v0.23.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.22.0/KittyConnect-windows-x64.zip",
-        "size": 15568092,
-        "sha256": "c3d8fcb865051370c8a790ba7bcf80a841bb1213188d7d893888bbab8ee47af7"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.0/KittyConnect-windows-x64.zip",
+        "size": 15700586,
+        "sha256": "ab1a6ec88625ca20f4440cc3eaa68f719d2ebb3089a6fcccc113768a68440c76"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 6819840,
-          "sha256": "f83450c637f8f2d6c1e9a15de9186954cd109e5651fe7710447fc7180692f65b"
+          "size": 7078912,
+          "sha256": "b92fb2bfaa07237c86cb1af7ecdd5013c0f609fda0470ecefb0fd671f9ede10a"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "4cf1e82d4f986a3532bb9f57088bbb10ea44380545110446ba191bb1e9d82507"
+          "sha256": "9fb8f4eefec9cfefe21823072ca7a8cdd8a18691517bfc623476b108dabd3ff1"
         },
         {
           "path": "Start KittyConnect.bat",
