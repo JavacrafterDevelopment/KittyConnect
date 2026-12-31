@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.23.0",
-      "published": "2026-12-30T21:47:35Z",
-      "notes": "## What's Changed\n* v0.23.0: version.kittyconnect smart folder & .zip pack syncing by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/36\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.22.0...v0.23.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.0",
+      "version": "0.23.1",
+      "published": "2026-12-31T23:53:04Z",
+      "notes": "## What's Changed\n* v0.23.1: Fix UI freeze and crash on large folders (Unreal projects, etc.) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/37\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.0...v0.23.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.0/KittyConnect-windows-x64.zip",
-        "size": 15700586,
-        "sha256": "ab1a6ec88625ca20f4440cc3eaa68f719d2ebb3089a6fcccc113768a68440c76"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.1/KittyConnect-windows-x64.zip",
+        "size": 15705437,
+        "sha256": "e5d4aeca61b20ef5b2dd5a7167410bdb742105e20989519bc097ffe1d0a216cb"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 7078912,
-          "sha256": "b92fb2bfaa07237c86cb1af7ecdd5013c0f609fda0470ecefb0fd671f9ede10a"
+          "size": 7086592,
+          "sha256": "65743ae9f096c394822e6033ed81aad4f7070b0c96bb82e84f3285d9ebdc6ed1"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "9fb8f4eefec9cfefe21823072ca7a8cdd8a18691517bfc623476b108dabd3ff1"
+          "sha256": "5e3358bf841fe4b8db18e7c00a7f58e38fdc8969f52d43302091b30cf4483ead"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.23.0",
-      "published": "2026-12-30T21:47:35Z",
-      "notes": "## What's Changed\n* v0.23.0: version.kittyconnect smart folder & .zip pack syncing by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/36\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.22.0...v0.23.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.0",
+      "version": "0.23.1",
+      "published": "2026-12-31T23:53:04Z",
+      "notes": "## What's Changed\n* v0.23.1: Fix UI freeze and crash on large folders (Unreal projects, etc.) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/37\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.0...v0.23.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.0/KittyConnect-windows-x64.zip",
-        "size": 15700586,
-        "sha256": "ab1a6ec88625ca20f4440cc3eaa68f719d2ebb3089a6fcccc113768a68440c76"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.1/KittyConnect-windows-x64.zip",
+        "size": 15705437,
+        "sha256": "e5d4aeca61b20ef5b2dd5a7167410bdb742105e20989519bc097ffe1d0a216cb"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 7078912,
-          "sha256": "b92fb2bfaa07237c86cb1af7ecdd5013c0f609fda0470ecefb0fd671f9ede10a"
+          "size": 7086592,
+          "sha256": "65743ae9f096c394822e6033ed81aad4f7070b0c96bb82e84f3285d9ebdc6ed1"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "9fb8f4eefec9cfefe21823072ca7a8cdd8a18691517bfc623476b108dabd3ff1"
+          "sha256": "5e3358bf841fe4b8db18e7c00a7f58e38fdc8969f52d43302091b30cf4483ead"
         },
         {
           "path": "Start KittyConnect.bat",
