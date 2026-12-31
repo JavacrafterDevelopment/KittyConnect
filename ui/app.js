@@ -1440,7 +1440,8 @@ function renderShare(s) {
       </div>`;
   }).join(''), true);
 
-  setHtml($('share-files'), s.files.map((f) => `
+  const totalCount = s.fileCount != null ? s.fileCount : s.files.length;
+  const shareRows = s.files.map((f) => `
     <div class="file" data-key="sf-${f.id}">
       <span class="file-ico">${esc(ext(f.name).slice(0, 4))}</span>
       <div class="file-main">
@@ -1448,10 +1449,20 @@ function renderShare(s) {
         <span class="file-meta">${size(f.size)}</span>
       </div>
       <button class="iconbtn danger" data-remove="${f.id}" title="Stop sharing this file">${ICON_X}</button>
-    </div>`).join(''), true);
-  show($('share-files'), s.files.length);
-  show($('share-foot'), s.files.length);
-  $('share-summary').textContent = `${s.files.length} file${s.files.length === 1 ? '' : 's'} · ${size(s.totalSize)}`;
+    </div>`);
+  if (s.filesTruncated) {
+    shareRows.push(`
+    <div class="file" data-key="sf-trunc">
+      <div class="file-main">
+        <span class="file-meta">Showing first ${s.files.length.toLocaleString()} of ${totalCount.toLocaleString()} files — all ${totalCount.toLocaleString()} files are included when you share.</span>
+      </div>
+    </div>`);
+  }
+  setHtml($('share-files'), shareRows.join(''), true);
+  show($('share-files'), totalCount || s.files.length);
+  show($('share-foot'), totalCount || s.files.length || s.scanning);
+  const scanSuffix = s.scanning ? ' · Scanning…' : '';
+  $('share-summary').textContent = `${totalCount.toLocaleString()} file${totalCount === 1 ? '' : 's'} · ${size(s.totalSize)}${scanSuffix}`;
 
   $('share-code').textContent = s.code || '';
   show($('share-codebox'), live && s.code);
@@ -1671,11 +1682,20 @@ function renderRecv(r) {
         </div>`;
     }).join('');
   }
+  const recvTotalCount = r.fileCount != null ? r.fileCount : r.files.length;
+  if (r.st === 'live' && r.filesTruncated) {
+    html += `
+      <div class="file" data-key="rf-trunc">
+        <div class="file-main">
+          <span class="file-meta">Showing ${r.files.length.toLocaleString()} of ${recvTotalCount.toLocaleString()} files (active and changed files first) — use the pack card or Download all to sync everything.</span>
+        </div>
+      </div>`;
+  }
   setHtml($('recv-files'), html, true);
   show($('recv-files'), html);
-  show($('recv-foot'), r.st === 'live' && r.files.length);
-  const total = r.files.reduce((a, f) => a + f.size, 0);
-  $('recv-summary').textContent = `${r.files.length} file${r.files.length === 1 ? '' : 's'} · ${size(total)}`;
+  show($('recv-foot'), r.st === 'live' && (recvTotalCount || r.files.length));
+  const total = r.totalSize != null ? r.totalSize : r.files.reduce((a, f) => a + f.size, 0);
+  $('recv-summary').textContent = `${recvTotalCount.toLocaleString()} file${recvTotalCount === 1 ? '' : 's'} · ${size(total)}`;
 
   hide($('recv-saved-wrap'), !saved.length);
   $('recv-saved-count').textContent = saved.length ? `${saved.length}` : '';

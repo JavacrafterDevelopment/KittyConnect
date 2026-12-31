@@ -69,6 +69,10 @@ const INDEX_HTML: &str = include_str!("../ui/index.html");
 const APP_CSS: &str = include_str!("../ui/app.css");
 const APP_JS: &str = include_str!("../ui/app.js");
 const LOG_LINES: usize = 200;
+/// Cap how many rows we serialize and render in the File Share lists so huge
+/// folders (e.g. 80 GB Unreal projects with 50,000+ files) never freeze the UI.
+const SHARE_UI_LIST_LIMIT: usize = 200;
+const RECV_UI_LIST_LIMIT: usize = 200;
 
 pub enum UserEvent {
     Ipc(String),
@@ -95,6 +99,12 @@ pub enum UserEvent {
     Share(ShareEvent),
     Recv(RecvEvent),
     Dropped(Vec<PathBuf>),
+    /// Background folder/file scan finished adding paths to `share.lib`.
+    SharePathsAdded {
+        count: usize,
+        notify_drop: bool,
+        cancelled: bool,
+    },
     Tick,
     Voip(u64, VoipEvent),
     /// A 30-second liveness ping came back (or didn't).
@@ -286,6 +296,14 @@ struct ShareHost {
     error: String,
     lib: Library,
     rev: Arc<AtomicU64>,
+    /// Number of background folder/file scans currently running.
+    scanning: usize,
+    scan_stop: Arc<AtomicBool>,
+    cached_rev: u64,
+    cached_total_files: usize,
+    cached_total_size: u64,
+    cached_packs: Vec<share::SharedPackInfo>,
+    cached_visible_files: Vec<share::Shared>,
     server: Option<Server>,
     proc: Option<Proc>,
     addr: Option<String>,
@@ -1003,12 +1021,14 @@ fn main() {
                 true
             }
             Event::UserEvent(UserEvent::Dropped(paths)) => {
-                let n = share::add_paths(&app.share.lib, &paths);
-                if n > 0 {
-                    app.share.rev.fetch_add(1, Ordering::Relaxed);
+                app.spawn_add_paths(paths, true, "Scanning dropped files".into());
+                true
+            }
+            Event::UserEvent(UserEvent::SharePathsAdded { count, notify_drop, cancelled }) => {
+                app.on_share_paths_added(count, cancelled);
+                if notify_drop && !cancelled {
+                    send(&webview, json!({ "type": "dropped", "count": count }));
                 }
-                send(&webview, json!({ "type": "dropped", "count": n }));
-                app.set_status(format!("Added {n} file{} to share", plural(n)), "ok");
                 true
             }
             Event::UserEvent(UserEvent::Tick) => {
@@ -1553,6 +1573,13 @@ impl App {
                 error: String::new(),
                 lib: Arc::new(Mutex::new(Vec::new())),
                 rev: Arc::new(AtomicU64::new(1)),
+                scanning: 0,
+                scan_stop: Arc::new(AtomicBool::new(false)),
+                cached_rev: 1,
+                cached_total_files: 0,
+                cached_total_size: 0,
+                cached_packs: Vec::new(),
+                cached_visible_files: Vec::new(),
                 server: None,
                 proc: None,
                 addr: None,
@@ -1630,6 +1657,7 @@ impl App {
         for t in byes.into_iter().flatten() {
             let _ = t.join();
         }
+        self.share.scan_stop.store(true, Ordering::Relaxed);
         self.swarm.stop_all_network();
         self.stop_share();
         self.stop_recv();
@@ -1750,20 +1778,12 @@ impl App {
             // ------------------------------------------------ file share
             "share.addFiles" => {
                 if let Some(files) = rfd::FileDialog::new().set_title("Choose files to share").set_parent(window).pick_files() {
-                    let n = share::add_paths(&self.share.lib, &files);
-                    if n > 0 {
-                        self.share.rev.fetch_add(1, Ordering::Relaxed);
-                    }
-                    self.set_status(format!("Added {n} file{}", plural(n)), "ok");
+                    self.spawn_add_paths(files, false, "Scanning files".into());
                 }
             }
             "share.addFolder" => {
                 if let Some(dir) = rfd::FileDialog::new().set_title("Choose a folder to share").set_parent(window).pick_folder() {
-                    let n = share::add_paths(&self.share.lib, &[dir]);
-                    if n > 0 {
-                        self.share.rev.fetch_add(1, Ordering::Relaxed);
-                    }
-                    self.set_status(format!("Added {n} file{} from the folder", plural(n)), "ok");
+                    self.spawn_add_paths(vec![dir], false, "Scanning folder".into());
                 }
             }
             "share.remove" => {
@@ -1775,12 +1795,16 @@ impl App {
                 drop(lib);
                 if changed {
                     self.share.rev.fetch_add(1, Ordering::Relaxed);
+                    self.refresh_share_cache();
                 }
                 if let Some(srv) = &self.share.server {
                     srv.cancel_file(id);
                 }
             }
             "share.clear" => {
+                // Cancel any background folder scan currently walking an old folder.
+                self.share.scan_stop.store(true, Ordering::Relaxed);
+                self.share.scan_stop = Arc::new(AtomicBool::new(false));
                 let mut lib = self.share.lib.lock().unwrap();
                 let changed = !lib.is_empty();
                 lib.clear();
@@ -1789,6 +1813,7 @@ impl App {
                 if changed {
                     self.share.rev.fetch_add(1, Ordering::Relaxed);
                 }
+                self.refresh_share_cache();
                 if let Some(srv) = &self.share.server {
                     srv.cancel_all_xfers();
                 }
@@ -2389,10 +2414,13 @@ impl App {
     }
 
     fn snapshot(&self) -> Value {
-        let files = self.share.lib.lock().unwrap().clone();
-        let total: u64 = files.iter().map(|f| f.size).sum();
-        let share_packs: Vec<Value> = share::detect_packs_from_slice(&files)
-            .into_iter()
+        let share_total_files = self.share.cached_total_files;
+        let share_total_size = self.share.cached_total_size;
+        let share_files_truncated = share_total_files > self.share.cached_visible_files.len();
+        let share_packs: Vec<Value> = self
+            .share
+            .cached_packs
+            .iter()
             .map(|p| {
                 let next_ver = pack::bump_version_string(&p.summary.version);
                 json!({
@@ -2447,6 +2475,7 @@ impl App {
                         .iter()
                         .filter(|&&id| Some(id) != d.version_file_id)
                         .count();
+                    let removed_preview: Vec<&String> = d.removed_rels.iter().take(20).collect();
                     json!({
                         "status": d.status,
                         "localVersion": d.local_version,
@@ -2459,7 +2488,7 @@ impl App {
                         "unchangedCount": d.unchanged_ids.len(),
                         "ignoredCount": d.ignored_ids.len(),
                         "removedCount": d.removed_rels.len(),
-                        "removedFiles": d.removed_rels,
+                        "removedFiles": removed_preview,
                         "downloadBytes": d.download_bytes,
                         "savedBytes": d.saved_bytes,
                         "totalBytes": d.total_bytes,
@@ -2482,10 +2511,53 @@ impl App {
                 })
             })
             .collect();
-        let recv_files: Vec<Value> = self
-            .recv
-            .files
-            .iter()
+        let recv_total_files = self.recv.files.len();
+        let recv_total_size: u64 = self.recv.files.iter().map(|f| f.size).fold(0u64, u64::saturating_add);
+        let recv_selected: Vec<&Remote> = if recv_total_files <= RECV_UI_LIST_LIMIT {
+            self.recv.files.iter().collect()
+        } else {
+            let mut picked: Vec<&Remote> = Vec::with_capacity(RECV_UI_LIST_LIMIT);
+            let mut picked_ids: HashSet<u64> = HashSet::with_capacity(RECV_UI_LIST_LIMIT);
+            // 1. Active / errored transfers first so progress and errors stay visible.
+            for f in &self.recv.files {
+                if picked.len() >= RECV_UI_LIST_LIMIT {
+                    break;
+                }
+                if self.recv.states.contains_key(&f.id) && picked_ids.insert(f.id) {
+                    picked.push(f);
+                }
+            }
+            // 2. Changed / new / version pack entries next.
+            if picked.len() < RECV_UI_LIST_LIMIT {
+                for f in &self.recv.files {
+                    if picked.len() >= RECV_UI_LIST_LIMIT {
+                        break;
+                    }
+                    let interesting = matches!(
+                        file_pack_statuses.get(&f.id).copied(),
+                        Some("changed" | "new" | "version")
+                    );
+                    if interesting && picked_ids.insert(f.id) {
+                        picked.push(f);
+                    }
+                }
+            }
+            // 3. Fill remaining slots in list order.
+            if picked.len() < RECV_UI_LIST_LIMIT {
+                for f in &self.recv.files {
+                    if picked.len() >= RECV_UI_LIST_LIMIT {
+                        break;
+                    }
+                    if picked_ids.insert(f.id) {
+                        picked.push(f);
+                    }
+                }
+            }
+            picked
+        };
+        let recv_files_truncated = recv_total_files > recv_selected.len();
+        let recv_files: Vec<Value> = recv_selected
+            .into_iter()
             .map(|f| {
                 let s = self.recv.states.get(&f.id);
                 let up_bps = s
@@ -2574,9 +2646,12 @@ impl App {
                 "st": self.share.st.name(),
                 "error": self.share.error,
                 "code": share_code,
-                "files": files,
+                "scanning": self.share.scanning > 0,
+                "files": &self.share.cached_visible_files,
+                "fileCount": share_total_files,
+                "filesTruncated": share_files_truncated,
                 "packs": share_packs,
-                "totalSize": total,
+                "totalSize": share_total_size,
                 "sending": share_sending,
                 "completed": share_completed,
                 "sent": self.share.sent,
@@ -2589,6 +2664,9 @@ impl App {
                 "refreshing": self.recv.refreshing,
                 "reconnecting": self.recv.reconnecting,
                 "files": recv_files,
+                "fileCount": recv_total_files,
+                "filesTruncated": recv_files_truncated,
+                "totalSize": recv_total_size,
                 "packs": recv_packs,
                 "saved": recv_saved,
                 "inbox": self.recv.inbox.display().to_string(),
