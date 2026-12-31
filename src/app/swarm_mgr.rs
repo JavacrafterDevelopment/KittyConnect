@@ -270,7 +270,20 @@ impl App {
     }
 
     fn sync_share_origins(&mut self, hub_id: &str) {
+        /// Matches `swarm.rs`'s 64-announcement cap per hub member so sharing a
+        /// huge folder (e.g. an 80 GB Unreal project with 50,000+ files) never
+        /// spawns tens of thousands of threads or hashes 80 GB eagerly.
+        /// Receivers still get per-file manifests on demand and seed verified chunks.
+        const MAX_SHARE_SWARM_ORIGINS: usize = 64;
+        const MAX_ORIGIN_HASH_THREADS: usize = 2;
+
         if self.share.st != St::Live {
+            self.swarm.share_hashes.clear();
+            self.swarm.registry.retain_share_origins(&HashSet::new());
+            return;
+        }
+        let lib_len = self.share.lib.lock().unwrap().len();
+        if lib_len > MAX_SHARE_SWARM_ORIGINS {
             self.swarm.share_hashes.clear();
             self.swarm.registry.retain_share_origins(&HashSet::new());
             return;
@@ -290,6 +303,9 @@ impl App {
                     live_ids.insert(sid.clone());
                     continue;
                 }
+            }
+            if self.swarm.hashing.len() >= MAX_ORIGIN_HASH_THREADS {
+                continue;
             }
             if !self.swarm.hashing.insert(key) {
                 continue;

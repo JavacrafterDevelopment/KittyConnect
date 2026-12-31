@@ -66,6 +66,59 @@ impl App {
         }
     }
 
+    /// Recomputes lightweight ShareHost summary fields (count, total size, packs,
+    /// and capped UI file list) without issuing per-file `stat()` syscalls.
+    pub(crate) fn refresh_share_cache(&mut self) {
+        let rev = self.share.rev.load(Ordering::Relaxed);
+        let lib = self.share.lib.lock().unwrap();
+        let total_files = lib.len();
+        let total_size: u64 = lib.iter().map(|f| f.size).fold(0u64, u64::saturating_add);
+        let packs = share::detect_packs_from_slice(&lib);
+        let visible_files: Vec<share::Shared> = lib.iter().take(SHARE_UI_LIST_LIMIT).cloned().collect();
+        drop(lib);
+        self.share.cached_rev = rev;
+        self.share.cached_total_files = total_files;
+        self.share.cached_total_size = total_size;
+        self.share.cached_packs = packs;
+        self.share.cached_visible_files = visible_files;
+    }
+
+    /// Scans `paths` (including huge folders like Unreal projects) on a background
+    /// thread so the UI never freezes.
+    pub(crate) fn spawn_add_paths(&mut self, paths: Vec<PathBuf>, notify_drop: bool, status_prefix: String) {
+        if paths.is_empty() {
+            return;
+        }
+        self.share.scanning += 1;
+        let lib = self.share.lib.clone();
+        let stop = self.share.scan_stop.clone();
+        let proxy = self.proxy.clone();
+        self.set_status(format!("{status_prefix}…"), "busy");
+        std::thread::spawn(move || {
+            let count = share::add_paths_cancellable(&lib, &paths, &stop);
+            let cancelled = stop.load(Ordering::Relaxed);
+            let _ = proxy.send_event(UserEvent::SharePathsAdded { count, notify_drop, cancelled });
+        });
+    }
+
+    pub(crate) fn on_share_paths_added(&mut self, count: usize, cancelled: bool) {
+        self.share.scanning = self.share.scanning.saturating_sub(1);
+        if !cancelled && count > 0 {
+            self.share.rev.fetch_add(1, Ordering::Relaxed);
+        }
+        self.refresh_share_cache();
+        if !cancelled {
+            if self.share.scanning > 0 {
+                self.set_status(
+                    format!("Added {count} file{} (still scanning…)", plural(count)),
+                    "busy",
+                );
+            } else {
+                self.set_status(format!("Added {count} file{} to share", plural(count)), "ok");
+            }
+        }
+    }
+
     /// Writes `version.kittyconnect` into `dir` and ensures the folder is shared.
     pub(crate) fn create_version_file_in_dir(
         &mut self,
@@ -89,7 +142,7 @@ impl App {
         match pack::write_version_file(&dir, &spec) {
             Ok(vpath) => {
                 // If files from this folder are already in `share.lib`, add version.kittyconnect
-                // under the same root; otherwise add the whole folder.
+                // under the same root; otherwise scan the folder on a background thread.
                 let existing_root = {
                     let lib = self.share.lib.lock().unwrap();
                     lib.iter().find_map(|s| {
@@ -101,16 +154,10 @@ impl App {
                     })
                 };
                 if let Some(root) = existing_root {
-                    let has_ver = self
-                        .share
-                        .lib
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .any(|s| s.zip_entry.is_none() && s.path == vpath);
+                    let mut lib = self.share.lib.lock().unwrap();
+                    let has_ver = lib.iter().any(|s| s.zip_entry.is_none() && s.path == vpath);
                     if !has_ver {
                         let size = std::fs::metadata(&vpath).map(|m| m.len()).unwrap_or(0);
-                        let mut lib = self.share.lib.lock().unwrap();
                         let next_id = lib.iter().map(|s| s.id).max().unwrap_or(0) + 1;
                         lib.push(share::Shared {
                             id: next_id,
@@ -120,14 +167,17 @@ impl App {
                             size,
                         });
                     }
+                    drop(lib);
                     self.share.rev.fetch_add(1, Ordering::Relaxed);
+                    self.refresh_share_cache();
+                    self.set_status(format!("Saved {} (v{ver}).", pack::VERSION_FILE), "ok");
                 } else {
-                    let n = share::add_paths(&self.share.lib, &[dir]);
-                    if n > 0 {
-                        self.share.rev.fetch_add(1, Ordering::Relaxed);
-                    }
+                    self.spawn_add_paths(
+                        vec![dir],
+                        false,
+                        format!("Saved {} (v{ver}) — scanning folder", pack::VERSION_FILE),
+                    );
                 }
-                self.set_status(format!("Saved {} (v{ver}).", pack::VERSION_FILE), "ok");
             }
             Err(e) => self.set_status(format!("Couldn't save {}: {e}", pack::VERSION_FILE), "bad"),
         }
@@ -139,8 +189,10 @@ impl App {
         if ver.is_empty() {
             return;
         }
-        let packs = share::detect_shared_packs(&self.share.lib);
-        let Some(p) = packs.into_iter().find(|p| p.summary.root == root) else {
+        if self.share.cached_rev != self.share.rev.load(Ordering::Relaxed) {
+            self.refresh_share_cache();
+        }
+        let Some(p) = self.share.cached_packs.iter().find(|p| p.summary.root == root).cloned() else {
             self.set_status("That pack isn't in your shared list.", "bad");
             return;
         };
@@ -157,6 +209,7 @@ impl App {
         match pack::write_version_file(&dir, &spec) {
             Ok(_) => {
                 self.share.rev.fetch_add(1, Ordering::Relaxed);
+                self.refresh_share_cache();
                 self.set_status(format!("Updated {root} to v{ver}."), "ok");
             }
             Err(e) => self.set_status(format!("Couldn't update {}: {e}", pack::VERSION_FILE), "bad"),

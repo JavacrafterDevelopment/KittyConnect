@@ -108,40 +108,62 @@ fn disambiguate_leaf(name: &str, taken: &HashSet<String>) -> String {
     unreachable!()
 }
 
-fn disambiguate_folder(base: &str, taken: &HashSet<String>) -> String {
-    let collides = |cand: &str| {
-        let lc = cand.to_lowercase();
-        let pref = format!("{lc}/");
-        taken.iter().any(|t| t == &lc || t.starts_with(&pref))
-    };
-    if !collides(base) {
+fn disambiguate_folder(base: &str, taken_roots: &HashSet<String>) -> String {
+    if !taken_roots.contains(&base.to_lowercase()) {
         return base.to_string();
     }
     for n in 2.. {
         let cand = format!("{base} ({n})");
-        if !collides(&cand) {
+        if !taken_roots.contains(&cand.to_lowercase()) {
             return cand;
         }
     }
     unreachable!()
 }
 
+fn root_of(name: &str) -> String {
+    name.split_once('/').map_or(name, |(r, _)| r).to_lowercase()
+}
+
 /// Adds files, and every file inside any folder (or versioned `.zip` containing
 /// `version.kittyconnect`), to the shared list.
 /// Deduplicates by `(disk path, zip_entry)` in O(1) and disambiguates colliding display names.
 pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
-    let (mut existing_keys, mut taken_names): (HashSet<(PathBuf, Option<String>)>, HashSet<String>) = {
+    let stop = AtomicBool::new(false);
+    add_paths_cancellable(lib, paths, &stop)
+}
+
+/// Same as [`add_paths`], stopping early without modifying `lib` if `stop` is set.
+/// Safe to run on a background thread for huge folders (e.g. 80 GB Unreal projects).
+pub fn add_paths_cancellable(lib: &Library, paths: &[PathBuf], stop: &AtomicBool) -> usize {
+    let (mut existing_keys, mut taken_names, mut taken_roots): (
+        HashSet<(PathBuf, Option<String>)>,
+        HashSet<String>,
+        HashSet<String>,
+    ) = {
         let lib = lib.lock().unwrap();
-        let k = lib.iter().map(|s| (s.path.clone(), s.zip_entry.clone())).collect();
-        let n = lib.iter().map(|s| s.name.to_lowercase()).collect();
-        (k, n)
+        let mut k = HashSet::with_capacity(lib.len());
+        let mut n = HashSet::with_capacity(lib.len());
+        let mut r = HashSet::new();
+        for s in lib.iter() {
+            k.insert((s.path.clone(), s.zip_entry.clone()));
+            n.insert(s.name.to_lowercase());
+            r.insert(root_of(&s.name));
+        }
+        (k, n, r)
     };
     let mut to_add: Vec<(String, PathBuf, Option<String>, u64)> = Vec::new();
     for p in paths {
+        if stop.load(Ordering::Relaxed) {
+            return 0;
+        }
         if p.is_dir() {
             let raw_base = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "Folder".into());
             let mut walked = Vec::new();
-            walk(p, "", &mut walked);
+            walk_iter(p, &mut walked, stop);
+            if stop.load(Ordering::Relaxed) {
+                return 0;
+            }
             let new_files: Vec<_> = walked
                 .into_iter()
                 .filter(|(_, fp, _)| !existing_keys.contains(&(fp.clone(), None)))
@@ -149,7 +171,8 @@ pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
             if new_files.is_empty() {
                 continue;
             }
-            let base = disambiguate_folder(&raw_base, &taken_names);
+            let base = disambiguate_folder(&raw_base, &taken_roots);
+            taken_roots.insert(base.to_lowercase());
             for (rel, fp, size) in new_files {
                 if !existing_keys.insert((fp.clone(), None)) {
                     continue;
@@ -171,7 +194,8 @@ pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
             if new_entries.is_empty() {
                 continue;
             }
-            let base = disambiguate_folder(&zinfo.root_name, &taken_names);
+            let base = disambiguate_folder(&zinfo.root_name, &taken_roots);
+            taken_roots.insert(base.to_lowercase());
             for entry in new_entries {
                 if !existing_keys.insert((p.clone(), Some(entry.zip_entry.clone()))) {
                     continue;
@@ -186,19 +210,24 @@ pub fn add_paths(lib: &Library, paths: &[PathBuf]) -> usize {
                 let raw_name = p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_else(|| "file".into());
                 let name = disambiguate_leaf(&raw_name, &taken_names);
                 existing_keys.insert((p.clone(), None));
+                taken_roots.insert(root_of(&name));
                 taken_names.insert(name.to_lowercase());
                 to_add.push((name, p.clone(), None, m.len()));
             }
         }
     }
-    if to_add.is_empty() {
+    if to_add.is_empty() || stop.load(Ordering::Relaxed) {
         return 0;
     }
     let mut lib = lib.lock().unwrap();
     let mut cur_keys: HashSet<(PathBuf, Option<String>)> = lib.iter().map(|s| (s.path.clone(), s.zip_entry.clone())).collect();
     let mut cur_names: HashSet<String> = lib.iter().map(|s| s.name.to_lowercase()).collect();
+    lib.reserve(to_add.len());
     let mut added = 0;
     for (name, path, zip_entry, size) in to_add {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
         if !cur_keys.insert((path.clone(), zip_entry.clone())) {
             continue;
         }
@@ -232,53 +261,42 @@ fn read_shared_version_spec(entry: &Shared) -> Option<crate::pack::VersionSpec> 
     }
 }
 
-/// Detects all versioned packs currently in `lib` (any top-level folder that
-/// contains a valid `<root>/version.kittyconnect` file).
-pub fn detect_shared_packs(lib: &Library) -> Vec<SharedPackInfo> {
-    let files = lib.lock().unwrap().clone();
-    detect_packs_from_slice(&files)
-}
-
+/// Fast pack summary scan over `files`: uses cached `f.size` instead of issuing
+/// a `stat()` syscall per file, and only reads `version.kittyconnect` itself.
 pub fn detect_packs_from_slice(files: &[Shared]) -> Vec<SharedPackInfo> {
-    let mut by_root: std::collections::BTreeMap<String, Vec<&Shared>> = std::collections::BTreeMap::new();
+    struct Accum<'a> {
+        file_count: usize,
+        total_size: u64,
+        ver_entry: Option<&'a Shared>,
+    }
+    let mut by_root: std::collections::BTreeMap<&str, Accum<'_>> = std::collections::BTreeMap::new();
     for f in files {
-        if let Some((root, _)) = f.name.split_once('/') {
+        if let Some((root, rest)) = f.name.split_once('/') {
             if !root.is_empty() {
-                by_root.entry(root.to_string()).or_default().push(f);
+                let acc = by_root.entry(root).or_insert(Accum { file_count: 0, total_size: 0, ver_entry: None });
+                acc.file_count += 1;
+                acc.total_size = acc.total_size.saturating_add(f.size);
+                if acc.ver_entry.is_none() && !rest.contains('/') && crate::pack::is_version_rel(rest) {
+                    acc.ver_entry = Some(f);
+                }
             }
         }
     }
     let mut out = Vec::new();
-    for (root, group) in by_root {
-        let prefix = format!("{root}/");
-        let ver_entry = group.iter().copied().find(|f| {
-            f.name
-                .strip_prefix(&prefix)
-                .is_some_and(|rest| !rest.contains('/') && crate::pack::is_version_rel(rest))
-        });
-        let Some(ve) = ver_entry else { continue };
+    for (root, acc) in by_root {
+        let Some(ve) = acc.ver_entry else { continue };
         let Some(spec) = read_shared_version_spec(ve) else { continue };
         let from_zip = ve.zip_entry.is_some();
         let folder_dir = if !from_zip { ve.path.parent().map(|p| p.to_path_buf()) } else { None };
-        let total_size: u64 = group
-            .iter()
-            .map(|f| {
-                if f.zip_entry.is_none() {
-                    std::fs::metadata(&f.path).map(|m| m.len()).unwrap_or(f.size)
-                } else {
-                    f.size
-                }
-            })
-            .sum();
         out.push(SharedPackInfo {
             summary: crate::pack::PackSummary {
-                root,
+                root: root.to_string(),
                 version: spec.version,
                 id: spec.id,
                 ignore: spec.ignore,
                 version_file_id: ve.id,
-                file_count: group.len(),
-                total_size,
+                file_count: acc.file_count,
+                total_size: acc.total_size,
                 from_zip,
             },
             folder_dir,
@@ -287,20 +305,35 @@ pub fn detect_packs_from_slice(files: &[Shared]) -> Vec<SharedPackInfo> {
     out
 }
 
-fn walk(dir: &Path, prefix: &str, out: &mut Vec<(String, PathBuf, u64)>) {
-    let Ok(entries) = std::fs::read_dir(dir) else { return };
-    let mut entries: Vec<_> = entries.flatten().collect();
-    entries.sort_by_key(|e| e.file_name());
-    for e in entries {
-        let part = e.file_name().to_string_lossy().to_string();
-        let name = if prefix.is_empty() { part } else { format!("{prefix}/{part}") };
-        let Ok(ft) = e.file_type() else { continue };
-        if ft.is_dir() {
-            walk(&e.path(), &name, out);
-        } else if ft.is_file() {
-            if let Ok(m) = e.metadata() {
-                out.push((name, e.path(), m.len()));
+/// Iterative, stack-safe, cancellable directory walk.
+fn walk_iter(root: &Path, out: &mut Vec<(String, PathBuf, u64)>, stop: &AtomicBool) {
+    let mut stack: Vec<(PathBuf, String)> = vec![(root.to_path_buf(), String::new())];
+    while let Some((dir, prefix)) = stack.pop() {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let Ok(entries) = std::fs::read_dir(&dir) else { continue };
+        let mut entries: Vec<_> = entries.flatten().collect();
+        entries.sort_by_key(|e| e.file_name());
+        let mut subdirs: Vec<(PathBuf, String)> = Vec::new();
+        for e in entries {
+            if stop.load(Ordering::Relaxed) {
+                return;
             }
+            let part = e.file_name().to_string_lossy().to_string();
+            let name = if prefix.is_empty() { part } else { format!("{prefix}/{part}") };
+            let Ok(ft) = e.file_type() else { continue };
+            if ft.is_dir() {
+                subdirs.push((e.path(), name));
+            } else if ft.is_file() {
+                if let Ok(m) = e.metadata() {
+                    out.push((name, e.path(), m.len()));
+                }
+            }
+        }
+        // Push in reverse so popped order stays sorted depth-first.
+        for sub in subdirs.into_iter().rev() {
+            stack.push(sub);
         }
     }
 }
@@ -913,10 +946,12 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                     break;
                 }
                 let mut files = state.lib.lock().unwrap().clone();
-                for f in &mut files {
-                    if f.zip_entry.is_none() {
-                        if let Ok(m) = std::fs::metadata(&f.path) {
-                            f.size = m.len();
+                if files.len() <= 1000 {
+                    for f in &mut files {
+                        if f.zip_entry.is_none() {
+                            if let Ok(m) = std::fs::metadata(&f.path) {
+                                f.size = m.len();
+                            }
                         }
                     }
                 }
@@ -3760,6 +3795,47 @@ mod tests {
         let names: Vec<String> = lib.lock().unwrap().iter().map(|s| s.name.clone()).collect();
         assert_eq!(names, vec!["notes.txt", "notes (2).txt"]);
         assert_eq!(safe_relative("photo\u{202E}gpj.exe"), Some(PathBuf::from("photogpj.exe")));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn large_pack_detect_uses_cached_sizes_and_respects_cancel() {
+        let dir = scratch("large_pack");
+        let ver_path = dir.join("version.kittyconnect");
+        std::fs::write(&ver_path, b"2.5\n").unwrap();
+
+        // 1. Cancelled add_paths leaves library untouched.
+        let lib: Library = Arc::default();
+        let stop = AtomicBool::new(true);
+        assert_eq!(add_paths_cancellable(&lib, std::slice::from_ref(&dir), &stop), 0);
+        assert!(lib.lock().unwrap().is_empty());
+
+        // 2. 10,000 synthetic files whose paths don't exist on disk still sum accurately
+        //    because detect_packs_from_slice uses cached `f.size` instead of per-file stat().
+        let mut files = Vec::with_capacity(10_001);
+        files.push(Shared {
+            id: 1,
+            name: "HugeUE/version.kittyconnect".into(),
+            path: ver_path,
+            zip_entry: None,
+            size: 4,
+        });
+        for i in 0..10_000u64 {
+            files.push(Shared {
+                id: i + 2,
+                name: format!("HugeUE/Content/Asset_{i}.uasset"),
+                path: dir.join(format!("nonexistent_{i}.uasset")),
+                zip_entry: None,
+                size: 1024,
+            });
+        }
+        let packs = detect_packs_from_slice(&files);
+        assert_eq!(packs.len(), 1);
+        assert_eq!(packs[0].summary.root, "HugeUE");
+        assert_eq!(packs[0].summary.version, "2.5");
+        assert_eq!(packs[0].summary.file_count, 10_001);
+        assert_eq!(packs[0].summary.total_size, 4 + 10_000 * 1024);
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 
