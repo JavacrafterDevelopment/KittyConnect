@@ -293,6 +293,7 @@ pub fn detect_packs_from_slice(files: &[Shared]) -> Vec<SharedPackInfo> {
                 root: root.to_string(),
                 version: spec.version,
                 id: spec.id,
+                name: spec.name,
                 ignore: spec.ignore,
                 version_file_id: ve.id,
                 file_count: acc.file_count,
@@ -1015,6 +1016,7 @@ fn serve_one(stream: TcpStream, conn: u64, state: Arc<ServerState>) -> std::io::
                             root: pack.summary.root,
                             version: pack.summary.version,
                             id: pack.summary.id,
+                            name: pack.summary.name,
                             ignore: pack.summary.ignore,
                             entries,
                         },
@@ -1465,10 +1467,55 @@ pub fn set_conns(n: usize) {
     CONNS.store(n.clamp(1, 8), Ordering::Relaxed);
 }
 
-/// Downloads are always saved inside KittyConnect's fixed `<data_dir>/downloads`
-/// folder so the swarm can reliably track and seed completed files across sessions.
+static CUSTOM_INBOX: std::sync::OnceLock<Mutex<Option<PathBuf>>> = std::sync::OnceLock::new();
+
+fn custom_inbox_cell() -> &'static Mutex<Option<PathBuf>> {
+    CUSTOM_INBOX.get_or_init(|| Mutex::new(None))
+}
+
+/// Active downloads folder: returns the user's chosen custom folder if set and
+/// accessible, otherwise KittyConnect's portable `<data_dir>/downloads`.
+/// Internal `.swarm` metadata always stays in `portable::swarm_dir()`.
 pub fn saved_inbox() -> PathBuf {
+    if let Some(dir) = custom_inbox_cell().lock().unwrap().clone() {
+        if dir.is_dir() || std::fs::create_dir_all(&dir).is_ok() {
+            return dir;
+        }
+    }
     crate::portable::default_inbox()
+}
+
+pub fn is_custom_inbox() -> bool {
+    let default = crate::portable::default_inbox();
+    custom_inbox_cell()
+        .lock()
+        .unwrap()
+        .as_ref()
+        .is_some_and(|p| p != &default)
+}
+
+/// Sets (or resets when `None`) the user's default Downloads folder and saves it
+/// to `settings.json` under `"downloads"`.
+pub fn set_inbox(dir: Option<PathBuf>) -> PathBuf {
+    let default = crate::portable::default_inbox();
+    let cleaned = dir.filter(|d| !d.as_os_str().is_empty() && d != &default);
+    *custom_inbox_cell().lock().unwrap() = cleaned.clone();
+    if !cfg!(test) {
+        let mut cur = crate::prefs::load("downloads");
+        if !cur.is_object() {
+            cur = json!({});
+        }
+        match &cleaned {
+            Some(p) => cur["inbox"] = json!(p.to_string_lossy().to_string()),
+            None => {
+                if let Some(obj) = cur.as_object_mut() {
+                    obj.remove("inbox");
+                }
+            }
+        }
+        crate::prefs::save("downloads", cur);
+    }
+    saved_inbox()
 }
 
 /// Settings → Downloads, as saved (settings.json "downloads").
@@ -1483,6 +1530,13 @@ pub fn load_download_prefs() {
     let swarm = v["swarm"].as_bool().unwrap_or(true);
     let seed_after = v["seedAfter"].as_bool().unwrap_or(true);
     let upload_limit = v["uploadLimitMBs"].as_u64().filter(|m| [0, 2, 5, 10, 25, 50].contains(m)).unwrap_or(0);
+    let custom_inbox = v["inbox"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute() && p != &crate::portable::default_inbox());
+    *custom_inbox_cell().lock().unwrap() = custom_inbox;
     set_resume(resume, retry_mins * 60);
     set_conns(conns);
     crate::swarm::set_swarm_enabled(swarm);
@@ -1535,7 +1589,8 @@ pub fn download_prefs_json_with_stats(stats: &crate::swarm::StorageStats) -> ser
         "swarm": crate::swarm::swarm_enabled(),
         "seedAfter": crate::swarm::seed_after(),
         "uploadLimitMBs": crate::swarm::upload_limit_mbs(),
-        "inbox": crate::portable::downloads_dir().display().to_string(),
+        "inbox": saved_inbox().display().to_string(),
+        "inboxCustom": is_custom_inbox(),
         "storage": {
             "downloadsBytes": stats.downloads_bytes,
             "downloadsFiles": stats.downloads_files,
@@ -1546,7 +1601,7 @@ pub fn download_prefs_json_with_stats(stats: &crate::swarm::StorageStats) -> ser
 }
 
 pub fn download_prefs_json() -> serde_json::Value {
-    let stats = crate::swarm::storage_stats(&crate::portable::downloads_dir(), &crate::portable::swarm_dir());
+    let stats = crate::swarm::storage_stats(&saved_inbox(), &crate::portable::swarm_dir());
     download_prefs_json_with_stats(&stats)
 }
 
@@ -1951,28 +2006,20 @@ struct DlOutcome {
     host_stopped: bool,
 }
 
-/// Computes disambiguated `.part` and `.part.json` paths inside `<dest>/.swarm/parts/`
-/// so unfinished non-hub downloads stay out of the main downloads folder and are
-/// included in storage stats and "Clear unfinished".
+/// Computes disambiguated `.part` and `.part.json` paths inside
+/// `<data_dir>/downloads/.swarm/parts/` so user-chosen download folders stay clean
+/// and unfinished downloads are always included in storage stats and "Clear unfinished".
 pub fn part_paths_v2(dest: &Path, rel: &Path, display_name: &str) -> (PathBuf, PathBuf) {
-    let parts_dir = dest.join(".swarm").join("parts");
+    let parts_dir = crate::portable::swarm_dir().join("parts");
     let _ = std::fs::create_dir_all(&parts_dir);
     let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
-    let fp = hex(&Sha256::digest(display_name.as_bytes())[..4]);
+    let key = format!("{}|{display_name}", dest.display());
+    let fp = hex(&Sha256::digest(key.as_bytes())[..4]);
     (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
 }
 
 fn part_paths_v2_for_job(job: &Job, rel: &Path) -> (PathBuf, PathBuf) {
-    if job.overwrite {
-        let parts_dir = crate::portable::swarm_dir().join("parts");
-        let _ = std::fs::create_dir_all(&parts_dir);
-        let name = rel.file_name().unwrap_or_default().to_string_lossy().to_string();
-        let key = format!("{}|{}", job.dest.display(), job.file.name);
-        let fp = hex(&Sha256::digest(key.as_bytes())[..4]);
-        (parts_dir.join(format!("{name}.{fp}.part")), parts_dir.join(format!("{name}.{fp}.part.json")))
-    } else {
-        part_paths_v2(&job.dest, rel, &job.file.name)
-    }
+    part_paths_v2(&job.dest, rel, &job.file.name)
 }
 
 // --------------------------------------------------------- chunk bitset v2
@@ -2214,11 +2261,7 @@ fn download_v2(
         if pending.is_empty() {
             // Already complete on disk from a crash right before rename.
             let target = if job.overwrite { base.clone() } else { unique(&base) };
-            let save_res = if job.overwrite {
-                crate::pack::replace_file_safely(&part_path, &target)
-            } else {
-                std::fs::rename(&part_path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
-            };
+            let save_res = crate::pack::replace_file_safely(&part_path, &target);
             if let Err(e) = save_res {
                 return DlOutcome {
                     result: Err(e),
@@ -2371,11 +2414,7 @@ fn download_v2(
 
         if all_done && fatal.is_none() {
             let target = if job.overwrite { base } else { unique(&base) };
-            let save_res = if job.overwrite {
-                crate::pack::replace_file_safely(&part_path, &target)
-            } else {
-                std::fs::rename(&part_path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
-            };
+            let save_res = crate::pack::replace_file_safely(&part_path, &target);
             if let Err(e) = save_res {
                 return DlOutcome {
                     result: Err(e),
@@ -3836,6 +3875,106 @@ mod tests {
         assert_eq!(packs[0].summary.file_count, 10_001);
         assert_eq!(packs[0].summary.total_size, 4 + 10_000 * 1024);
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn moved_pack_auto_discovered_and_updated_in_place() {
+        let dir = scratch("moved_pack_e2e");
+        let share_src = dir.join("sharer/Game12-v2");
+        std::fs::create_dir_all(share_src.join("assets")).unwrap();
+        std::fs::write(
+            share_src.join("version.kittyconnect"),
+            b"version=2.0\nid=game12\nname=Game 12\n",
+        )
+        .unwrap();
+        std::fs::write(share_src.join("assets/unchanged.pak"), b"big-unchanged-asset").unwrap();
+        std::fs::write(share_src.join("assets/patched.pak"), b"new-v2-bytes").unwrap();
+
+        let lib: Library = Arc::default();
+        let added = add_paths(&lib, std::slice::from_ref(&share_src));
+        assert_eq!(added, 3);
+        let (server, _, _) = start_test_server(lib);
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let list = list_once(server.port).unwrap();
+        assert_eq!(list.packs.len(), 1);
+        assert_eq!(list.packs[0].id.as_deref(), Some("game12"));
+        assert_eq!(list.packs[0].name.as_deref(), Some("Game 12"));
+
+        // Receiver originally had v1.0 in `initial/Game12`, then moved & renamed it to `custom_drive/MyFavGame`.
+        let inbox = dir.join("custom_inbox");
+        let swarm_dir = dir.join("swarm_meta");
+        std::fs::create_dir_all(&inbox).unwrap();
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+
+        let old_dir = dir.join("initial/Game12");
+        std::fs::create_dir_all(old_dir.join("assets")).unwrap();
+        std::fs::write(
+            old_dir.join("version.kittyconnect"),
+            b"version=1.0\nid=game12\nname=Game 12\n",
+        )
+        .unwrap();
+        std::fs::write(old_dir.join("assets/unchanged.pak"), b"big-unchanged-asset").unwrap();
+        std::fs::write(old_dir.join("assets/patched.pak"), b"old-v1-bytes").unwrap();
+        crate::pack::register_located_version_file(&swarm_dir, &old_dir.join("version.kittyconnect")).unwrap();
+
+        let moved_dir = dir.join("custom_drive/MyFavGame");
+        std::fs::create_dir_all(moved_dir.parent().unwrap()).unwrap();
+        std::fs::rename(&old_dir, &moved_dir).unwrap();
+
+        // Auto-scanner discovers the moved version.kittyconnect and relocates `id:game12`.
+        let found = crate::pack_scan::pruned_walk_roots(
+            &[dir.join("custom_drive")],
+            Some(4),
+            Some(Duration::from_secs(5)),
+            &cancel,
+        );
+        let merged = crate::pack::register_scanned_version_files(&swarm_dir, &found);
+        assert_eq!(merged.relocated.len(), 1);
+        assert_eq!(merged.relocated[0].0.dir, moved_dir);
+
+        // Diff resolves to `moved_dir` by `id=game12` despite totally different folder name!
+        let manifest = fetch_pack_manifest(server.port, "Game12-v2", &cancel).unwrap();
+        let diff = crate::pack::compute_pack_diff(&manifest, &inbox, None, &swarm_dir, &cancel);
+        assert_eq!(diff.target_dir, moved_dir);
+        assert_eq!(diff.local_version.as_deref(), Some("1.0"));
+        assert_eq!(diff.unchanged_ids.len(), 1);
+        assert_eq!(diff.changed_ids.len(), 2); // patched.pak + version.kittyconnect
+
+        // Download only changed files into moved_dir; custom folder stays free of `.swarm`.
+        for entry in manifest.entries.iter().filter(|e| diff.changed_ids.contains(&e.id)) {
+            let job = Job {
+                file: Remote { id: entry.id, name: entry.name.clone(), size: entry.size },
+                dest: moved_dir.clone(),
+                proto_v: 2,
+                swarm_ctx: None,
+                overwrite: true,
+                dest_rel_override: safe_relative(&entry.rel),
+            };
+            let out = download_v2(
+                server.port,
+                99,
+                new_xfer_id(),
+                &job,
+                &cancel,
+                &cancel,
+                &Arc::new(Mutex::new(Vec::new())),
+                &Arc::new((Mutex::new(()), Condvar::new())),
+                &|_| {},
+            );
+            assert!(out.result.is_ok(), "{:?}", out.result);
+        }
+
+        assert_eq!(std::fs::read(moved_dir.join("assets/unchanged.pak")).unwrap(), b"big-unchanged-asset");
+        assert_eq!(std::fs::read(moved_dir.join("assets/patched.pak")).unwrap(), b"new-v2-bytes");
+        assert_eq!(
+            crate::pack::read_version_file(&moved_dir).unwrap().version,
+            "2.0"
+        );
+        assert!(!moved_dir.join(".swarm").exists(), "custom folder should never contain .swarm");
+
+        drop(server);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

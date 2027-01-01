@@ -868,6 +868,14 @@ impl Hub {
             .unwrap_or_default()
     }
 
+    /// All active swarms currently announced in this hub.
+    pub fn active_swarms(&self) -> &[crate::swarm::HubSwarmInfo] {
+        if !self.is_live() || !self.swarm_cap {
+            return &[];
+        }
+        &self.swarms
+    }
+
     /// Snapshot of all `swarm_id`s currently announced by other members in this hub.
     pub fn other_member_swarm_ids(&self) -> std::collections::HashSet<String> {
         if !self.is_live() || !self.swarm_cap {

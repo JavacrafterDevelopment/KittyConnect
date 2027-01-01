@@ -51,6 +51,10 @@ pub(crate) struct SwarmMgr {
     pub(crate) voip_gen: u64,
     pub(crate) share_hashes: HashMap<(PathBuf, Option<String>), (u64, u128, String)>,
     pub(crate) hashing: HashSet<(PathBuf, Option<String>)>,
+    pub(crate) indexing_packs: HashSet<String>,
+    pub(crate) indexed_hub_packs: HashSet<(String, String)>,
+    pub(crate) on_demand_matching: HashSet<String>,
+    pub(crate) on_demand_checked: HashSet<(String, String)>,
     pub(crate) last_hub_id: Option<String>,
     pub(crate) storage_stats: Arc<Mutex<swarm::StorageStats>>,
     storage_scanning: Arc<AtomicBool>,
@@ -74,6 +78,10 @@ impl Default for SwarmMgr {
             voip_gen: 0,
             share_hashes: HashMap::new(),
             hashing: HashSet::new(),
+            indexing_packs: HashSet::new(),
+            indexed_hub_packs: HashSet::new(),
+            on_demand_matching: HashSet::new(),
+            on_demand_checked: HashSet::new(),
             last_hub_id: None,
             storage_stats: stats,
             storage_scanning: scanning,
@@ -91,8 +99,11 @@ impl SwarmMgr {
         }
         let out = self.storage_stats.clone();
         let flag = self.storage_scanning.clone();
+        let index = self.registry.index().clone();
+        let inbox = share::saved_inbox();
+        let custom = share::is_custom_inbox();
         std::thread::spawn(move || {
-            let s = swarm::storage_stats(&portable::downloads_dir(), &portable::swarm_dir());
+            let s = swarm::storage_stats_for_inbox(&inbox, &portable::swarm_dir(), custom, &index);
             *out.lock().unwrap() = s;
             flag.store(false, Ordering::Release);
         });
@@ -244,12 +255,19 @@ impl App {
             self.swarm.stop_all_network();
             self.swarm.registry.set_active_hub(Some(hub_id.clone()));
             self.swarm.last_hub_id = Some(hub_id.clone());
+            self.swarm.on_demand_checked.clear();
             // Validate persisted seed index on hub join/rejoin so deleted files are pruned immediately.
             self.swarm.registry.index().prune_invalid();
         }
 
         // Lazily hash live ShareHost files (and prune removed/stopped shares!).
         self.sync_share_origins(&hub_id);
+
+        // Auto-seed tracked `version.kittyconnect` packs (proactive largest-first + on-demand hub matching).
+        if swarm::seed_after() {
+            self.sync_tracked_pack_seeds(&hub_id);
+            self.match_hub_swarms_in_tracked_packs(&hub_id);
+        }
 
         // Compute what we have to seed/share in this hub.
         let announcements: Vec<Announcement> = self.swarm.registry.announcements_for_hub(&hub_id);
@@ -554,9 +572,10 @@ impl App {
 
     pub(crate) fn voip_download_dest(&self) -> PathBuf {
         if let Some((room_id, room_name)) = self.voip.saved_room_label() {
-            portable::room_downloads_dir(&room_name, &room_id)
+            portable::room_downloads_dir_in(&self.recv.inbox, &room_name, &room_id)
         } else {
-            portable::downloads_dir()
+            let _ = std::fs::create_dir_all(&self.recv.inbox);
+            self.recv.inbox.clone()
         }
     }
 
@@ -587,10 +606,245 @@ impl App {
                 mtime_nanos: swarm::mtime_nanos(&meta),
                 source: "room".into(),
                 room_id,
+                pack_key: None,
+                pack_rel: None,
                 paused: false,
                 added_at: swarm::now_secs(),
             });
         });
+    }
+
+    /// Marks a tracked pack (or all packs when `pack_key` is `None`) to be re-checked
+    /// for automatic hub seeding on the next tick.
+    pub(crate) fn invalidate_pack_seed_cache(&mut self, pack_key: Option<&str>) {
+        match pack_key {
+            Some(k) => self.swarm.indexed_hub_packs.retain(|(_, pk)| pk != k),
+            None => self.swarm.indexed_hub_packs.clear(),
+        }
+        self.swarm.on_demand_checked.clear();
+    }
+
+    /// Tier 1 auto-seeding: proactively hashes the largest non-ignored files of
+    /// each `auto_seed` tracked pack in the background when in a live hub so peers
+    /// immediately see us as a seed (including for located, moved, or unchanged pack files).
+    fn sync_tracked_pack_seeds(&mut self, hub_id: &str) {
+        const MAX_PROACTIVE_FILES_PER_PACK: usize = 32;
+        const MAX_WALK_FILES: usize = 25_000;
+
+        if !self.swarm.indexing_packs.is_empty() {
+            return;
+        }
+        let packs = pack::load_installed_packs(&portable::swarm_dir());
+        let next_pack = packs.into_iter().find(|p| {
+            p.auto_seed
+                && p.dir.is_dir()
+                && !self.swarm.indexed_hub_packs.contains(&(hub_id.to_string(), p.key.clone()))
+                && !self.swarm.indexing_packs.contains(&p.key)
+        });
+        let Some(p) = next_pack else { return };
+
+        self.swarm.indexing_packs.insert(p.key.clone());
+        let registry = self.swarm.registry.clone();
+        let hid = hub_id.to_string();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let spec = pack::read_version_file(&p.dir);
+            let mut candidates: Vec<(String, PathBuf, u64)> = Vec::new();
+            let mut stack: Vec<(PathBuf, String)> = vec![(p.dir.clone(), String::new())];
+
+            while let Some((dir, prefix)) = stack.pop() {
+                if candidates.len() >= MAX_WALK_FILES {
+                    break;
+                }
+                let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+                for entry in rd.flatten() {
+                    let Ok(ft) = entry.file_type() else { continue };
+                    if ft.is_symlink() {
+                        continue;
+                    }
+                    let part = entry.file_name().to_string_lossy().to_string();
+                    if part == ".swarm" {
+                        continue;
+                    }
+                    let rel = if prefix.is_empty() { part } else { format!("{prefix}/{part}") };
+                    if ft.is_dir() {
+                        stack.push((entry.path(), rel));
+                    } else if ft.is_file() {
+                        if let Some(ref sp) = spec {
+                            if sp.is_ignored(&rel) {
+                                continue;
+                            }
+                        }
+                        if let Ok(m) = entry.metadata() {
+                            candidates.push((rel, entry.path(), m.len()));
+                        }
+                    }
+                }
+            }
+
+            // Largest files first so big game archives (.pak/.jar/.bin) seed first
+            // without wasting the 64-announcement hub budget on tiny 1 KB text files.
+            candidates.sort_by(|a, b| b.2.cmp(&a.2));
+            candidates.truncate(MAX_PROACTIVE_FILES_PER_PACK);
+
+            let stop = AtomicBool::new(false);
+            let mut indexed = 0usize;
+            for (rel, path, size) in candidates {
+                let display_name = format!("{}/{rel}", p.root);
+                let Ok(meta) = std::fs::metadata(&path) else { continue };
+                if !meta.is_file() || meta.len() != size {
+                    continue;
+                }
+                let Ok(manifest) = swarm::get_or_build_manifest(&path, &display_name, &stop) else { continue };
+                swarm::save_manifest_disk(registry.index().swarm_dir(), &manifest);
+                registry.index().upsert(SeedRecord {
+                    swarm_id: manifest.swarm_id,
+                    hub_id: hid.clone(),
+                    name: display_name,
+                    size: meta.len(),
+                    chunk_size: manifest.chunk_size,
+                    path,
+                    mtime_nanos: swarm::mtime_nanos(&meta),
+                    source: "pack".into(),
+                    room_id: String::new(),
+                    pack_key: Some(p.key.clone()),
+                    pack_rel: Some(rel),
+                    paused: false,
+                    added_at: swarm::now_secs(),
+                });
+                indexed += 1;
+            }
+
+            let _ = proxy.send_event(UserEvent::PackSeedIndexed {
+                hub_id: hid,
+                pack_key: p.key,
+                count: indexed,
+            });
+        });
+    }
+
+    pub(crate) fn on_pack_seed_indexed(&mut self, hub_id: String, pack_key: String, _count: usize) -> bool {
+        self.swarm.indexing_packs.remove(&pack_key);
+        self.swarm.indexed_hub_packs.insert((hub_id, pack_key));
+        self.swarm_tick();
+        true
+    }
+
+    /// Tier 2 auto-seeding (on-demand hub-driven): whenever another hub member is
+    /// sharing/downloading a file whose relative path or filename + byte size matches
+    /// a file inside any of our `auto_seed` tracked packs, hash just that single file,
+    /// verify its exact `swarm_id`, and immediately start seeding it!
+    /// This lets even 50,000-file Unreal/game packs auto-seed without idle hashing.
+    fn match_hub_swarms_in_tracked_packs(&mut self, hub_id: &str) {
+        const MAX_ON_DEMAND_WORKERS: usize = 2;
+
+        if self.swarm.on_demand_matching.len() >= MAX_ON_DEMAND_WORKERS {
+            return;
+        }
+        let active_swarms = self.hub.active_swarms().to_vec();
+        if active_swarms.is_empty() {
+            return;
+        }
+        let packs: Vec<pack::InstalledPack> = pack::load_installed_packs(&portable::swarm_dir())
+            .into_iter()
+            .filter(|p| p.auto_seed && p.dir.is_dir())
+            .collect();
+        if packs.is_empty() {
+            return;
+        }
+
+        let my_code = self.swarm.host_code.clone();
+        for sw in active_swarms {
+            if self.swarm.on_demand_matching.len() >= MAX_ON_DEMAND_WORKERS {
+                break;
+            }
+            // Only care about swarms other peers are participating in that we aren't already seeding.
+            let has_other_peer = sw
+                .peers
+                .iter()
+                .any(|p| my_code.as_deref() != Some(p.code.as_str()));
+            if !has_other_peer {
+                continue;
+            }
+            let check_key = (hub_id.to_string(), sw.id.clone());
+            if self.swarm.on_demand_checked.contains(&check_key)
+                || self.swarm.on_demand_matching.contains(&sw.id)
+                || self.swarm.registry.index().has_valid_for_hub(hub_id, &sw.id)
+            {
+                continue;
+            }
+
+            // Quick candidate check (O(1) stat on relative path across tracked packs) before spawning a thread.
+            let rel_after_root = sw.name.split_once('/').map(|(_, r)| r);
+            let mut candidate: Option<(pack::InstalledPack, String, PathBuf)> = None;
+            if let Some(rel_str) = rel_after_root {
+                if let Some(safe_rel) = share::safe_relative(rel_str) {
+                    let norm_rel = pack::normalize_rel(rel_str);
+                    for p in &packs {
+                        let cand_path = p.dir.join(&safe_rel);
+                        if let Ok(m) = std::fs::metadata(&cand_path) {
+                            if m.is_file() && m.len() == sw.size {
+                                candidate = Some((p.clone(), norm_rel.clone(), cand_path));
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
+            self.swarm.on_demand_checked.insert(check_key);
+            let Some((matched_pack, pack_rel, cand_path)) = candidate else { continue };
+
+            self.swarm.on_demand_matching.insert(sw.id.clone());
+            let registry = self.swarm.registry.clone();
+            let hid = hub_id.to_string();
+            let proxy = self.proxy.clone();
+            let want_id = sw.id.clone();
+            let sw_name = sw.name.clone();
+            let sw_chunk = sw.chunk_size;
+            std::thread::spawn(move || {
+                let stop = AtomicBool::new(false);
+                let mut matched = false;
+                if let (Ok(meta), Ok(manifest)) = (
+                    std::fs::metadata(&cand_path),
+                    Manifest::from_file_with_chunk_size(&cand_path, &sw_name, Some(sw_chunk), &stop),
+                ) {
+                    if manifest.swarm_id == want_id {
+                        swarm::save_manifest_disk(registry.index().swarm_dir(), &manifest);
+                        registry.index().upsert(SeedRecord {
+                            swarm_id: manifest.swarm_id,
+                            hub_id: hid,
+                            name: sw_name,
+                            size: meta.len(),
+                            chunk_size: manifest.chunk_size,
+                            path: cand_path,
+                            mtime_nanos: swarm::mtime_nanos(&meta),
+                            source: "pack".into(),
+                            room_id: String::new(),
+                            pack_key: Some(matched_pack.key),
+                            pack_rel: Some(pack_rel),
+                            paused: false,
+                            added_at: swarm::now_secs(),
+                        });
+                        matched = true;
+                    }
+                }
+                let _ = proxy.send_event(UserEvent::PackOnDemandMatched {
+                    swarm_id: want_id,
+                    matched,
+                });
+            });
+        }
+    }
+
+    pub(crate) fn on_demand_swarm_matched(&mut self, swarm_id: String, matched: bool) -> bool {
+        self.swarm.on_demand_matching.remove(&swarm_id);
+        if matched {
+            self.swarm_tick();
+            true
+        } else {
+            false
+        }
     }
 
     /// Swarm origin context passed to `Voip::attach_with_swarm_ctx` so VOIP
@@ -632,7 +886,12 @@ impl App {
             }
         }
         let removed = swarm::clear_unfinished_parts(self.swarm.registry.index().swarm_dir(), &active);
-        let s = swarm::storage_stats(&portable::downloads_dir(), &portable::swarm_dir());
+        let s = swarm::storage_stats_for_inbox(
+            &share::saved_inbox(),
+            &portable::swarm_dir(),
+            share::is_custom_inbox(),
+            self.swarm.registry.index(),
+        );
         *self.swarm.storage_stats.lock().unwrap() = s;
         removed
     }

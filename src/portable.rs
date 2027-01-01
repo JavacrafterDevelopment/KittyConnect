@@ -97,9 +97,9 @@ pub fn swarm_dir() -> PathBuf {
     dir
 }
 
-/// Downloads folder for a saved VOIP room: `<data_dir>/downloads/rooms/<folder>`.
-pub fn room_downloads_dir(room_name: &str, room_id: &str) -> PathBuf {
-    let dir = downloads_dir().join("rooms").join(room_folder_name(room_name, room_id));
+/// Downloads folder for a saved VOIP room: `<base>/rooms/<folder>`.
+pub fn room_downloads_dir_in(base: &Path, room_name: &str, room_id: &str) -> PathBuf {
+    let dir = base.join("rooms").join(room_folder_name(room_name, room_id));
     let _ = std::fs::create_dir_all(&dir);
     dir
 }

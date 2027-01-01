@@ -125,6 +125,7 @@ impl App {
         dir: PathBuf,
         version: String,
         id: Option<String>,
+        name: Option<String>,
         ignore_raw: String,
     ) {
         let ver = version.trim().to_string();
@@ -132,15 +133,27 @@ impl App {
             self.set_status("Enter a version number (for example 1.0).", "bad");
             return;
         }
-        let id = id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+        let folder_name = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty());
+        let name = name
+            .and_then(|s| pack::clean_name(&s))
+            .or_else(|| folder_name.as_deref().and_then(pack::clean_name));
+        let id = id
+            .and_then(|s| pack::clean_id(&s))
+            .or_else(|| name.as_deref().and_then(pack::slugify_id))
+            .or_else(|| folder_name.as_deref().and_then(pack::slugify_id));
         let ignore: Vec<String> = ignore_raw
             .split([',', ';', '\n'])
             .map(|s| pack::normalize_rel(s.trim()))
             .filter(|s| !s.is_empty())
             .collect();
-        let spec = pack::VersionSpec { version: ver.clone(), id, ignore };
+        let spec = pack::VersionSpec { version: ver.clone(), id, name, ignore };
         match pack::write_version_file(&dir, &spec) {
             Ok(vpath) => {
+                // Also register this folder locally so updates and seeding know about it immediately.
+                let _ = pack::register_located_version_file(&portable::swarm_dir(), &vpath);
                 // If files from this folder are already in `share.lib`, add version.kittyconnect
                 // under the same root; otherwise scan the folder on a background thread.
                 let existing_root = {
@@ -183,7 +196,7 @@ impl App {
         }
     }
 
-    /// Updates `version.kittyconnect` inside an already-shared folder pack (preserving `id` and `ignore`).
+    /// Updates `version.kittyconnect` inside an already-shared folder pack (preserving `id`, `name`, and `ignore`).
     pub(crate) fn bump_shared_pack(&mut self, root: &str, new_version: String) {
         let ver = new_version.trim().to_string();
         if ver.is_empty() {
@@ -203,6 +216,7 @@ impl App {
         let mut spec = pack::read_version_file(&dir).unwrap_or(pack::VersionSpec {
             version: ver.clone(),
             id: p.summary.id,
+            name: p.summary.name,
             ignore: p.summary.ignore,
         });
         spec.version = ver.clone();

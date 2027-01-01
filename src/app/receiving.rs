@@ -253,6 +253,7 @@ impl App {
         if gen != self.recv.pack_gen || self.recv.st != St::Live {
             return false;
         }
+        let missing_dir = diff.as_ref().and_then(|d| d.missing_prev_dir.clone());
         let Some(p) = self.recv.packs.get_mut(&root) else { return false };
         p.checking = false;
         match manifest {
@@ -265,23 +266,340 @@ impl App {
                 p.error = e;
             }
         }
+        // If this pack was previously tracked at a folder that moved, silently run a
+        // fast zero-UAC Tier 1 local check once so nearby moves/renames recover automatically.
+        if let Some(prev) = missing_dir {
+            let key = prev.to_string_lossy().to_ascii_lowercase();
+            if self.auto_quick_scanned_missing.insert(key) && !self.pack_scanning {
+                self.start_pack_scan(false, false, Some(root));
+            }
+        }
         true
     }
 
     pub(crate) fn pick_pack_dir(&mut self, root: &str, window: &Window) {
-        if !self.recv.packs.contains_key(root) {
-            return;
-        }
+        let Some(summary) = self.recv.packs.get(root).map(|p| p.summary.clone()) else { return };
+        let title_name = summary.name.as_deref().unwrap_or(root);
         if let Some(dir) = rfd::FileDialog::new()
-            .set_title(format!("Choose local folder for {root}"))
+            .set_title(format!("Choose folder for {title_name}"))
             .set_parent(window)
             .pick_folder()
         {
             if let Some(p) = self.recv.packs.get_mut(root) {
-                p.custom_dir = Some(dir);
+                p.custom_dir = Some(dir.clone());
             }
+            // Persist this folder immediately so future updates & auto-seeding know where it lives.
+            let local_spec = pack::read_version_file(&dir);
+            let ver = local_spec
+                .as_ref()
+                .map(|s| s.version.clone())
+                .unwrap_or_else(|| "0".into());
+            let id = summary.id.clone().or_else(|| local_spec.as_ref().and_then(|s| s.id.clone()));
+            let name = summary.name.clone().or_else(|| local_spec.as_ref().and_then(|s| s.name.clone()));
+            let (saved, prev_dir) = pack::save_installed_pack(
+                &portable::swarm_dir(),
+                root,
+                id,
+                name,
+                dir.clone(),
+                ver,
+                Vec::new(),
+            );
+            if let Some(old_dir) = prev_dir {
+                self.swarm.registry.index().relocate_pack(&saved.key, &old_dir, &saved.dir);
+            }
+            self.invalidate_pack_seed_cache(Some(&saved.key));
+            self.swarm_tick();
             self.refresh_pack_diff(root);
+            self.set_status(format!("Saved folder for {title_name}: {}", dir.display()), "ok");
         }
+    }
+
+    /// Manual fallback: lets the user pick a `version.kittyconnect` file directly
+    /// so KittyConnect learns where that pack lives for updates and automatic hub seeding.
+    pub(crate) fn locate_pack_version_file(&mut self, for_root: Option<&str>, window: &Window) {
+        let title = match for_root {
+            Some(r) => format!("Locate version.kittyconnect for {r}"),
+            None => "Locate a version.kittyconnect file".to_string(),
+        };
+        let Some(file) = rfd::FileDialog::new()
+            .set_title(&title)
+            .add_filter("KittyConnect version file", &["kittyconnect"])
+            .set_parent(window)
+            .pick_file()
+        else {
+            return;
+        };
+
+        match pack::register_located_version_file(&portable::swarm_dir(), &file) {
+            Ok((saved, prev_dir)) => {
+                let mut relocated_seeds = 0usize;
+                if let Some(old_dir) = prev_dir {
+                    relocated_seeds = self
+                        .swarm
+                        .registry
+                        .index()
+                        .relocate_pack(&saved.key, &old_dir, &saved.dir);
+                }
+                self.invalidate_pack_seed_cache(Some(&saved.key));
+                self.swarm_tick();
+
+                // If we were locating for a specific incoming pack card (or any active card matches),
+                // bind/refresh its diff right away.
+                if let Some(root) = for_root {
+                    if let Some(p) = self.recv.packs.get_mut(root) {
+                        p.custom_dir = Some(saved.dir.clone());
+                    }
+                    self.refresh_pack_diff(root);
+                } else {
+                    let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+                    for r in roots {
+                        self.refresh_pack_diff(&r);
+                    }
+                }
+
+                let label = saved.display_name().to_string();
+                let suffix = if relocated_seeds > 0 {
+                    format!(" (rebound {relocated_seeds} seeded file{})", plural(relocated_seeds))
+                } else if self.hub.has_swarm() && swarm::swarm_enabled() && saved.auto_seed {
+                    " — auto-seeding to hub".to_string()
+                } else {
+                    String::new()
+                };
+                self.set_status(
+                    format!("Tracked {label} (v{}) at {}{suffix}.", saved.version, saved.dir.display()),
+                    "ok",
+                );
+            }
+            Err(e) => {
+                self.set_status(e, "bad");
+            }
+        }
+    }
+
+    /// Runs a background scan for `version.kittyconnect` files:
+    /// - `full = false`: fast zero-UAC Tier 1 local check (inbox, missing-pack siblings, common folders).
+    /// - `full = true`: full-PC scan (Windows NTFS MFT via hidden helper / macOS Spotlight / pruned walk).
+    pub(crate) fn start_pack_scan(&mut self, full: bool, allow_uac: bool, for_root: Option<String>) {
+        if self.pack_scanning {
+            return;
+        }
+        self.pack_scanning = true;
+        if full {
+            self.pack_scan_note = "Scanning drives for version.kittyconnect files…".into();
+            self.set_status("Scanning PC for version.kittyconnect files…", "busy");
+        }
+        let inbox = self.recv.inbox.clone();
+        let missing_dirs: Vec<PathBuf> = pack::load_installed_packs(&portable::swarm_dir())
+            .into_iter()
+            .filter(|p| !p.dir.is_dir())
+            .map(|p| p.dir)
+            .collect();
+        let proxy = self.proxy.clone();
+        std::thread::spawn(move || {
+            let stop = AtomicBool::new(false);
+            let output = if full {
+                pack_scan::full_pc_scan(allow_uac, &stop)
+            } else {
+                let paths = pack_scan::quick_local_scan(&inbox, &missing_dirs, &stop);
+                pack_scan::ScanOutput {
+                    paths,
+                    method: "quick".into(),
+                    fell_back_from_uac: false,
+                }
+            };
+            let _ = proxy.send_event(UserEvent::PackScanDone { output, full, for_root });
+        });
+    }
+
+    pub(crate) fn on_pack_scan_done(
+        &mut self,
+        output: pack_scan::ScanOutput,
+        full: bool,
+        for_root: Option<String>,
+    ) -> bool {
+        self.pack_scanning = false;
+        let merged = pack::register_scanned_version_files(&portable::swarm_dir(), &output.paths);
+
+        for (k, alts) in merged.alternates {
+            self.pack_alternates.insert(k, alts);
+        }
+
+        let mut any_changed = !merged.discovered.is_empty() || !merged.relocated.is_empty();
+        for (pack_rec, old_dir) in &merged.relocated {
+            self.swarm
+                .registry
+                .index()
+                .relocate_pack(&pack_rec.key, old_dir, &pack_rec.dir);
+            self.invalidate_pack_seed_cache(Some(&pack_rec.key));
+        }
+        for pack_rec in &merged.discovered {
+            self.invalidate_pack_seed_cache(Some(&pack_rec.key));
+        }
+        if any_changed {
+            self.swarm_tick();
+            // Clear custom_dir on matching incoming packs so compute_pack_diff binds to the newly found location.
+            if let Some(ref root) = for_root {
+                if let Some(p) = self.recv.packs.get_mut(root) {
+                    p.custom_dir = None;
+                }
+                self.refresh_pack_diff(root);
+            } else {
+                let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+                for r in roots {
+                    self.refresh_pack_diff(&r);
+                }
+            }
+        }
+
+        if full {
+            let method_label = match output.method.as_str() {
+                "ntfs" => "NTFS scan",
+                "spotlight" => "Spotlight",
+                _ if output.fell_back_from_uac => "folder scan (UAC skipped)",
+                _ => "folder scan",
+            };
+            let n_new = merged.discovered.len();
+            let n_reloc = merged.relocated.len();
+            let total = n_new + n_reloc + merged.confirmed;
+            let msg = if n_reloc > 0 && n_new > 0 {
+                format!("Found {total} pack{} via {method_label} ({n_new} new, {n_reloc} relocated).", plural(total))
+            } else if n_reloc > 0 {
+                format!("Relocated {n_reloc} moved pack{} via {method_label}.", plural(n_reloc))
+            } else if n_new > 0 {
+                format!("Found {n_new} new pack{} via {method_label}.", plural(n_new))
+            } else if merged.confirmed > 0 {
+                format!("Checked via {method_label}: all {} tracked pack{} up to date.", merged.confirmed, plural(merged.confirmed))
+            } else {
+                format!("No version.kittyconnect files found ({method_label}). Use Locate manually… if it's on another drive.")
+            };
+            self.pack_scan_note = msg.clone();
+            self.set_status(msg, if total > 0 { "ok" } else { "idle" });
+            any_changed = true;
+        } else if !merged.relocated.is_empty() {
+            let n = merged.relocated.len();
+            let msg = format!("Automatically found {n} moved pack{}.", plural(n));
+            self.pack_scan_note = msg.clone();
+            self.set_status(msg, "ok");
+        }
+
+        any_changed
+    }
+
+    pub(crate) fn toggle_tracked_pack_seed(&mut self, key: &str, auto_seed: bool) {
+        if let Some(p) = pack::set_pack_auto_seed(&portable::swarm_dir(), key, auto_seed) {
+            self.swarm.registry.index().set_pack_paused(&p.key, !auto_seed);
+            if auto_seed {
+                self.invalidate_pack_seed_cache(Some(&p.key));
+            }
+            self.swarm_tick();
+            let label = p.display_name().to_string();
+            self.set_status(
+                if auto_seed {
+                    format!("Auto-seeding enabled for {label}.")
+                } else {
+                    format!("Paused hub seeding for {label}.")
+                },
+                "ok",
+            );
+        }
+    }
+
+    pub(crate) fn forget_tracked_pack(&mut self, key: &str) {
+        if let Some(removed) = pack::remove_installed_pack(&portable::swarm_dir(), key) {
+            self.pack_alternates.remove(&removed.key);
+            self.swarm
+                .registry
+                .index()
+                .remove_pack(&removed.key, Some(&removed.dir));
+            self.invalidate_pack_seed_cache(Some(&removed.key));
+            self.swarm_tick();
+            let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+            for r in roots {
+                self.refresh_pack_diff(&r);
+            }
+            self.set_status(
+                format!("Stopped tracking {} (your files on disk were not touched).", removed.display_name()),
+                "idle",
+            );
+        }
+    }
+
+    pub(crate) fn open_tracked_pack(&self, key: &str) {
+        if let Some(p) = pack::load_installed_packs(&portable::swarm_dir())
+            .into_iter()
+            .find(|p| p.key == key)
+        {
+            if p.dir.is_dir() {
+                open_in_shell(&p.dir);
+            }
+        }
+    }
+
+    pub(crate) fn switch_tracked_pack_dir(&mut self, key: &str, new_dir: PathBuf) {
+        let Some(ver_file) = pack::find_version_file_in_dir(&new_dir) else {
+            self.set_status(format!("No {} found in {}.", pack::VERSION_FILE, new_dir.display()), "bad");
+            return;
+        };
+        if let Ok((saved, prev_dir)) = pack::register_located_version_file(&portable::swarm_dir(), &ver_file) {
+            if let Some(old_dir) = prev_dir {
+                self.swarm
+                    .registry
+                    .index()
+                    .relocate_pack(&saved.key, &old_dir, &saved.dir);
+                // Keep old_dir available as alternate if it still exists.
+                if old_dir.is_dir() {
+                    let entry = self.pack_alternates.entry(saved.key.clone()).or_default();
+                    entry.retain(|d| d != &saved.dir);
+                    if !entry.contains(&old_dir) {
+                        entry.push(old_dir);
+                    }
+                }
+            }
+            self.pack_alternates.remove(key);
+            self.invalidate_pack_seed_cache(Some(&saved.key));
+            self.swarm_tick();
+            let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+            for r in roots {
+                self.refresh_pack_diff(&r);
+            }
+            self.set_status(
+                format!("Switched {} to {}.", saved.display_name(), saved.dir.display()),
+                "ok",
+            );
+        }
+    }
+
+    /// Lets the user pick a custom default Downloads folder (persisted in settings.json).
+    pub(crate) fn pick_inbox_dir(&mut self, window: &Window) -> bool {
+        let Some(dir) = rfd::FileDialog::new()
+            .set_title("Choose Downloads folder")
+            .set_directory(&self.recv.inbox)
+            .set_parent(window)
+            .pick_folder()
+        else {
+            return false;
+        };
+        self.recv.inbox = share::set_inbox(Some(dir));
+        self.swarm.spawn_storage_scan();
+        let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+        for r in roots {
+            self.refresh_pack_diff(&r);
+        }
+        self.set_status(format!("Downloads folder set to {}.", self.recv.inbox.display()), "ok");
+        true
+    }
+
+    /// Resets the Downloads folder back to KittyConnect's portable default `<data_dir>/downloads`.
+    pub(crate) fn reset_inbox_dir(&mut self) -> bool {
+        self.recv.inbox = share::set_inbox(None);
+        self.swarm.spawn_storage_scan();
+        let roots: Vec<String> = self.recv.packs.keys().cloned().collect();
+        for r in roots {
+            self.refresh_pack_diff(&r);
+        }
+        self.set_status(format!("Downloads folder reset to {}.", self.recv.inbox.display()), "ok");
+        true
     }
 
     pub(crate) fn open_pack_dir(&self, root: &str) {
@@ -375,6 +693,7 @@ impl App {
         let target_dir = diff.target_dir.clone();
         let version = diff.remote_version.clone();
         let id_opt = diff.id.clone();
+        let name_opt = diff.name.clone();
         let version_file_id = diff.version_file_id;
         let removed_rels = diff.removed_rels.clone();
         let all_remote_rels = diff.all_remote_rels.clone();
@@ -402,14 +721,20 @@ impl App {
             if delete_removed && !removed_rels.is_empty() {
                 removed_n = pack::remove_pack_files(&target_dir, &removed_rels);
             }
-            pack::save_installed_pack(
+            let (saved, prev_dir) = pack::save_installed_pack(
                 &portable::swarm_dir(),
                 root,
                 id_opt,
+                name_opt,
                 target_dir,
                 version.clone(),
                 all_remote_rels,
             );
+            if let Some(old_dir) = prev_dir {
+                self.swarm.registry.index().relocate_pack(&saved.key, &old_dir, &saved.dir);
+            }
+            self.invalidate_pack_seed_cache(Some(&saved.key));
+            self.swarm_tick();
             let msg = if removed_n > 0 {
                 format!("{root} is up to date (v{version}) — removed {removed_n} old file{}.", plural(removed_n))
             } else {
@@ -438,6 +763,7 @@ impl App {
                 root: root.to_string(),
                 version: version.clone(),
                 id: id_opt,
+                name: name_opt,
                 target_dir,
                 version_file_id,
                 remaining_ids,
@@ -487,14 +813,21 @@ impl App {
                     } else {
                         0
                     };
-                    pack::save_installed_pack(
+                    let (saved, prev_dir) = pack::save_installed_pack(
                         &portable::swarm_dir(),
                         &sync.root,
                         sync.id,
+                        sync.name,
                         sync.target_dir,
                         sync.version.clone(),
                         sync.all_remote_rels,
                     );
+                    if let Some(old_dir) = prev_dir {
+                        self.swarm.registry.index().relocate_pack(&saved.key, &old_dir, &saved.dir);
+                    }
+                    // Ensure unchanged (skipped) files in this pack are also indexed for hub seeding!
+                    self.invalidate_pack_seed_cache(Some(&saved.key));
+                    self.swarm_tick();
                     if removed_n > 0 {
                         self.set_status(
                             format!("Updated {} to v{} (removed {removed_n} old file{}).", sync.root, sync.version, plural(removed_n)),

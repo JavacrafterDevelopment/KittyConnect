@@ -274,9 +274,10 @@
                   <pre class="pack-code">1.0</pre>
                 </div>
                 <div>
-                  <span class="field-label">With optional pack ID &amp; ignored paths</span>
+                  <span class="field-label">With pack ID, name &amp; ignored paths</span>
                   <pre class="pack-code">version=1.0
-id=my-modpack
+id=game12
+name=Game 12
 ignore=saves/**, options.txt</pre>
                 </div>
               </div>
@@ -284,6 +285,8 @@ ignore=saves/**, options.txt</pre>
                 <span class="field-label">Quick create <code>version.kittyconnect</code> in a folder</span>
                 <div class="pack-maker-row">
                   <input id="pack-make-ver" class="input mono" value="1.0" maxlength="64" placeholder="Version (e.g. 1.0)" aria-label="Version number">
+                  <input id="pack-make-name" class="input" maxlength="96" placeholder="Pack name (auto from folder)" aria-label="Pack name">
+                  <input id="pack-make-id" class="input mono" maxlength="80" placeholder="Pack ID (e.g. game12)" aria-label="Pack ID">
                   <input id="pack-make-ignore" class="input mono" maxlength="240" placeholder="Optional ignore (e.g. saves/**, options.txt)" aria-label="Ignored paths">
                   <button type="button" class="btn small primary" id="pack-make-btn">Choose folder &amp; save</button>
                 </div>
@@ -381,6 +384,8 @@ ignore=saves/**, options.txt</pre>
                 <span class="field-label">Saved in</span>
                 <a class="link path" id="recv-inbox" title="Open this folder"></a>
                 <span class="grow"></span>
+                <button class="btn small ghost" id="recv-pick-inbox" title="Choose where downloads are saved">Change…</button>
+                <button class="btn small ghost hide" id="recv-reset-inbox" title="Reset to default KittyConnect downloads folder">Reset</button>
                 <button class="btn small ghost" id="recv-open">Open</button>
               </div>
 
@@ -399,6 +404,17 @@ ignore=saves/**, options.txt</pre>
                   <button class="btn small ghost" id="recv-saved-clear">Clear</button>
                 </div>
                 <div class="filelist saved-list on" id="recv-saved"></div>
+              </div>
+              <div class="saved-strip" id="tracked-packs-wrap">
+                <div class="saved-head">
+                  <span class="field-label">Tracked packs</span>
+                  <span class="meta" id="tracked-packs-meta"></span>
+                  <span class="grow"></span>
+                  <button class="btn small primary" id="packs-scan-pc" title="Fast NTFS / Spotlight scan for version.kittyconnect files on your PC (does not save an NTFS table)">Scan PC</button>
+                  <button class="btn small ghost" id="packs-locate-manual" title="Pick a version.kittyconnect file manually">Locate manually…</button>
+                </div>
+                <div class="tracked-packs-note hide" id="tracked-packs-note"></div>
+                <div class="pack-list" id="tracked-packs"></div>
               </div>
               <div class="saved-strip hide" id="swarm-seeds-wrap">
                 <div class="saved-head">
@@ -1350,6 +1366,8 @@ ignore=saves/**, options.txt</pre>
                         <span class="set-desc mono" id="dl-inbox"></span>
                       </span>
                       <span class="rc-keys-set">
+                        <button class="btn small ghost" id="dl-pick-inbox">Change…</button>
+                        <button class="btn small ghost hide" id="dl-reset-inbox">Reset</button>
                         <button class="btn small ghost" id="dl-open">Open</button>
                       </span>
                     </div>

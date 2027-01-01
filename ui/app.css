@@ -3378,7 +3378,9 @@ select.input { padding: 7px 9px; }
   flex-wrap: wrap;
   align-items: center;
 }
-.pack-maker-row #pack-make-ver { width: 115px; flex: 0 0 auto; }
+.pack-maker-row #pack-make-ver { width: 100px; flex: 0 0 auto; }
+.pack-maker-row #pack-make-name { flex: 1 1 150px; min-width: 130px; }
+.pack-maker-row #pack-make-id { width: 140px; flex: 0 1 150px; min-width: 120px; }
 .pack-maker-row #pack-make-ignore { flex: 1 1 200px; min-width: 160px; }
 
 .pack-list { display: flex; flex-direction: column; gap: 8px; }
@@ -3413,14 +3415,31 @@ select.input { padding: 7px 9px; }
   font-size: 11.5px;
   color: var(--ink-faint);
   min-width: 0;
+  flex-wrap: wrap;
 }
 .pack-dir-path {
   font-family: var(--mono);
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  flex: 1 1 auto;
+  flex: 1 1 180px;
   min-width: 0;
+}
+.pack-missing-banner {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--warn-wash);
+  border: 1px solid var(--warn);
+  font-size: 11.5px;
+  color: var(--ink);
+}
+.pack-missing-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
 }
 .pack-meta {
   font-size: 12px;
@@ -3445,6 +3464,31 @@ select.input { padding: 7px 9px; }
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
+}
+.tracked-packs-note {
+  font-size: 11.5px;
+  color: var(--ink-soft);
+  margin: 2px 0 6px;
+}
+.tracked-pack-card {
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--paper);
+  border: 1px solid var(--rule-strong);
+  border-left: 3px solid var(--ok);
+}
+.tracked-pack-card.missing { border-left-color: var(--warn); }
+.tracked-pack-card.paused { border-left-color: var(--ink-faint); }
+.tracked-pack-alts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  font-size: 11px;
+  color: var(--ink-faint);
 }
 .tag-sm.info { background: var(--blue-wash); color: var(--blue-deep); }
 .tag-sm.ok { background: var(--ok-wash); color: var(--ok); }

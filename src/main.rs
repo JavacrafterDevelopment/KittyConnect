@@ -27,6 +27,7 @@ mod mount;
 mod notify;
 mod overlay;
 mod pack;
+mod pack_scan;
 mod peers;
 mod portable;
 mod prefs;
@@ -168,6 +169,23 @@ pub enum UserEvent {
         root: String,
         delete_removed: bool,
         result: Result<usize, String>,
+    },
+    /// Background auto-discovery scan (NTFS MFT / Spotlight / quick / walk) finished.
+    PackScanDone {
+        output: pack_scan::ScanOutput,
+        full: bool,
+        for_root: Option<String>,
+    },
+    /// Proactive background indexing of a tracked pack for hub seeding finished.
+    PackSeedIndexed {
+        hub_id: String,
+        pack_key: String,
+        count: usize,
+    },
+    /// On-demand hub swarm file matching against tracked packs finished.
+    PackOnDemandMatched {
+        swarm_id: String,
+        matched: bool,
     },
     /// Live progress of a VOIP room attachment downloading through the hub swarm.
     VoipSwarmProgress { aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize },
@@ -348,6 +366,7 @@ struct ActivePackSync {
     root: String,
     version: String,
     id: Option<String>,
+    name: Option<String>,
     target_dir: PathBuf,
     version_file_id: Option<u64>,
     remaining_ids: HashSet<u64>,
@@ -721,6 +740,13 @@ struct App {
     next_xfer: u64,
     /// Hub-scoped torrent/swarm download & persistent seeding runtime.
     swarm: app::swarm_mgr::SwarmMgr,
+    /// True while a background `version.kittyconnect` discovery scan is running.
+    pack_scanning: bool,
+    pack_scan_note: String,
+    /// Duplicate copies of a tracked pack found on disk during scans (`pack_key -> dirs`).
+    pack_alternates: HashMap<String, Vec<PathBuf>>,
+    /// Missing tracked pack dirs we already silently quick-scanned once this session.
+    auto_quick_scanned_missing: HashSet<String>,
 }
 
 fn main() {
@@ -728,6 +754,21 @@ fn main() {
     // WebDAV file size limit, then exit. Nothing else.
     if std::env::args().any(|a| a == "--kc-webdav-big-files") {
         std::process::exit(mount::raise_limit_elevated());
+    }
+    // Run as short-lived administrator helper for fast NTFS MFT `version.kittyconnect`
+    // discovery: scans NTFS drives without saving any NTFS table, writes ONLY the
+    // discovered `version.kittyconnect` paths to the output JSON file, and exits.
+    {
+        let mut args = std::env::args_os();
+        while let Some(arg) = args.next() {
+            if arg == pack_scan::SCAN_CLI_FLAG {
+                let code = match args.next() {
+                    Some(out) => pack_scan::run_elevated_cli(std::path::Path::new(&out)),
+                    None => 2,
+                };
+                std::process::exit(code);
+            }
+        }
     }
     // A fixed-version WebView2 runtime in a `WebView2` folder beside the exe is
     // used in preference to the system one, for machines without Edge.
@@ -852,6 +893,14 @@ fn main() {
     let name = saved_name();
     if !name.is_empty() {
         app.set_name(&name);
+    }
+    // If any previously tracked pack moved while the app was closed, silently run a
+    // fast zero-UAC Tier 1 local check in the background to relocate it automatically.
+    if pack::load_installed_packs(&portable::swarm_dir())
+        .iter()
+        .any(|p| !p.dir.is_dir())
+    {
+        app.start_pack_scan(false, false, None);
     }
 
     event_loop.run(move |event, target, flow| {
@@ -1078,6 +1127,15 @@ fn main() {
             }
             Event::UserEvent(UserEvent::PackLocalUnpackDone { gen, root, delete_removed, result }) => {
                 app.on_pack_local_unpack_done(gen, root, delete_removed, result)
+            }
+            Event::UserEvent(UserEvent::PackScanDone { output, full, for_root }) => {
+                app.on_pack_scan_done(output, full, for_root)
+            }
+            Event::UserEvent(UserEvent::PackSeedIndexed { hub_id, pack_key, count }) => {
+                app.on_pack_seed_indexed(hub_id, pack_key, count)
+            }
+            Event::UserEvent(UserEvent::PackOnDemandMatched { swarm_id, matched }) => {
+                app.on_demand_swarm_matched(swarm_id, matched)
             }
             Event::UserEvent(UserEvent::VoipSwarmProgress { aid, gen, got, size, peers, direct_peers }) => {
                 if gen == app.voip.generation() {
@@ -1642,6 +1700,10 @@ impl App {
             webdav_limit: None,
             next_xfer: 1,
             swarm: app::swarm_mgr::SwarmMgr::default(),
+            pack_scanning: false,
+            pack_scan_note: String::new(),
+            pack_alternates: HashMap::new(),
+            auto_quick_scanned_missing: HashSet::new(),
         }
     }
 
@@ -1826,8 +1888,9 @@ impl App {
                 {
                     let version = s("version");
                     let id = Some(s("id")).filter(|x| !x.is_empty());
+                    let name = Some(s("name")).filter(|x| !x.is_empty());
                     let ignore = s("ignore");
-                    self.create_version_file_in_dir(dir, version, id, ignore);
+                    self.create_version_file_in_dir(dir, version, id, name, ignore);
                 }
             }
             "share.bumpPack" => {
@@ -1868,15 +1931,63 @@ impl App {
                 let root = s("root");
                 self.pick_pack_dir(&root, window);
             }
+            "recv.locatePackVersion" => {
+                let root = s("root");
+                let root_opt = (!root.is_empty()).then_some(root.as_str());
+                self.locate_pack_version_file(root_opt, window);
+            }
+            "recv.autoFindPack" => {
+                let root = s("root");
+                let root_opt = (!root.is_empty()).then_some(root);
+                self.start_pack_scan(true, true, root_opt);
+            }
             "recv.openPackDir" => {
                 let root = s("root");
                 self.open_pack_dir(&root);
+            }
+            "packs.scanPc" => {
+                self.start_pack_scan(true, true, None);
+            }
+            "packs.locateVersionFile" => {
+                self.locate_pack_version_file(None, window);
+            }
+            "packs.toggleSeed" => {
+                let key = s("key");
+                let auto_seed = msg["autoSeed"].as_bool().unwrap_or(true);
+                self.toggle_tracked_pack_seed(&key, auto_seed);
+            }
+            "packs.forget" => {
+                let key = s("key");
+                self.forget_tracked_pack(&key);
+            }
+            "packs.open" => {
+                let key = s("key");
+                self.open_tracked_pack(&key);
+            }
+            "packs.switchDir" => {
+                let key = s("key");
+                let dir = s("dir");
+                if !dir.is_empty() {
+                    self.switch_tracked_pack_dir(&key, PathBuf::from(dir));
+                }
             }
             "downloads.config" => {
                 share::set_download_prefs(&msg["config"]);
                 self.swarm_tick();
                 let stats = self.swarm.cached_storage_stats();
                 send(webview, share::download_prefs_json_with_stats(&stats));
+            }
+            "downloads.pickInbox" => {
+                if self.pick_inbox_dir(window) {
+                    let stats = self.swarm.cached_storage_stats();
+                    send(webview, share::download_prefs_json_with_stats(&stats));
+                }
+            }
+            "downloads.resetInbox" => {
+                if self.reset_inbox_dir() {
+                    let stats = self.swarm.cached_storage_stats();
+                    send(webview, share::download_prefs_json_with_stats(&stats));
+                }
             }
             "downloads.clearParts" => {
                 let n = self.clear_unfinished_downloads();
@@ -2428,6 +2539,7 @@ impl App {
                     "version": p.summary.version,
                     "nextVersion": next_ver,
                     "id": p.summary.id,
+                    "name": p.summary.name,
                     "ignore": p.summary.ignore,
                     "fileCount": p.summary.file_count,
                     "totalSize": p.summary.total_size,
@@ -2441,11 +2553,45 @@ impl App {
             _ => None,
         };
         let hub_id = self.hub.has_swarm().then(|| self.hub.hub_id().to_string()).unwrap_or_default();
+        let hub_swarm_active = !hub_id.is_empty() && swarm::swarm_enabled() && swarm::seed_after();
         let hub_seeds: HashMap<String, bool> = if !hub_id.is_empty() {
             self.swarm.registry.index().for_hub_cached(&hub_id).into_iter().map(|r| (r.swarm_id, r.paused)).collect()
         } else {
             HashMap::new()
         };
+        let tracked_packs: Vec<Value> = pack::load_installed_packs(&portable::swarm_dir())
+            .into_iter()
+            .map(|p| {
+                let (exists, live_spec) = pack::pack_dir_status(&p);
+                let live_ver = live_spec.as_ref().map(|s| s.version.clone()).unwrap_or_else(|| p.version.clone());
+                let seeded_files = if !hub_id.is_empty() && exists {
+                    self.swarm.registry.index().count_valid_for_pack(&hub_id, &p.key, &p.dir)
+                } else {
+                    0
+                };
+                let indexing = self.swarm.indexing_packs.contains(&p.key);
+                let alts: Vec<String> = self
+                    .pack_alternates
+                    .get(&p.key)
+                    .map(|v| v.iter().filter(|d| d.is_dir()).map(|d| d.display().to_string()).collect())
+                    .unwrap_or_default();
+                json!({
+                    "key": p.key,
+                    "root": p.root,
+                    "id": p.id,
+                    "name": p.name,
+                    "displayName": p.display_name(),
+                    "dir": p.dir.display().to_string(),
+                    "version": live_ver,
+                    "exists": exists,
+                    "autoSeed": p.auto_seed,
+                    "indexing": indexing,
+                    "seededFiles": seeded_files,
+                    "seedingActive": hub_swarm_active && exists && p.auto_seed,
+                    "alternates": alts,
+                })
+            })
+            .collect();
         let mut file_pack_statuses: HashMap<u64, &'static str> = HashMap::new();
         let recv_packs: Vec<Value> = self
             .recv
@@ -2481,6 +2627,7 @@ impl App {
                         "localVersion": d.local_version,
                         "remoteVersion": d.remote_version,
                         "targetDir": d.target_dir.display().to_string(),
+                        "missingPrevDir": d.missing_prev_dir.as_ref().map(|p| p.display().to_string()),
                         "localZip": d.local_zip.as_ref().and_then(|z| z.file_name()).map(|n| n.to_string_lossy().to_string()),
                         "localZipUnpackCount": d.local_zip_extract.len(),
                         "changedCount": changed_count,
@@ -2498,6 +2645,7 @@ impl App {
                     "root": p.summary.root,
                     "version": p.summary.version,
                     "id": p.summary.id,
+                    "name": p.summary.name,
                     "ignore": p.summary.ignore,
                     "fileCount": p.summary.file_count,
                     "totalSize": p.summary.total_size,
@@ -2670,10 +2818,14 @@ impl App {
                 "packs": recv_packs,
                 "saved": recv_saved,
                 "inbox": self.recv.inbox.display().to_string(),
+                "inboxCustom": share::is_custom_inbox(),
                 "link": self.recv.link.json(),
                 "hostName": self.recv.host_name,
                 "log": self.recv.log.json(),
             },
+            "trackedPacks": tracked_packs,
+            "packScanning": self.pack_scanning,
+            "packScanNote": self.pack_scan_note,
             "swarm": self.swarm_json(),
             "voip": self.voip.json(),
             "swap": self.swap_json(),

@@ -434,11 +434,17 @@ pub struct SeedRecord {
     pub chunk_size: u64,
     pub path: PathBuf,
     pub mtime_nanos: u128,
-    /// `"share"` or `"room"`
+    /// `"share"`, `"room"`, or `"pack"`
     #[serde(default)]
     pub source: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub room_id: String,
+    /// Canonical key of the tracked `version.kittyconnect` pack owning this file (if any).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_key: Option<String>,
+    /// Slash-separated relative path inside the pack root (used to rebind seamlessly when moved).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pack_rel: Option<String>,
     #[serde(default)]
     pub paused: bool,
     #[serde(default)]
@@ -478,7 +484,13 @@ impl SwarmIndex {
             .map(|f| f.records)
             .unwrap_or_default();
         let before = records.len();
-        records.retain(|r| is_swarm_id(&r.swarm_id) && !r.hub_id.is_empty() && r.file_valid());
+        // Keep pack-owned records even if temporarily moved so relocating the pack restores seeding
+        // immediately without re-hashing; prune standalone deleted files as before.
+        records.retain(|r| {
+            is_swarm_id(&r.swarm_id)
+                && !r.hub_id.is_empty()
+                && (r.file_valid() || r.pack_key.is_some())
+        });
         let idx = Arc::new(SwarmIndex { swarm_dir, records: Mutex::new(records), save_lock: Mutex::new(()) });
         if idx.records.lock().unwrap().len() != before {
             idx.save();
@@ -504,7 +516,7 @@ impl SwarmIndex {
             let mut list = self.records.lock().unwrap();
             list.retain(|r| !(r.hub_id == rec.hub_id && r.swarm_id == rec.swarm_id));
             list.insert(0, rec);
-            list.truncate(200);
+            list.truncate(1000);
         }
         self.save();
     }
@@ -553,11 +565,115 @@ impl SwarmIndex {
         changed
     }
 
+    /// Rewrites paths for all `SeedRecord`s belonging to a moved pack (`old_dir` -> `new_dir`)
+    /// so seeding resumes immediately at the new location without re-hashing.
+    pub fn relocate_pack(&self, pack_key: &str, old_dir: &Path, new_dir: &Path) -> usize {
+        let mut moved = 0usize;
+        {
+            let mut list = self.records.lock().unwrap();
+            for r in list.iter_mut() {
+                let rel_path: Option<PathBuf> = if r.pack_key.as_deref() == Some(pack_key) {
+                    r.pack_rel
+                        .as_deref()
+                        .and_then(crate::share::safe_relative)
+                        .or_else(|| r.path.strip_prefix(old_dir).ok().map(Path::to_path_buf))
+                } else {
+                    r.path.strip_prefix(old_dir).ok().map(Path::to_path_buf)
+                };
+                if let Some(rel) = rel_path {
+                    let candidate = new_dir.join(&rel);
+                    if let Ok(meta) = std::fs::metadata(&candidate) {
+                        if meta.is_file() && meta.len() == r.size {
+                            r.path = candidate;
+                            r.mtime_nanos = mtime_nanos(&meta);
+                            if r.pack_key.is_none() {
+                                r.pack_key = Some(pack_key.to_string());
+                            }
+                            if r.pack_rel.is_none() {
+                                r.pack_rel = Some(crate::pack::normalize_rel(&rel.to_string_lossy()));
+                            }
+                            moved += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if moved > 0 {
+            self.save();
+        }
+        moved
+    }
+
+    /// Pauses or resumes all seed records owned by `pack_key`.
+    pub fn set_pack_paused(&self, pack_key: &str, paused: bool) -> bool {
+        let changed = {
+            let mut list = self.records.lock().unwrap();
+            let mut c = false;
+            for r in list.iter_mut() {
+                if r.pack_key.as_deref() == Some(pack_key) && r.paused != paused {
+                    r.paused = paused;
+                    c = true;
+                }
+            }
+            c
+        };
+        if changed {
+            self.save();
+        }
+        changed
+    }
+
+    /// Removes all seed records owned by `pack_key` (or living inside `pack_dir`).
+    pub fn remove_pack(&self, pack_key: &str, pack_dir: Option<&Path>) -> usize {
+        let removed = {
+            let mut list = self.records.lock().unwrap();
+            let before = list.len();
+            list.retain(|r| {
+                if r.pack_key.as_deref() == Some(pack_key) {
+                    return false;
+                }
+                if let Some(d) = pack_dir {
+                    if r.path.starts_with(d) {
+                        return false;
+                    }
+                }
+                true
+            });
+            before - list.len()
+        };
+        if removed > 0 {
+            self.save();
+        }
+        removed
+    }
+
+    pub fn has_valid_for_hub(&self, hub_id: &str, swarm_id: &str) -> bool {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|r| r.hub_id == hub_id && r.swarm_id == swarm_id && r.file_valid())
+    }
+
+    pub fn count_valid_for_pack(&self, hub_id: &str, pack_key: &str, pack_dir: &Path) -> usize {
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| {
+                r.hub_id == hub_id
+                    && !r.paused
+                    && (r.pack_key.as_deref() == Some(pack_key) || r.path.starts_with(pack_dir))
+                    && r.path.is_file()
+            })
+            .count()
+    }
+
     pub fn prune_invalid(&self) -> bool {
         let changed = {
             let mut list = self.records.lock().unwrap();
             let before = list.len();
-            list.retain(|r| r.file_valid());
+            list.retain(|r| r.file_valid() || r.pack_key.is_some());
             list.len() != before
         };
         if changed {
@@ -569,9 +685,13 @@ impl SwarmIndex {
     pub fn for_hub(&self, hub_id: &str) -> Vec<SeedRecord> {
         let mut list = self.records.lock().unwrap();
         let before = list.len();
-        list.retain(|r| r.file_valid());
+        list.retain(|r| r.file_valid() || r.pack_key.is_some());
         let pruned = list.len() != before;
-        let out: Vec<SeedRecord> = list.iter().filter(|r| r.hub_id == hub_id).cloned().collect();
+        let out: Vec<SeedRecord> = list
+            .iter()
+            .filter(|r| r.hub_id == hub_id && r.file_valid())
+            .cloned()
+            .collect();
         drop(list);
         if pruned {
             self.save();
@@ -582,11 +702,32 @@ impl SwarmIndex {
     /// Fast in-memory snapshot of records for `hub_id` (no disk `stat()` calls;
     /// used when rendering UI snapshots while periodic ticks run `for_hub`).
     pub fn for_hub_cached(&self, hub_id: &str) -> Vec<SeedRecord> {
-        self.records.lock().unwrap().iter().filter(|r| r.hub_id == hub_id).cloned().collect()
+        self.records
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.hub_id == hub_id && (r.pack_key.is_none() || r.path.is_file()))
+            .cloned()
+            .collect()
     }
 
     pub fn find_valid_file(&self, swarm_id: &str) -> Option<SeedRecord> {
         self.records.lock().unwrap().iter().find(|r| r.swarm_id == swarm_id && r.file_valid()).cloned()
+    }
+
+    pub fn tracked_files_usage(&self) -> (u64, usize) {
+        let recs = self.records.lock().unwrap().clone();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut bytes = 0u64;
+        let mut count = 0usize;
+        for r in recs {
+            let key = r.path.to_string_lossy().to_ascii_lowercase();
+            if seen.insert(key) && r.file_valid() {
+                bytes = bytes.saturating_add(r.size);
+                count += 1;
+            }
+        }
+        (bytes, count)
     }
 
     pub fn swarm_dir(&self) -> &Path {
@@ -628,8 +769,7 @@ fn dir_usage(dir: &Path, skip_name: Option<&str>) -> (u64, usize) {
     (bytes, count)
 }
 
-pub fn storage_stats(downloads_dir: &Path, swarm_dir: &Path) -> StorageStats {
-    let (downloads_bytes, downloads_files) = dir_usage(downloads_dir, Some(".swarm"));
+fn partial_usage(swarm_dir: &Path) -> (u64, usize) {
     let parts_dir = swarm_dir.join("parts");
     let mut partial_bytes = 0u64;
     let mut partial_files = 0usize;
@@ -644,6 +784,30 @@ pub fn storage_stats(downloads_dir: &Path, swarm_dir: &Path) -> StorageStats {
             }
         }
     }
+    (partial_bytes, partial_files)
+}
+
+pub fn storage_stats(downloads_dir: &Path, swarm_dir: &Path) -> StorageStats {
+    let (downloads_bytes, downloads_files) = dir_usage(downloads_dir, Some(".swarm"));
+    let (partial_bytes, partial_files) = partial_usage(swarm_dir);
+    StorageStats { downloads_bytes, downloads_files, partial_bytes, partial_files }
+}
+
+/// Safe storage scan: walks `<data_dir>/downloads` when using the default folder,
+/// or sums KittyConnect's tracked seed files when the user pointed Downloads at a
+/// custom directory (so choosing e.g. `D:\Games` doesn't recursively walk the drive).
+pub fn storage_stats_for_inbox(
+    downloads_dir: &Path,
+    swarm_dir: &Path,
+    is_custom_inbox: bool,
+    index: &SwarmIndex,
+) -> StorageStats {
+    let (downloads_bytes, downloads_files) = if is_custom_inbox {
+        index.tracked_files_usage()
+    } else {
+        dir_usage(downloads_dir, Some(".swarm"))
+    };
+    let (partial_bytes, partial_files) = partial_usage(swarm_dir);
     StorageStats { downloads_bytes, downloads_files, partial_bytes, partial_files }
 }
 
@@ -1896,6 +2060,8 @@ pub fn download_swarm_with_overwrite(
                     mtime_nanos: mtime_nanos(&meta),
                     source: source_kind.to_string(),
                     room_id: room_id.to_string(),
+                    pack_key: None,
+                    pack_rel: None,
                     paused: false,
                     added_at: now_secs(),
                 });
@@ -1983,6 +2149,8 @@ pub fn download_swarm_with_overwrite(
                 mtime_nanos: mtime_nanos(&meta),
                 source: source_kind.to_string(),
                 room_id: room_id.to_string(),
+                pack_key: None,
+                pack_rel: None,
                 paused: false,
                 added_at: now_secs(),
             });
@@ -2162,6 +2330,8 @@ pub fn download_swarm_with_overwrite(
                 mtime_nanos: mtime_nanos(&meta),
                 source: source_kind.to_string(),
                 room_id: room_id.to_string(),
+                pack_key: None,
+                pack_rel: None,
                 paused: false,
                 added_at: now_secs(),
             });
@@ -2796,6 +2966,8 @@ mod tests {
             mtime_nanos: mtime_nanos(&meta),
             source: "share".into(),
             room_id: String::new(),
+            pack_key: None,
+            pack_rel: None,
             paused: false,
             added_at: now_secs(),
         });
@@ -2807,6 +2979,55 @@ mod tests {
         // User deletes the file from downloads -> silently pruned on next read.
         std::fs::remove_file(&f1).unwrap();
         assert!(idx2.for_hub("0123456789abcdef0123456789abcdef").is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pack_seed_records_survive_move_and_relocate() {
+        let dir = temp_dir("relocate_seed");
+        let swarm_dir = dir.join(".swarm");
+        let old_pack = dir.join("old/Game12");
+        let new_pack = dir.join("moved/TotallyDifferent");
+        std::fs::create_dir_all(&old_pack).unwrap();
+        let f_old = old_pack.join("content.pak");
+        std::fs::write(&f_old, b"some-game-pack-data").unwrap();
+        let stop = AtomicBool::new(false);
+        let m = Manifest::from_file(&f_old, "Game12/content.pak", &stop).unwrap();
+        let meta = std::fs::metadata(&f_old).unwrap();
+        let hub_id = "0123456789abcdef0123456789abcdef";
+
+        let idx = SwarmIndex::load(swarm_dir.clone());
+        idx.upsert(SeedRecord {
+            swarm_id: m.swarm_id.clone(),
+            hub_id: hub_id.into(),
+            name: "Game12/content.pak".into(),
+            size: m.size,
+            chunk_size: m.chunk_size,
+            path: f_old.clone(),
+            mtime_nanos: mtime_nanos(&meta),
+            source: "pack".into(),
+            room_id: String::new(),
+            pack_key: Some("id:game12".into()),
+            pack_rel: Some("content.pak".into()),
+            paused: false,
+            added_at: now_secs(),
+        });
+
+        // User moves the pack folder while app is closed.
+        std::fs::create_dir_all(new_pack.parent().unwrap()).unwrap();
+        std::fs::rename(&old_pack, &new_pack).unwrap();
+
+        // Reloading omits the moved file from active announcements, but retains the pack record.
+        let idx2 = SwarmIndex::load(swarm_dir.clone());
+        assert!(idx2.for_hub(hub_id).is_empty());
+
+        // Relocating the pack rebinds the seed record immediately without re-hashing!
+        let moved = idx2.relocate_pack("id:game12", &old_pack, &new_pack);
+        assert_eq!(moved, 1);
+        let active = idx2.for_hub(hub_id);
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].path, new_pack.join("content.pak"));
 
         let _ = std::fs::remove_dir_all(&dir);
     }
