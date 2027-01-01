@@ -232,6 +232,7 @@ struct DownloadState {
     error: String,
     peers: usize,
     direct_peers: usize,
+    from_peers: Vec<String>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1831,7 +1832,16 @@ impl Voip {
     pub fn mark_swarm_downloading(&mut self, aid: u32, size: u64) {
         self.downloads.insert(
             aid,
-            DownloadState { st: "downloading", got: 0, size, path: None, error: String::new(), peers: 1, direct_peers: 0 },
+            DownloadState {
+                st: "downloading",
+                got: 0,
+                size,
+                path: None,
+                error: String::new(),
+                peers: 1,
+                direct_peers: 0,
+                from_peers: Vec::new(),
+            },
         );
     }
 
@@ -1848,7 +1858,16 @@ impl Voip {
         true
     }
 
-    pub fn on_swarm_progress(&mut self, aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize) {
+    pub fn on_swarm_progress(
+        &mut self,
+        aid: u32,
+        gen: u64,
+        got: u64,
+        size: u64,
+        peers: usize,
+        direct_peers: usize,
+        peer_names: Vec<String>,
+    ) {
         if gen != self.gen {
             return;
         }
@@ -1858,6 +1877,7 @@ impl Voip {
             d.size = size;
             d.peers = peers;
             d.direct_peers = direct_peers;
+            d.from_peers = peer_names;
         }
     }
 
@@ -1888,11 +1908,35 @@ impl Voip {
             return;
         }
         if !c.fetch(aid, dir.clone(), false) {
-            self.downloads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into(), peers: 0, direct_peers: 0 });
+            self.downloads.insert(
+                aid,
+                DownloadState {
+                    st: "error",
+                    got: 0,
+                    size: 0,
+                    path: None,
+                    error: NO_KEY.into(),
+                    peers: 0,
+                    direct_peers: 0,
+                    from_peers: Vec::new(),
+                },
+            );
             return;
         }
         self.download_dirs.insert(aid, dir);
-        self.downloads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new(), peers: 1, direct_peers: 0 });
+        self.downloads.insert(
+            aid,
+            DownloadState {
+                st: "downloading",
+                got: 0,
+                size: 0,
+                path: None,
+                error: String::new(),
+                peers: 1,
+                direct_peers: 0,
+                from_peers: Vec::new(),
+            },
+        );
     }
 
     /// Fetches a photo or video into memory (never to disk) to show or play
@@ -1906,10 +1950,34 @@ impl Voip {
             return;
         }
         if !c.fetch(aid, std::path::PathBuf::new(), true) {
-            self.loads.insert(aid, DownloadState { st: "error", got: 0, size: 0, path: None, error: NO_KEY.into(), peers: 0, direct_peers: 0 });
+            self.loads.insert(
+                aid,
+                DownloadState {
+                    st: "error",
+                    got: 0,
+                    size: 0,
+                    path: None,
+                    error: NO_KEY.into(),
+                    peers: 0,
+                    direct_peers: 0,
+                    from_peers: Vec::new(),
+                },
+            );
             return;
         }
-        self.loads.insert(aid, DownloadState { st: "downloading", got: 0, size: 0, path: None, error: String::new(), peers: 1, direct_peers: 0 });
+        self.loads.insert(
+            aid,
+            DownloadState {
+                st: "downloading",
+                got: 0,
+                size: 0,
+                path: None,
+                error: String::new(),
+                peers: 1,
+                direct_peers: 0,
+                from_peers: Vec::new(),
+            },
+        );
     }
 
     pub fn download_path(&self, aid: u32) -> Option<std::path::PathBuf> {
@@ -2677,7 +2745,7 @@ impl Voip {
                 "tid": u.tid, "name": u.name, "sent": u.sent, "size": u.size, "error": u.error,
             })).collect::<Vec<_>>(),
             "downloads": self.downloads.iter().map(|(aid, d)| (aid.to_string(), json!({
-                "st": d.st, "got": d.got, "size": d.size, "error": d.error, "peers": d.peers, "directPeers": d.direct_peers,
+                "st": d.st, "got": d.got, "size": d.size, "error": d.error, "peers": d.peers, "directPeers": d.direct_peers, "fromPeers": d.from_peers,
             }))).collect::<serde_json::Map<_, _>>(),
             "loads": self.loads.iter().map(|(aid, d)| (aid.to_string(), json!({
                 "st": d.st, "got": d.got, "size": d.size, "error": d.error,

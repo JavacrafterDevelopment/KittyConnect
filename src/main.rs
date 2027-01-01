@@ -188,7 +188,7 @@ pub enum UserEvent {
         matched: bool,
     },
     /// Live progress of a VOIP room attachment downloading through the hub swarm.
-    VoipSwarmProgress { aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize },
+    VoipSwarmProgress { aid: u32, gen: u64, got: u64, size: u64, peers: usize, direct_peers: usize, peer_names: Vec<String> },
     /// A VOIP room attachment swarm download finished.
     VoipSwarmDone { aid: u32, gen: u64, result: Result<PathBuf, String> },
     /// No hub peer could supply the manifest for a VOIP attachment: fall back to room stream.
@@ -341,10 +341,12 @@ struct FileState {
     st: &'static str,
     done: u64,
     total: u64,
+    reused_bytes: u64,
     speed: Speed,
     conns: usize,
     peers: usize,
     direct_peers: usize,
+    from_peers: Vec<String>,
     swarm_id: Option<String>,
     eta: Option<u64>,
     #[allow(dead_code)]
@@ -360,6 +362,7 @@ struct RecvPackState {
     diff: Option<pack::PackDiff>,
     custom_dir: Option<PathBuf>,
     unpacking_local: bool,
+    auto_sync_after_check: bool,
 }
 
 struct ActivePackSync {
@@ -1040,6 +1043,9 @@ fn main() {
                         send(&webview, overlay.config_json());
                         send(&webview, keys.page_json());
                         send(&webview, share::download_prefs_json());
+                        if pack::load_installed_packs(&portable::swarm_dir()).is_empty() {
+                            app.start_pack_scan(false, false, None);
+                        }
                     }
                     // Screen video chunks, typing pings, theme changes, and tab switches change nothing in the full snapshot.
                     !matches!(msg["cmd"].as_str(), Some("voip.video" | "voip.keyframe" | "voip.typing" | "voip.selectTextChannel" | "page" | "theme.set"))
@@ -1137,13 +1143,13 @@ fn main() {
             Event::UserEvent(UserEvent::PackOnDemandMatched { swarm_id, matched }) => {
                 app.on_demand_swarm_matched(swarm_id, matched)
             }
-            Event::UserEvent(UserEvent::VoipSwarmProgress { aid, gen, got, size, peers, direct_peers }) => {
+            Event::UserEvent(UserEvent::VoipSwarmProgress { aid, gen, got, size, peers, direct_peers, peer_names }) => {
                 if gen == app.voip.generation() {
                     if let Some(v) = app.swarm.voip_swarms.get_mut(&aid) {
                         v.peers_count = peers;
                         v.direct_peers = direct_peers;
                     }
-                    app.voip.on_swarm_progress(aid, gen, got, size, peers, direct_peers);
+                    app.voip.on_swarm_progress(aid, gen, got, size, peers, direct_peers, peer_names);
                 }
                 true
             }
@@ -2001,14 +2007,10 @@ impl App {
             }
             "recv.get" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
-                self.queue(&[id]);
+                self.queue_file_smart(id);
             }
             "recv.getAll" => {
-                // What they don't have yet, or everything again once they have it all.
-                let all: Vec<u64> = self.recv.files.iter().map(|f| f.id).collect();
-                let new: Vec<u64> = all.iter().copied().filter(|id| !self.recv.completed_ids.contains(id)).collect();
-                let ids = if new.is_empty() { all } else { new };
-                self.queue(&ids);
+                self.queue_all_smart();
             }
             "recv.cancel" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
@@ -2708,10 +2710,10 @@ impl App {
             .into_iter()
             .map(|f| {
                 let s = self.recv.states.get(&f.id);
-                let up_bps = s
+                let up = s
                     .and_then(|s| s.swarm_id.as_deref())
-                    .map(|sid| self.swarm.registry.upload_stat(sid).bps as u64)
-                    .unwrap_or(0);
+                    .map(|sid| self.swarm.registry.upload_stat(sid))
+                    .unwrap_or_default();
                 json!({
                     "id": f.id, "name": f.name, "size": f.size,
                     "st": s.map(|s| s.st).unwrap_or("idle"),
@@ -2719,11 +2721,14 @@ impl App {
                     "packStatus": file_pack_statuses.get(&f.id).copied(),
                     "done": s.map(|s| s.done).unwrap_or(0),
                     "total": s.map(|s| s.total).unwrap_or(f.size),
+                    "reusedBytes": s.map(|s| s.reused_bytes).unwrap_or(0),
                     "speed": s.map(|s| s.speed.bps as u64).unwrap_or(0),
-                    "upSpeed": up_bps,
+                    "upSpeed": up.bps as u64,
+                    "uploadTo": up.peer_names,
                     "conns": s.map(|s| s.conns).unwrap_or(0),
                     "peers": s.map(|s| s.peers).unwrap_or(0),
                     "directPeers": s.map(|s| s.direct_peers).unwrap_or(0),
+                    "fromPeers": s.map(|s| s.from_peers.clone()).unwrap_or_default(),
                     "eta": s.and_then(|s| s.eta),
                     "error": s.map(|s| s.error.clone()).unwrap_or_default(),
                 })
@@ -2751,6 +2756,7 @@ impl App {
                     "paused": paused,
                     "uploadBps": up.bps as u64,
                     "activePeers": up.active_peers,
+                    "uploadTo": up.peer_names,
                 })
             })
             .collect();

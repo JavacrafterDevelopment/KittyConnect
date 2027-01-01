@@ -59,6 +59,7 @@ pub(crate) struct SwarmMgr {
     pub(crate) storage_stats: Arc<Mutex<swarm::StorageStats>>,
     storage_scanning: Arc<AtomicBool>,
     last_storage_scan: Instant,
+    last_upload_sig: (u64, usize, u64, Vec<String>),
 }
 
 impl Default for SwarmMgr {
@@ -86,6 +87,7 @@ impl Default for SwarmMgr {
             storage_stats: stats,
             storage_scanning: scanning,
             last_storage_scan: Instant::now() - Duration::from_secs(60),
+            last_upload_sig: (0, 0, 0, Vec::new()),
         };
         mgr.spawn_storage_scan();
         mgr
@@ -284,7 +286,12 @@ impl App {
         let now = Instant::now();
         self.swarm.peer_tunnels.retain(|_, t| now.duration_since(t.last_used) < Duration::from_secs(35));
 
-        hub_changed
+        let global = self.swarm.registry.global_upload_stat();
+        let sig = (global.uploaded_bytes, global.active_peers, global.bps as u64, global.peer_names);
+        let upload_changed = sig != self.swarm.last_upload_sig;
+        self.swarm.last_upload_sig = sig;
+
+        hub_changed || upload_changed
     }
 
     fn sync_share_origins(&mut self, hub_id: &str) {
@@ -436,6 +443,7 @@ impl App {
                     let direct = tunnel_direct || p.path == "direct" || p.path == "host";
                     resolved.push(PeerEndpoint {
                         key: format!("hub:{}:{}", p.from, p.code),
+                        name: p.name.clone(),
                         port: local_port,
                         direct,
                         complete: p.complete,
@@ -445,7 +453,14 @@ impl App {
             }
 
             let mut list = peer_list.lock().unwrap();
-            let origin = list.iter().find(|e| e.key == "origin").cloned();
+            let mut origin = list.iter().find(|e| e.key == "origin").cloned();
+            if is_recv_job {
+                if let (Some(ref mut o), Some(ref hn)) = (&mut origin, &self.recv.host_name) {
+                    if o.name.is_empty() && !hn.is_empty() {
+                        o.name = hn.clone();
+                    }
+                }
+            }
             list.clear();
             if let Some(o) = origin {
                 list.push(o);
@@ -556,6 +571,7 @@ impl App {
                                     size: p.total,
                                     peers: p.peers,
                                     direct_peers: p.direct_peers,
+                                    peer_names: p.peer_names,
                                 });
                             },
                         );
@@ -918,6 +934,7 @@ impl App {
                     "uploadedBytes": up.uploaded_bytes,
                     "uploadBps": up.bps as u64,
                     "activePeers": up.active_peers,
+                    "uploadTo": up.peer_names,
                     "hubPeers": peer_count,
                 }));
             }
@@ -930,6 +947,7 @@ impl App {
             "seedAfter": swarm::seed_after(),
             "uploadBps": global.bps as u64,
             "uploadPeers": global.active_peers,
+            "uploadTo": global.peer_names,
             "uploadedBytes": global.uploaded_bytes,
             "seeds": seeds,
             "storage": {

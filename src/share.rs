@@ -1410,9 +1410,11 @@ pub enum RecvEvent {
         id: u64,
         done: u64,
         total: u64,
+        reused_bytes: u64,
         conns: usize,
         peers: usize,
         direct_peers: usize,
+        peer_names: Vec<String>,
     },
     /// The connection dropped: trying again in `wait` seconds, from `done`.
     Retrying {
@@ -1715,6 +1717,8 @@ pub struct SwarmJobCtx {
     /// pasted codes from hub friends still join the hub swarm, while private
     /// shares from outsiders stay completely private).
     pub known_hub_swarms: HashSet<String>,
+    /// Display name of the original File Share host, if already known.
+    pub origin_name: Option<String>,
 }
 
 pub struct Job {
@@ -1907,11 +1911,14 @@ fn try_download_swarm(
     wake: &Arc<(Mutex<()>, Condvar)>,
     emit: &dyn Fn(RecvEvent),
 ) -> Option<crate::swarm::SwarmDownloadOutcome> {
-    let ctx = job.swarm_ctx.as_ref()?;
-    if !crate::swarm::swarm_enabled() {
+    let rel = job.dest_rel_override.clone().or_else(|| safe_relative(&job.file.name))?;
+    let base_target = job.dest.join(&rel);
+    let can_delta_update = job.overwrite && job.file.size > 1024 * 1024 && base_target.is_file();
+    let hub_ctx = job.swarm_ctx.as_ref().filter(|_| crate::swarm::swarm_enabled());
+    if hub_ctx.is_none() && !can_delta_update {
         return None;
     }
-    let rel = job.dest_rel_override.clone().or_else(|| safe_relative(&job.file.name))?;
+
     let (manifest, ver) = match crate::swarm::fetch_manifest_from_share_cancellable(port, job.file.id, job_cancel, sockets) {
         Ok(pair) => pair,
         Err(_) => {
@@ -1928,22 +1935,43 @@ fn try_download_swarm(
     };
 
     // Privacy guard: if the user manually pasted a File Share code from someone
-    // outside their Hub, do not leak or announce it to the Hub swarm.
-    if !ctx.from_hub && !ctx.known_hub_swarms.contains(&manifest.swarm_id) {
+    // outside their Hub, do not leak or announce it to the Hub swarm. If we're
+    // updating an existing file on disk, still run in private origin-only delta mode!
+    let active_hub_ctx = hub_ctx.filter(|ctx| ctx.from_hub || ctx.known_hub_swarms.contains(&manifest.swarm_id));
+    if active_hub_ctx.is_none() && !can_delta_update {
         return None;
     }
 
-    // Tell App our manifest swarm_id so it immediately feeds other hub peers into `ctx.peers`.
-    emit(RecvEvent::SwarmStarted { id: job.file.id, swarm_id: manifest.swarm_id.clone() });
+    let (hub_id_opt, registry_opt, peers_list, origin_name) = if let Some(ctx) = active_hub_ctx {
+        // Tell App our manifest swarm_id so it immediately feeds other hub peers into `ctx.peers`.
+        emit(RecvEvent::SwarmStarted { id: job.file.id, swarm_id: manifest.swarm_id.clone() });
+        (
+            Some(ctx.hub_id.as_str()),
+            Some(ctx.registry.clone()),
+            ctx.peers.clone(),
+            ctx.origin_name.clone().unwrap_or_default(),
+        )
+    } else {
+        (
+            None,
+            None,
+            Arc::new(Mutex::new(Vec::new())),
+            job.swarm_ctx
+                .as_ref()
+                .and_then(|c| c.origin_name.clone())
+                .unwrap_or_default(),
+        )
+    };
 
     // Seed the peer list with the original sharer as a complete peer.
     {
-        let mut list = ctx.peers.lock().unwrap();
+        let mut list = peers_list.lock().unwrap();
         list.retain(|p| p.key != "origin");
         list.insert(
             0,
             crate::swarm::PeerEndpoint {
                 key: "origin".into(),
+                name: origin_name,
                 port,
                 direct: true,
                 complete: true,
@@ -1962,11 +1990,11 @@ fn try_download_swarm(
         manifest,
         &job.dest,
         &rel,
-        Some(&ctx.hub_id),
+        hub_id_opt,
         "share",
         "",
-        Some(ctx.registry.clone()),
-        ctx.peers.clone(),
+        registry_opt,
+        peers_list,
         conns_setting(),
         job.overwrite,
         job_cancel,
@@ -1981,9 +2009,11 @@ fn try_download_swarm(
                     id,
                     done: p.done,
                     total: p.total,
+                    reused_bytes: p.reused_bytes,
                     conns: p.conns,
                     peers: p.peers,
                     direct_peers: p.direct_peers,
+                    peer_names: p.peer_names,
                 });
             }
             if p.need_reconnect {
@@ -2303,7 +2333,7 @@ fn download_v2(
             Condvar::new(),
         ));
 
-        emit(RecvEvent::Progress { id: job.file.id, done: verified_bytes, total, conns: num_workers, peers: 1, direct_peers: 0 });
+        emit(RecvEvent::Progress { id: job.file.id, done: verified_bytes, total, reused_bytes: 0, conns: num_workers, peers: 1, direct_peers: 0, peer_names: Vec::new() });
 
         let mut handles = Vec::with_capacity(num_workers);
         for _ in 0..num_workers {
@@ -2364,7 +2394,7 @@ fn download_v2(
             }
             if active_conns > 0 {
                 last_retry_emit = None;
-                emit(RecvEvent::Progress { id: job.file.id, done: done_bytes, total: sz, conns: active_conns, peers: 1, direct_peers: 0 });
+                emit(RecvEvent::Progress { id: job.file.id, done: done_bytes, total: sz, reused_bytes: 0, conns: active_conns, peers: 1, direct_peers: 0, peer_names: Vec::new() });
             } else if retrying_workers > 0 {
                 let key = (done_bytes, wait, reason.clone());
                 if last_retry_emit.as_ref() != Some(&key) {
@@ -3196,7 +3226,7 @@ fn fetch_once_v1(
     }
     let mut buf = vec![0u8; STREAM_SLICE];
     let mut last = Instant::now();
-    emit(RecvEvent::Progress { id, done: part.done, total, conns: 1, peers: 1, direct_peers: 0 });
+    emit(RecvEvent::Progress { id, done: part.done, total, reused_bytes: 0, conns: 1, peers: 1, direct_peers: 0, peer_names: Vec::new() });
     loop {
         if part.done >= total {
             return Ok(());
@@ -3216,7 +3246,7 @@ fn fetch_once_v1(
         }
         if last.elapsed() >= PROGRESS_EVERY {
             last = Instant::now();
-            emit(RecvEvent::Progress { id, done: part.done, total, conns: 1, peers: 1, direct_peers: 0 });
+            emit(RecvEvent::Progress { id, done: part.done, total, reused_bytes: 0, conns: 1, peers: 1, direct_peers: 0, peer_names: Vec::new() });
         }
     }
 }
