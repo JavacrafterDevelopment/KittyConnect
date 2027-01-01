@@ -3117,11 +3117,7 @@ fn download_v1(
         let target = if job.overwrite { base } else { unique(&base) };
         let Part { path, info_path, file, .. } = part;
         drop(file);
-        let save_res = if job.overwrite {
-            crate::pack::replace_file_safely(&path, &target)
-        } else {
-            std::fs::rename(&path, &target).map_err(|e| format!("Couldn't finish saving: {e}"))
-        };
+        let save_res = crate::pack::replace_file_safely(&path, &target);
         if let Err(e) = save_res {
             return DlOutcome {
                 result: Err(e),
