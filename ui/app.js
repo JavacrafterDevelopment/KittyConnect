@@ -1221,8 +1221,10 @@ $('pack-guide-toggle').addEventListener('click', () => {
 });
 $('pack-make-btn').addEventListener('click', () => {
   const version = ($('pack-make-ver').value || '').trim() || '1.0';
+  const name = ($('pack-make-name').value || '').trim();
+  const id = ($('pack-make-id').value || '').trim();
   const ignore = ($('pack-make-ignore').value || '').trim();
-  post({ cmd: 'share.createVersionFile', version, ignore });
+  post({ cmd: 'share.createVersionFile', version, name, id, ignore });
 });
 $('share-packs').addEventListener('click', (e) => {
   const b = e.target.closest('[data-bump-pack]');
@@ -1269,7 +1271,28 @@ $('recv-refresh').addEventListener('click', () => post({ cmd: 'recv.refresh' }))
 $('recv-all').addEventListener('click', () => post({ cmd: 'recv.getAll' }));
 $('recv-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-inbox').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
+$('recv-pick-inbox').addEventListener('click', () => post({ cmd: 'downloads.pickInbox' }));
+$('recv-reset-inbox').addEventListener('click', () => post({ cmd: 'downloads.resetInbox' }));
 $('recv-saved-clear').addEventListener('click', () => post({ cmd: 'recv.clearSaved' }));
+$('packs-scan-pc').addEventListener('click', () => post({ cmd: 'packs.scanPc' }));
+$('packs-locate-manual').addEventListener('click', () => post({ cmd: 'packs.locateVersionFile' }));
+$('tracked-packs').addEventListener('click', (e) => {
+  const autoBtn = e.target.closest('[data-tp-autofind]');
+  if (autoBtn) { post({ cmd: 'packs.scanPc' }); return; }
+  const locBtn = e.target.closest('[data-tp-locate]');
+  if (locBtn) { post({ cmd: 'packs.locateVersionFile' }); return; }
+  const seedBtn = e.target.closest('[data-tp-seed]');
+  if (seedBtn) {
+    post({ cmd: 'packs.toggleSeed', key: seedBtn.dataset.tpSeed, autoSeed: seedBtn.dataset.autoSeed !== '1' });
+    return;
+  }
+  const openBtn = e.target.closest('[data-tp-open]');
+  if (openBtn) { post({ cmd: 'packs.open', key: openBtn.dataset.tpOpen }); return; }
+  const forgetBtn = e.target.closest('[data-tp-forget]');
+  if (forgetBtn) { post({ cmd: 'packs.forget', key: forgetBtn.dataset.tpForget }); return; }
+  const swBtn = e.target.closest('[data-tp-switch-dir]');
+  if (swBtn) { post({ cmd: 'packs.switchDir', key: swBtn.dataset.tpSwitchKey, dir: swBtn.dataset.tpSwitchDir }); }
+});
 const packDeleteChecked = new Map();
 $('recv-packs').addEventListener('change', (e) => {
   const cb = e.target.closest('[data-pack-del]');
@@ -1291,6 +1314,16 @@ $('recv-packs').addEventListener('click', async (e) => {
     }
     const deleteRemoved = !!packDeleteChecked.get(root);
     post({ cmd: 'recv.syncPack', root, deleteRemoved });
+    return;
+  }
+  const autoFindBtn = e.target.closest('[data-autofind-pack]');
+  if (autoFindBtn) {
+    post({ cmd: 'recv.autoFindPack', root: autoFindBtn.dataset.autofindPack });
+    return;
+  }
+  const locateBtn = e.target.closest('[data-locate-pack-ver]');
+  if (locateBtn) {
+    post({ cmd: 'recv.locatePackVersion', root: locateBtn.dataset.locatePackVer });
     return;
   }
   const pickBtn = e.target.closest('[data-pick-pack-dir]');
@@ -1420,10 +1453,12 @@ function renderShare(s) {
   const packs = s.packs || [];
   hide($('share-packs'), !packs.length);
   setHtml($('share-packs'), packs.map((p) => {
+    const title = p.name || p.root;
     const badges = [
       `<span class="tag-sm info">v${esc(p.version)}</span>`,
+      p.id ? `<span class="tag-sm mono">${esc(p.id)}</span>` : '',
       p.fromZip ? '<span class="tag-sm">from .zip</span>' : '<span class="tag-sm">Versioned folder</span>',
-    ];
+    ].filter(Boolean);
     const bumpBtn = p.canBump
       ? `<button class="btn small ghost" data-bump-pack="${esc(p.root)}" data-next-version="${esc(p.nextVersion)}" title="Update version.kittyconnect in this folder to v${esc(p.nextVersion)}">Bump to v${esc(p.nextVersion)}</button>`
       : '';
@@ -1431,7 +1466,7 @@ function renderShare(s) {
     return `
       <div class="pack-card" data-key="sp-${esc(p.root)}">
         <div class="pack-head">
-          <span class="pack-name">${esc(p.root)}</span>
+          <span class="pack-name">${esc(title)}</span>
           ${badges.join('')}
           <span class="grow"></span>
           ${bumpBtn}
@@ -1510,9 +1545,11 @@ function renderRecvPacks(packs) {
   if (!packs.length) return;
   setHtml($('recv-packs'), packs.map((p) => {
     const d = p.diff;
+    const title = p.name || p.root;
     let cardCls = 'pack-card';
     let verBadge = `<span class="tag-sm info">v${esc(p.version)}</span>`;
     let metaText = `${p.fileCount} file${p.fileCount === 1 ? '' : 's'} · ${size(p.totalSize)}`;
+    let missingHtml = '';
     let noteHtml = '';
     let delHtml = '';
     let actionHtml = '';
@@ -1548,6 +1585,18 @@ function renderRecvPacks(packs) {
         verBadge = `<span class="tag-sm info">v${esc(d.remoteVersion)} · New pack</span>`;
       }
 
+      if (d.missingPrevDir) {
+        cardCls += ' warn';
+        missingHtml = `
+          <div class="pack-missing-banner">
+            <span>Previously at <code>${esc(d.missingPrevDir)}</code>, which isn't there anymore. Did you move it?</span>
+            <div class="pack-missing-actions">
+              <button class="btn small primary" data-autofind-pack="${esc(p.root)}">Auto-find on PC</button>
+              <button class="btn small ghost" data-locate-pack-ver="${esc(p.root)}">Locate version.kittyconnect…</button>
+            </div>
+          </div>`;
+      }
+
       const parts = [];
       if (d.changedCount) parts.push(`${d.changedCount} changed`);
       if (d.newCount) parts.push(`${d.newCount} new`);
@@ -1580,7 +1629,8 @@ function renderRecvPacks(packs) {
       dirHtml = `
         <div class="pack-dir">
           <span class="pack-dir-path" title="${esc(d.targetDir)}">${esc(d.targetDir)}</span>
-          <button class="btn small ghost" data-pick-pack-dir="${esc(p.root)}" title="Point to an existing local copy of this folder">Choose folder…</button>
+          <button class="btn small ghost" data-locate-pack-ver="${esc(p.root)}" title="Select an existing version.kittyconnect file on your PC">Locate file…</button>
+          <button class="btn small ghost" data-pick-pack-dir="${esc(p.root)}" title="Choose where this pack is saved or updated">Choose folder…</button>
           <button class="btn small ghost" data-open-pack-dir="${esc(p.root)}" title="Open this folder">Open</button>
         </div>`;
 
@@ -1601,15 +1651,80 @@ function renderRecvPacks(packs) {
     return `
       <div class="${cardCls}" data-key="rp-${esc(p.root)}">
         <div class="pack-head">
-          <span class="pack-name">${esc(p.root)}</span>
+          <span class="pack-name">${esc(title)}</span>
           ${verBadge}
+          ${p.id ? `<span class="tag-sm mono">${esc(p.id)}</span>` : ''}
           ${p.fromZip ? '<span class="tag-sm">from .zip</span>' : ''}
         </div>
+        ${missingHtml}
         ${dirHtml}
         <div class="pack-meta">${esc(metaText)}</div>
         ${noteHtml}
         ${delHtml}
         <div class="pack-actions">${actionHtml}</div>
+      </div>`;
+  }).join(''), true);
+}
+
+function renderTrackedPacks(packs, scanning, scanNote) {
+  const scanBtn = $('packs-scan-pc');
+  if (scanBtn) {
+    scanBtn.disabled = !!scanning;
+    scanBtn.textContent = scanning ? 'Scanning…' : 'Scan PC';
+  }
+  const meta = $('tracked-packs-meta');
+  if (meta) {
+    const missing = packs.filter((p) => !p.exists).length;
+    if (!packs.length) meta.textContent = 'None yet';
+    else if (missing) meta.textContent = `${packs.length} (${missing} moved)`;
+    else meta.textContent = `${packs.length}`;
+  }
+  const noteEl = $('tracked-packs-note');
+  if (noteEl) {
+    noteEl.textContent = scanNote || '';
+    hide(noteEl, !scanNote);
+  }
+  if (!packs.length) {
+    setHtml($('tracked-packs'), '<div class="pack-note" data-key="tp-empty">Click <b>Scan PC</b> to auto-find <code>version.kittyconnect</code> folders on your drives (or <b>Locate manually…</b>). Tracked packs auto-update in place and auto-seed to your hub.</div>', true);
+    return;
+  }
+  setHtml($('tracked-packs'), packs.map((p) => {
+    const cls = !p.exists ? 'tracked-pack-card missing' : (!p.autoSeed ? 'tracked-pack-card paused' : 'tracked-pack-card');
+    let statusTag = '<span class="tag-sm ok">Ready</span>';
+    if (!p.exists) {
+      statusTag = '<span class="tag-sm warn">Moved / Missing</span>';
+    } else if (!p.autoSeed) {
+      statusTag = '<span class="tag-sm">Seeding paused</span>';
+    } else if (p.indexing) {
+      statusTag = '<span class="tag-sm info">Indexing for hub…</span>';
+    } else if (p.seedingActive) {
+      statusTag = p.seededFiles > 0
+        ? `<span class="tag-sm ok">Seeding (${p.seededFiles})</span>`
+        : '<span class="tag-sm ok">Auto-seeding</span>';
+    }
+    const altsHtml = (p.alternates && p.alternates.length)
+      ? `<div class="tracked-pack-alts"><span>Also found:</span>${p.alternates.slice(0, 2).map((d) => `<button class="btn small ghost" data-tp-switch-key="${esc(p.key)}" data-tp-switch-dir="${esc(d)}" title="Switch to ${esc(d)}">Use ${esc(d)}</button>`).join('')}</div>`
+      : '';
+    const actionBtns = !p.exists
+      ? `<button class="btn small primary" data-tp-autofind="${esc(p.key)}">Auto-find</button>
+         <button class="btn small ghost" data-tp-locate="${esc(p.key)}">Locate…</button>`
+      : `<button class="iconbtn" data-tp-seed="${esc(p.key)}" data-auto-seed="${p.autoSeed ? '1' : '0'}" title="${p.autoSeed ? 'Pause hub auto-seeding' : 'Enable hub auto-seeding'}">${p.autoSeed ? ICON_PAUSE : ICON_PLAY}</button>
+         <button class="iconbtn" data-tp-open="${esc(p.key)}" title="Open folder">${ICON_FOLDER}</button>`;
+    return `
+      <div class="${cls}" data-key="tp-${esc(p.key)}">
+        <div class="pack-head">
+          <span class="pack-name">${esc(p.displayName || p.root)}</span>
+          <span class="tag-sm info">v${esc(p.version)}</span>
+          ${p.id ? `<span class="tag-sm mono">${esc(p.id)}</span>` : ''}
+          ${statusTag}
+          <span class="grow"></span>
+          ${actionBtns}
+          <button class="iconbtn danger" data-tp-forget="${esc(p.key)}" title="Stop tracking (does not delete files)">${ICON_X}</button>
+        </div>
+        <div class="pack-dir">
+          <span class="pack-dir-path" title="${esc(p.dir)}">${esc(p.dir)}</span>
+        </div>
+        ${altsHtml}
       </div>`;
   }).join(''), true);
 }
@@ -1636,6 +1751,8 @@ function renderRecv(r) {
   $('recv-inbox').textContent = r.inbox;
   $('dl-inbox').textContent = r.inbox;
   $('recv-inbox').title = `Open ${r.inbox}`;
+  hide($('recv-reset-inbox'), !r.inboxCustom);
+  hide($('dl-reset-inbox'), !r.inboxCustom);
 
   renderRecvPacks(r.st === 'live' ? (r.packs || []) : []);
 
@@ -5168,6 +5285,7 @@ window.onHost = (msg) => {
       renderConnections(msg.connections || []);
       renderShare(msg.share);
       renderRecv(msg.recv);
+      renderTrackedPacks(msg.trackedPacks || [], !!msg.packScanning, msg.packScanNote || '');
       renderSwarm(msg.swarm);
       renderHosts(msg.hosts, msg.hostError);
       renderJoins(msg.joins, msg.joinError);
@@ -6033,6 +6151,10 @@ function renderDownloads() {
   $('dl-seed-after').disabled = dl.swarm === false;
   $('dl-upload-limit').value = String(dl.uploadLimitMBs != null ? dl.uploadLimitMBs : 0);
   if (dl.inbox) $('dl-inbox').textContent = dl.inbox;
+  if (dl.inboxCustom != null) {
+    hide($('dl-reset-inbox'), !dl.inboxCustom);
+    hide($('recv-reset-inbox'), !dl.inboxCustom);
+  }
   renderDownloadStorage();
 }
 $('dl-resume').addEventListener('change', () => post({ cmd: 'downloads.config', config: { resume: $('dl-resume').checked } }));
@@ -6041,6 +6163,8 @@ $('dl-conns').addEventListener('change', () => post({ cmd: 'downloads.config', c
 $('dl-swarm').addEventListener('change', () => post({ cmd: 'downloads.config', config: { swarm: $('dl-swarm').checked } }));
 $('dl-seed-after').addEventListener('change', () => post({ cmd: 'downloads.config', config: { seedAfter: $('dl-seed-after').checked } }));
 $('dl-upload-limit').addEventListener('change', () => post({ cmd: 'downloads.config', config: { uploadLimitMBs: Number($('dl-upload-limit').value) } }));
+$('dl-pick-inbox').addEventListener('click', () => post({ cmd: 'downloads.pickInbox' }));
+$('dl-reset-inbox').addEventListener('click', () => post({ cmd: 'downloads.resetInbox' }));
 $('dl-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('dl-clear-parts').addEventListener('click', () => post({ cmd: 'downloads.clearParts' }));
 renderDownloads();

@@ -35,7 +35,8 @@ const STREAM_BUF: usize = 64 * 1024;
 /// Accepts either a bare version line (`1.0`) or `key=value` lines:
 /// ```text
 /// version=1.0
-/// id=my-modpack
+/// id=game12
+/// name=Game 12
 /// ignore=saves/**, options.txt
 /// ```
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -43,6 +44,8 @@ pub struct VersionSpec {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
 }
@@ -52,6 +55,7 @@ impl VersionSpec {
         let text = raw.strip_prefix('\u{FEFF}').unwrap_or(raw);
         let mut version: Option<String> = None;
         let mut id: Option<String> = None;
+        let mut name: Option<String> = None;
         let mut ignore: Vec<String> = Vec::new();
 
         for line in text.lines() {
@@ -73,6 +77,11 @@ impl VersionSpec {
                             id = Some(clean);
                         }
                     }
+                    "name" | "title" | "game" => {
+                        if let Some(clean) = clean_name(val) {
+                            name = Some(clean);
+                        }
+                    }
                     "ignore" | "keep" | "preserve" => {
                         for item in val.split([',', ';']) {
                             let pat = normalize_rel(item.trim());
@@ -91,18 +100,23 @@ impl VersionSpec {
         }
 
         let version = version?;
-        Some(VersionSpec { version, id, ignore })
+        Some(VersionSpec { version, id, name, ignore })
     }
 
     /// Formats a clean plain-text `version.kittyconnect` body.
     pub fn format(&self) -> String {
-        if self.id.is_none() && self.ignore.is_empty() {
+        if self.id.is_none() && self.name.is_none() && self.ignore.is_empty() {
             return format!("{}\n", self.version);
         }
         let mut out = format!("version={}\n", self.version);
         if let Some(id) = &self.id {
             if !id.is_empty() {
                 out.push_str(&format!("id={id}\n"));
+            }
+        }
+        if let Some(name) = &self.name {
+            if !name.is_empty() {
+                out.push_str(&format!("name={name}\n"));
             }
         }
         if !self.ignore.is_empty() {
@@ -139,12 +153,46 @@ fn clean_version(s: &str) -> Option<String> {
     Some(s.to_string())
 }
 
-fn clean_id(s: &str) -> Option<String> {
+pub fn clean_id(s: &str) -> Option<String> {
     let s = s.trim().trim_matches('"').trim_matches('\'').trim();
     if s.is_empty() || s.len() > 80 || s.chars().any(|c| c.is_control() || matches!(c, '/' | '\\')) {
         return None;
     }
     Some(s.to_string())
+}
+
+pub fn clean_name(s: &str) -> Option<String> {
+    let s = s.trim().trim_matches('"').trim_matches('\'').trim();
+    if s.is_empty() || s.len() > 96 || s.chars().any(|c| c.is_control()) {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// Builds a clean stable pack ID slug from a human name or folder name
+/// (e.g. `"Game 12"` -> `"game-12"`).
+pub fn slugify_id(s: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut prev_dash = false;
+    for ch in s.trim().chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            prev_dash = false;
+        } else if matches!(ch, '_' | '-') {
+            if !out.is_empty() && !prev_dash {
+                out.push(ch);
+                prev_dash = true;
+            }
+        } else if !out.is_empty() && !prev_dash {
+            out.push('-');
+            prev_dash = true;
+        }
+        if out.len() >= 64 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches(['-', '_']).to_string();
+    clean_id(&trimmed)
 }
 
 pub fn normalize_rel(s: &str) -> String {
@@ -383,18 +431,27 @@ pub fn bump_version_string(cur: &str) -> String {
     format!("{trimmed}.1")
 }
 
-/// Reads and parses `<dir>/version.kittyconnect` if present.
-pub fn read_version_file(dir: &Path) -> Option<VersionSpec> {
-    let path = find_version_file_in_dir(dir)?;
-    let meta = std::fs::metadata(&path).ok()?;
+/// Reads and parses a specific `version.kittyconnect` file path.
+pub fn read_version_file_path(path: &Path) -> Option<VersionSpec> {
+    let fname = path.file_name()?.to_string_lossy();
+    if !fname.eq_ignore_ascii_case(VERSION_FILE) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
     if !meta.is_file() || meta.len() > MAX_VERSION_FILE_BYTES {
         return None;
     }
-    let text = std::fs::read_to_string(&path).ok()?;
+    let text = std::fs::read_to_string(path).ok()?;
     VersionSpec::parse(&text)
 }
 
-fn find_version_file_in_dir(dir: &Path) -> Option<PathBuf> {
+/// Reads and parses `<dir>/version.kittyconnect` if present.
+pub fn read_version_file(dir: &Path) -> Option<VersionSpec> {
+    let path = find_version_file_in_dir(dir)?;
+    read_version_file_path(&path)
+}
+
+pub fn find_version_file_in_dir(dir: &Path) -> Option<PathBuf> {
     let direct = dir.join(VERSION_FILE);
     if direct.is_file() {
         return Some(direct);
@@ -800,6 +857,8 @@ pub struct PackSummary {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
     #[serde(rename = "versionFileId")]
@@ -831,6 +890,8 @@ pub struct PackManifest {
     pub version: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub ignore: Vec<String>,
     pub entries: Vec<PackManifestEntry>,
@@ -838,18 +899,36 @@ pub struct PackManifest {
 
 // ---------------------------------------------------- local pack state store
 
+fn default_true() -> bool {
+    true
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct InstalledPack {
     pub key: String,
     pub root: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     pub dir: PathBuf,
     pub version: String,
     #[serde(default)]
     pub files: Vec<String>,
+    /// Auto-seed this pack's files to whichever hub you join (defaults on).
+    #[serde(default = "default_true")]
+    pub auto_seed: bool,
     #[serde(default)]
     pub updated_at: u64,
+}
+
+impl InstalledPack {
+    pub fn display_name(&self) -> &str {
+        self.name
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&self.root)
+    }
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -858,10 +937,19 @@ struct PackStoreFile {
     packs: Vec<InstalledPack>,
 }
 
-fn pack_key(id: Option<&str>, root: &str) -> String {
-    match id.filter(|s| !s.is_empty()) {
-        Some(i) => format!("id:{}", i.to_ascii_lowercase()),
-        None => format!("root:{}", root.to_ascii_lowercase()),
+static PACK_STORE_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn pack_store_lock() -> &'static Mutex<()> {
+    PACK_STORE_LOCK.get_or_init(|| Mutex::new(()))
+}
+
+pub fn pack_key(id: Option<&str>, name: Option<&str>, root: &str) -> String {
+    if let Some(i) = id.filter(|s| !s.is_empty()) {
+        format!("id:{}", i.to_ascii_lowercase())
+    } else if let Some(n) = name.filter(|s| !s.is_empty()) {
+        format!("name:{}", n.to_ascii_lowercase())
+    } else {
+        format!("root:{}", root.to_ascii_lowercase())
     }
 }
 
@@ -869,7 +957,7 @@ fn pack_store_path(swarm_dir: &Path) -> PathBuf {
     swarm_dir.join("packs.json")
 }
 
-pub fn load_installed_packs(swarm_dir: &Path) -> Vec<InstalledPack> {
+fn load_installed_packs_unlocked(swarm_dir: &Path) -> Vec<InstalledPack> {
     let path = pack_store_path(swarm_dir);
     std::fs::read(&path)
         .ok()
@@ -878,51 +966,416 @@ pub fn load_installed_packs(swarm_dir: &Path) -> Vec<InstalledPack> {
         .unwrap_or_default()
 }
 
-pub fn find_installed_pack(swarm_dir: &Path, id: Option<&str>, root: &str) -> Option<InstalledPack> {
-    let packs = load_installed_packs(swarm_dir);
-    if let Some(id_val) = id.filter(|s| !s.is_empty()) {
-        if let Some(found) = packs
-            .iter()
-            .find(|p| p.id.as_deref().is_some_and(|i| i.eq_ignore_ascii_case(id_val)))
-        {
-            return Some(found.clone());
-        }
-    }
-    packs.into_iter().find(|p| p.root.eq_ignore_ascii_case(root))
-}
-
-pub fn save_installed_pack(
-    swarm_dir: &Path,
-    root: &str,
-    id: Option<String>,
-    dir: PathBuf,
-    version: String,
-    files: Vec<String>,
-) {
+fn write_installed_packs_unlocked(swarm_dir: &Path, packs: Vec<InstalledPack>) {
     let _ = std::fs::create_dir_all(swarm_dir);
-    let key = pack_key(id.as_deref(), root);
-    let mut packs = load_installed_packs(swarm_dir);
-    packs.retain(|p| p.key != key && p.dir != dir);
-    packs.insert(
-        0,
-        InstalledPack {
-            key,
-            root: root.to_string(),
-            id,
-            dir,
-            version,
-            files,
-            updated_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
-        },
-    );
-    packs.truncate(100);
     let path = pack_store_path(swarm_dir);
     let tmp = swarm_dir.join(".packs.json.tmp");
-    let data = PackStoreFile { v: 1, packs };
+    let data = PackStoreFile { v: 2, packs };
     if let Ok(bytes) = serde_json::to_vec_pretty(&data) {
         if std::fs::write(&tmp, bytes).is_ok() {
             let _ = replace_file_safely(&tmp, &path);
         }
+    }
+}
+
+pub fn load_installed_packs(swarm_dir: &Path) -> Vec<InstalledPack> {
+    let _g = pack_store_lock().lock().unwrap();
+    load_installed_packs_unlocked(swarm_dir)
+}
+
+fn same_path(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+fn ids_conflict(a: Option<&str>, b: Option<&str>) -> bool {
+    match (a.filter(|s| !s.is_empty()), b.filter(|s| !s.is_empty())) {
+        (Some(x), Some(y)) => !x.eq_ignore_ascii_case(y),
+        _ => false,
+    }
+}
+
+fn find_matching_index(
+    packs: &[InstalledPack],
+    id: Option<&str>,
+    name: Option<&str>,
+    root: &str,
+) -> Option<usize> {
+    if let Some(id_val) = id.filter(|s| !s.is_empty()) {
+        if let Some(idx) = packs
+            .iter()
+            .position(|p| p.id.as_deref().is_some_and(|i| i.eq_ignore_ascii_case(id_val)))
+        {
+            return Some(idx);
+        }
+    }
+    if let Some(name_val) = name.filter(|s| !s.is_empty()) {
+        if let Some(idx) = packs.iter().position(|p| {
+            !ids_conflict(id, p.id.as_deref())
+                && p.name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(name_val))
+        }) {
+            return Some(idx);
+        }
+    }
+    packs.iter().position(|p| {
+        !ids_conflict(id, p.id.as_deref()) && p.root.eq_ignore_ascii_case(root)
+    })
+}
+
+pub fn find_installed_pack(
+    swarm_dir: &Path,
+    id: Option<&str>,
+    name: Option<&str>,
+    root: &str,
+) -> Option<InstalledPack> {
+    let packs = load_installed_packs(swarm_dir);
+    find_matching_index(&packs, id, name, root).map(|i| packs[i].clone())
+}
+
+/// Saves or updates an installed pack in `packs.json`, returning the updated
+/// record and the previous directory if the pack moved.
+pub fn save_installed_pack(
+    swarm_dir: &Path,
+    root: &str,
+    id: Option<String>,
+    name: Option<String>,
+    dir: PathBuf,
+    version: String,
+    files: Vec<String>,
+) -> (InstalledPack, Option<PathBuf>) {
+    let _g = pack_store_lock().lock().unwrap();
+    let mut packs = load_installed_packs_unlocked(swarm_dir);
+    let key = pack_key(id.as_deref(), name.as_deref(), root);
+
+    let existing = find_matching_index(&packs, id.as_deref(), name.as_deref(), root)
+        .or_else(|| packs.iter().position(|p| p.key == key || same_path(&p.dir, &dir)))
+        .map(|i| packs[i].clone());
+
+    let auto_seed = existing.as_ref().map(|p| p.auto_seed).unwrap_or(true);
+    let prev_dir = existing
+        .as_ref()
+        .filter(|p| !same_path(&p.dir, &dir))
+        .map(|p| p.dir.clone());
+    let merged_files = if !files.is_empty() {
+        files
+    } else if prev_dir.is_none() {
+        existing.as_ref().map(|p| p.files.clone()).unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let merged_name = name.or_else(|| existing.as_ref().and_then(|p| p.name.clone()));
+    let merged_id = id.or_else(|| existing.as_ref().and_then(|p| p.id.clone()));
+    let final_key = pack_key(merged_id.as_deref(), merged_name.as_deref(), root);
+
+    packs.retain(|p| {
+        if same_path(&p.dir, &dir) || p.key == final_key || p.key == key {
+            return false;
+        }
+        if let Some(ref ex) = existing {
+            if p.key == ex.key {
+                return false;
+            }
+        }
+        true
+    });
+
+    let rec = InstalledPack {
+        key: final_key,
+        root: root.to_string(),
+        id: merged_id,
+        name: merged_name,
+        dir,
+        version,
+        files: merged_files,
+        auto_seed,
+        updated_at: SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    };
+    packs.insert(0, rec.clone());
+    packs.truncate(200);
+    write_installed_packs_unlocked(swarm_dir, packs);
+    (rec, prev_dir)
+}
+
+/// Registers (or relocates) a pack from a user-selected `version.kittyconnect`
+/// file path. Returns `(pack, old_dir_if_moved)`.
+pub fn register_located_version_file(
+    swarm_dir: &Path,
+    version_file: &Path,
+) -> Result<(InstalledPack, Option<PathBuf>), String> {
+    let fname = version_file
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_default();
+    if !fname.eq_ignore_ascii_case(VERSION_FILE) {
+        return Err(format!("Please choose a file named {VERSION_FILE}."));
+    }
+    let spec = read_version_file_path(version_file)
+        .ok_or_else(|| format!("Couldn't read a valid version from {}.", version_file.display()))?;
+    let dir = version_file
+        .parent()
+        .ok_or_else(|| "Selected file has no parent folder.".to_string())?
+        .to_path_buf();
+    let root = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "Pack".into());
+    Ok(save_installed_pack(
+        swarm_dir,
+        &root,
+        spec.id,
+        spec.name,
+        dir,
+        spec.version,
+        Vec::new(),
+    ))
+}
+
+/// Result of merging auto-discovered `version.kittyconnect` files into `packs.json`.
+#[derive(Clone, Debug, Default)]
+pub struct ScanMergeResult {
+    /// Brand-new packs discovered on disk.
+    pub discovered: Vec<InstalledPack>,
+    /// Existing packs whose saved folder went missing and were automatically relocated:
+    /// `(updated_pack, old_dir)`.
+    pub relocated: Vec<(InstalledPack, PathBuf)>,
+    /// Existing packs confirmed intact at their current location.
+    pub confirmed: usize,
+    /// Alternate duplicate copies found on disk for a pack key (`pack_key -> dirs`).
+    pub alternates: HashMap<String, Vec<PathBuf>>,
+}
+
+fn path_penalty(dir: &Path) -> u8 {
+    let s = dir.to_string_lossy().to_ascii_lowercase();
+    if s.contains("$recycle.bin") || s.contains("/.trash") || s.contains("\\trash\\") {
+        3
+    } else if s.contains("backup") || s.contains("\\temp\\") || s.contains("/tmp/") || s.contains("old") {
+        2
+    } else {
+        0
+    }
+}
+
+fn dir_mtime_secs(ver_path: &Path) -> u64 {
+    std::fs::metadata(ver_path)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Merges a list of discovered `version.kittyconnect` file paths into `packs.json`.
+///
+/// - Never overwrites an already-valid user-chosen path in `packs.json`.
+/// - Automatically relocates missing/moved packs when a matching `id`/`name`/`root` is found.
+/// - Picks the highest version (then newest mtime, avoiding backup/temp paths) if multiple copies exist.
+pub fn register_scanned_version_files(swarm_dir: &Path, found_files: &[PathBuf]) -> ScanMergeResult {
+    struct Cand {
+        ver_path: PathBuf,
+        dir: PathBuf,
+        root: String,
+        spec: VersionSpec,
+        mtime: u64,
+        penalty: u8,
+    }
+
+    let mut seen_dirs: HashSet<String> = HashSet::new();
+    let mut groups: HashMap<String, Vec<Cand>> = HashMap::new();
+
+    for vf in found_files {
+        let Some(spec) = read_version_file_path(vf) else { continue };
+        let Some(dir) = vf.parent().map(|p| p.to_path_buf()) else { continue };
+        let norm_dir = dir.to_string_lossy().to_ascii_lowercase();
+        if !seen_dirs.insert(norm_dir) {
+            continue;
+        }
+        let root = dir
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "Pack".into());
+        let gkey = pack_key(spec.id.as_deref(), spec.name.as_deref(), &root);
+        let mtime = dir_mtime_secs(vf);
+        let penalty = path_penalty(&dir);
+        groups.entry(gkey).or_default().push(Cand {
+            ver_path: vf.clone(),
+            dir,
+            root,
+            spec,
+            mtime,
+            penalty,
+        });
+    }
+
+    let _g = pack_store_lock().lock().unwrap();
+    let mut packs = load_installed_packs_unlocked(swarm_dir);
+    let mut result = ScanMergeResult::default();
+    let mut dirty = false;
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+
+    for (_gkey, mut cands) in groups {
+        // Rank best candidate first: lowest penalty -> highest version -> newest mtime.
+        cands.sort_by(|a, b| {
+            a.penalty
+                .cmp(&b.penalty)
+                .then_with(|| compare_versions(&b.spec.version, &a.spec.version))
+                .then_with(|| b.mtime.cmp(&a.mtime))
+        });
+
+        let sample = &cands[0];
+        let existing_idx = find_matching_index(
+            &packs,
+            sample.spec.id.as_deref(),
+            sample.spec.name.as_deref(),
+            &sample.root,
+        )
+        .or_else(|| {
+            cands
+                .iter()
+                .find_map(|c| packs.iter().position(|p| same_path(&p.dir, &c.dir)))
+        });
+
+        if let Some(idx) = existing_idx {
+            let cur_dir = packs[idx].dir.clone();
+            // If current saved dir is still valid on disk, keep it (don't clobber user choice).
+            if let Some(cur_cand) = cands.iter().find(|c| same_path(&c.dir, &cur_dir)) {
+                let p = &mut packs[idx];
+                if p.version != cur_cand.spec.version
+                    || p.id != cur_cand.spec.id
+                    || p.name != cur_cand.spec.name
+                {
+                    p.version = cur_cand.spec.version.clone();
+                    if cur_cand.spec.id.is_some() {
+                        p.id = cur_cand.spec.id.clone();
+                    }
+                    if cur_cand.spec.name.is_some() {
+                        p.name = cur_cand.spec.name.clone();
+                    }
+                    p.key = pack_key(p.id.as_deref(), p.name.as_deref(), &p.root);
+                    p.updated_at = now;
+                    dirty = true;
+                }
+                let pkey = p.key.clone();
+                let alts: Vec<PathBuf> = cands
+                    .iter()
+                    .filter(|c| !same_path(&c.dir, &cur_dir))
+                    .map(|c| c.dir.clone())
+                    .collect();
+                if !alts.is_empty() {
+                    result.alternates.insert(pkey, alts);
+                }
+                result.confirmed += 1;
+            } else if read_version_file(&cur_dir).is_some() {
+                // Saved dir exists & valid even if scan didn't cover its volume.
+                let pkey = packs[idx].key.clone();
+                let alts: Vec<PathBuf> = cands.iter().map(|c| c.dir.clone()).collect();
+                if !alts.is_empty() {
+                    result.alternates.insert(pkey, alts);
+                }
+                result.confirmed += 1;
+            } else {
+                // Saved dir went missing -> relocate automatically to best discovered copy!
+                let best = &cands[0];
+                let old_dir = packs[idx].dir.clone();
+                let p = &mut packs[idx];
+                p.dir = best.dir.clone();
+                p.root = best.root.clone();
+                p.version = best.spec.version.clone();
+                if best.spec.id.is_some() {
+                    p.id = best.spec.id.clone();
+                }
+                if best.spec.name.is_some() {
+                    p.name = best.spec.name.clone();
+                }
+                p.key = pack_key(p.id.as_deref(), p.name.as_deref(), &p.root);
+                p.updated_at = now;
+                let updated = p.clone();
+                let alts: Vec<PathBuf> = cands[1..].iter().map(|c| c.dir.clone()).collect();
+                if !alts.is_empty() {
+                    result.alternates.insert(updated.key.clone(), alts);
+                }
+                result.relocated.push((updated, old_dir));
+                dirty = true;
+            }
+        } else {
+            let best = &cands[0];
+            let _ = &best.ver_path;
+            let key = pack_key(best.spec.id.as_deref(), best.spec.name.as_deref(), &best.root);
+            let rec = InstalledPack {
+                key: key.clone(),
+                root: best.root.clone(),
+                id: best.spec.id.clone(),
+                name: best.spec.name.clone(),
+                dir: best.dir.clone(),
+                version: best.spec.version.clone(),
+                files: Vec::new(),
+                auto_seed: true,
+                updated_at: now,
+            };
+            let alts: Vec<PathBuf> = cands[1..].iter().map(|c| c.dir.clone()).collect();
+            if !alts.is_empty() {
+                result.alternates.insert(key, alts);
+            }
+            packs.insert(0, rec.clone());
+            result.discovered.push(rec);
+            dirty = true;
+        }
+    }
+
+    if dirty {
+        packs.truncate(200);
+        write_installed_packs_unlocked(swarm_dir, packs);
+    }
+    result
+}
+
+pub fn set_pack_auto_seed(swarm_dir: &Path, key: &str, auto_seed: bool) -> Option<InstalledPack> {
+    let _g = pack_store_lock().lock().unwrap();
+    let mut packs = load_installed_packs_unlocked(swarm_dir);
+    let mut updated = None;
+    for p in &mut packs {
+        if p.key == key {
+            p.auto_seed = auto_seed;
+            updated = Some(p.clone());
+            break;
+        }
+    }
+    if updated.is_some() {
+        write_installed_packs_unlocked(swarm_dir, packs);
+    }
+    updated
+}
+
+pub fn remove_installed_pack(swarm_dir: &Path, key: &str) -> Option<InstalledPack> {
+    let _g = pack_store_lock().lock().unwrap();
+    let mut packs = load_installed_packs_unlocked(swarm_dir);
+    let idx = packs.iter().position(|p| p.key == key)?;
+    let removed = packs.remove(idx);
+    write_installed_packs_unlocked(swarm_dir, packs);
+    Some(removed)
+}
+
+/// Checks if a tracked pack's directory still exists and contains a valid `version.kittyconnect`.
+pub fn pack_dir_status(pack: &InstalledPack) -> (bool, Option<VersionSpec>) {
+    if !pack.dir.is_dir() {
+        return (false, None);
+    }
+    match read_version_file(&pack.dir) {
+        Some(spec) => {
+            if ids_conflict(pack.id.as_deref(), spec.id.as_deref()) {
+                (false, None)
+            } else {
+                (true, Some(spec))
+            }
+        }
+        None => (false, None),
     }
 }
 
@@ -934,7 +1387,11 @@ pub struct PackDiff {
     pub remote_version: String,
     pub local_version: Option<String>,
     pub id: Option<String>,
+    pub name: Option<String>,
     pub target_dir: PathBuf,
+    /// When this pack was previously tracked at another folder that no longer exists
+    /// (user moved or renamed it), so the UI can offer Auto-find / Locate before redownloading.
+    pub missing_prev_dir: Option<PathBuf>,
     /// When the user has an older `<root>.zip` on disk that wasn't unzipped yet,
     /// unchanged files can be unpacked locally from it instead of re-downloaded.
     pub local_zip: Option<PathBuf>,
@@ -984,18 +1441,30 @@ pub fn compute_pack_diff(
     let spec = VersionSpec {
         version: manifest.version.clone(),
         id: manifest.id.clone(),
+        name: manifest.name.clone(),
         ignore: manifest.ignore.clone(),
     };
-    let installed = find_installed_pack(swarm_dir, manifest.id.as_deref(), &manifest.root);
+    let installed = find_installed_pack(
+        swarm_dir,
+        manifest.id.as_deref(),
+        manifest.name.as_deref(),
+        &manifest.root,
+    );
 
     let safe_root = crate::share::safe_relative(&manifest.root).unwrap_or_else(|| PathBuf::from("Pack"));
     let default_dir = inbox.join(&safe_root);
+    let mut missing_prev_dir: Option<PathBuf> = None;
     let target_dir = if let Some(d) = custom_dir {
         d.to_path_buf()
     } else if let Some(ref rec) = installed {
-        if rec.dir.is_dir() {
+        let dir_valid = rec.dir.is_dir()
+            && read_version_file(&rec.dir)
+                .map(|s| !ids_conflict(manifest.id.as_deref(), s.id.as_deref()))
+                .unwrap_or(true);
+        if dir_valid {
             rec.dir.clone()
         } else {
+            missing_prev_dir = Some(rec.dir.clone());
             default_dir.clone()
         }
     } else {
@@ -1123,7 +1592,7 @@ pub fn compute_pack_diff(
     // Identify files removed since the previously installed version (ONLY from our tracked list).
     let mut removed_rels = Vec::new();
     if let Some(ref rec) = installed {
-        if rec.dir == target_dir {
+        if same_path(&rec.dir, &target_dir) {
             for prev_rel in &rec.files {
                 let norm = normalize_rel(prev_rel);
                 if is_version_rel(&norm) || spec.is_ignored(&norm) {
@@ -1175,7 +1644,9 @@ pub fn compute_pack_diff(
         remote_version: manifest.version.clone(),
         local_version,
         id: manifest.id.clone(),
+        name: manifest.name.clone(),
         target_dir,
+        missing_prev_dir,
         local_zip,
         status,
         changed_ids,
@@ -1328,16 +1799,26 @@ mod tests {
         let s1 = VersionSpec::parse("1.0\n").unwrap();
         assert_eq!(s1.version, "1.0");
         assert_eq!(s1.id, None);
+        assert_eq!(s1.name, None);
         assert!(s1.ignore.is_empty());
 
-        let s2 = VersionSpec::parse("\u{FEFF}# pack info\nversion = 1.2.3\nid = skyblock\nignore = saves/**, options.txt\n").unwrap();
+        let s2 = VersionSpec::parse(
+            "\u{FEFF}# pack info\nversion = 1.2.3\nid = game12\nname = Game 12\nignore = saves/**, options.txt\n",
+        )
+        .unwrap();
         assert_eq!(s2.version, "1.2.3");
-        assert_eq!(s2.id.as_deref(), Some("skyblock"));
+        assert_eq!(s2.id.as_deref(), Some("game12"));
+        assert_eq!(s2.name.as_deref(), Some("Game 12"));
         assert_eq!(s2.ignore, vec!["saves/**", "options.txt"]);
         assert!(s2.is_ignored("saves/world1/level.dat"));
         assert!(s2.is_ignored("config/options.txt"));
         assert!(!s2.is_ignored("mods/a.jar"));
         assert!(!s2.is_ignored("version.kittyconnect"));
+
+        let formatted = s2.format();
+        let reparsed = VersionSpec::parse(&formatted).unwrap();
+        assert_eq!(reparsed, s2);
+        assert_eq!(slugify_id("Game 12!").as_deref(), Some("game-12"));
     }
 
     #[test]
@@ -1410,6 +1891,7 @@ mod tests {
             root: "Modpack".into(),
             version: "1.0".into(),
             id: None,
+            name: None,
             ignore: vec![],
             entries: vec![
                 PackManifestEntry {
@@ -1458,6 +1940,84 @@ mod tests {
         let extracted = extract_unchanged_from_local_zip(&old_zip, &diff.target_dir, &diff.local_zip_extract, &stop).unwrap();
         assert_eq!(extracted, 1);
         assert_eq!(std::fs::read(diff.target_dir.join("mods/same.jar")).unwrap(), b"unchanged-content");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locates_relocates_and_resolves_moved_renamed_pack_by_id() {
+        let dir = tmp_dir("relocate");
+        let inbox = dir.join("downloads");
+        let swarm_dir = inbox.join(".swarm");
+        std::fs::create_dir_all(&swarm_dir).unwrap();
+
+        // 1. User initially has Game 12 at dir/old/Game12.
+        let old_dir = dir.join("old/Game12");
+        std::fs::create_dir_all(&old_dir).unwrap();
+        let old_ver = old_dir.join("version.kittyconnect");
+        std::fs::write(&old_ver, b"version=1.0\nid=game12\nname=Game 12\n").unwrap();
+        std::fs::write(old_dir.join("data.bin"), b"unchanged-bytes").unwrap();
+
+        let (rec, prev) = register_located_version_file(&swarm_dir, &old_ver).unwrap();
+        assert_eq!(rec.id.as_deref(), Some("game12"));
+        assert_eq!(rec.name.as_deref(), Some("Game 12"));
+        assert!(rec.auto_seed);
+        assert!(prev.is_none());
+
+        // 2. User moves and renames the folder to dir/elsewhere/TotallyRenamed.
+        let new_dir = dir.join("elsewhere/TotallyRenamed");
+        std::fs::create_dir_all(new_dir.parent().unwrap()).unwrap();
+        std::fs::rename(&old_dir, &new_dir).unwrap();
+
+        // Before scanning, compute_pack_diff flags missing_prev_dir instead of silently losing it.
+        let manifest_v2 = PackManifest {
+            root: "Game12-Release".into(),
+            version: "2.0".into(),
+            id: Some("game12".into()),
+            name: Some("Game 12".into()),
+            ignore: vec![],
+            entries: vec![
+                PackManifestEntry {
+                    id: 1,
+                    rel: "version.kittyconnect".into(),
+                    name: "Game12-Release/version.kittyconnect".into(),
+                    size: 36,
+                    sha256: swarm::hex(&Sha256::digest(b"version=2.0\nid=game12\nname=Game 12\n")),
+                },
+                PackManifestEntry {
+                    id: 2,
+                    rel: "data.bin".into(),
+                    name: "Game12-Release/data.bin".into(),
+                    size: 15,
+                    sha256: swarm::hex(&Sha256::digest(b"unchanged-bytes")),
+                },
+            ],
+        };
+        let stop = AtomicBool::new(false);
+        let diff_missing = compute_pack_diff(&manifest_v2, &inbox, None, &swarm_dir, &stop);
+        assert_eq!(diff_missing.missing_prev_dir.as_deref(), Some(old_dir.as_path()));
+
+        // 3. Auto-scan discovers the moved copy (plus an older backup copy) -> relocates to new_dir!
+        let backup_dir = dir.join("backups/Game12-old");
+        std::fs::create_dir_all(&backup_dir).unwrap();
+        std::fs::write(backup_dir.join("version.kittyconnect"), b"version=0.8\nid=game12\nname=Game 12\n").unwrap();
+
+        let merged = register_scanned_version_files(
+            &swarm_dir,
+            &[backup_dir.join("version.kittyconnect"), new_dir.join("version.kittyconnect")],
+        );
+        assert_eq!(merged.relocated.len(), 1);
+        assert_eq!(merged.relocated[0].0.dir, new_dir);
+        assert_eq!(merged.relocated[0].1, old_dir);
+        assert_eq!(merged.alternates.get("id:game12").map(|v| v.len()), Some(1));
+
+        // 4. Now compute_pack_diff resolves straight to new_dir and skips unchanged data.bin!
+        let diff_found = compute_pack_diff(&manifest_v2, &inbox, None, &swarm_dir, &stop);
+        assert!(diff_found.missing_prev_dir.is_none());
+        assert_eq!(diff_found.target_dir, new_dir);
+        assert_eq!(diff_found.local_version.as_deref(), Some("1.0"));
+        assert_eq!(diff_found.unchanged_ids, vec![2]);
+        assert_eq!(diff_found.changed_ids, vec![1]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
