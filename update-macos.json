@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.23.1",
-      "published": "2026-12-31T23:53:04Z",
-      "notes": "## What's Changed\n* v0.23.1: Fix UI freeze and crash on large folders (Unreal projects, etc.) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/37\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.0...v0.23.1",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.1",
+      "version": "0.24.0",
+      "published": "2027-01-01T06:37:02Z",
+      "notes": "## What's Changed\n* Add pack auto-discovery (NTFS MFT), auto-seeding, and custom download folders (v0.24.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/38\n* Fix cross-drive file save in download_v1 on Windows by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/39\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.1...v0.24.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.24.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.1/KittyConnect-macos.zip",
-        "size": 19168514,
-        "sha256": "265d59cfa6b84e3c8c84364a4f8c296d45c402d2314148ad319725ddf062e4e1"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.24.0/KittyConnect-macos.zip",
+        "size": 19263352,
+        "sha256": "c9de77fbdb6e80681cb466ed5efd6bcd6a7d60f796bc5fb4226a7cc7392e9445"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "5cd1837750f869aa437a4c54da42dba3437a82715b78cbcf7cf6d4ccf48fd077"
+          "sha256": "79a15ba64f4f754e77442df55c969497ba6d0ea96d9e805d727f1360cd913856"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "895ec19d277b1e4401fe974ebee85e93d5c1c667dabd50d1a6ba3f453b15e3f7"
+          "sha256": "df18575eb42903bee1f776a1fe341e9d7e65e7a16abca7dca40046fd5e6559af"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 13088160,
-          "sha256": "84b36dc1dfb48b657c627bcb5fc63c7a97278f6ad4ee185e90f6e0fc3ef0d68d"
+          "size": 13268720,
+          "sha256": "a8cc97781bb0905510b28ef427b21c9a7ca44d414a20942779049723036cb9bb"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "18e68d3052044f25a83502ac2ff574d3178bbb117c6d2ccfabb4bd2b8c39eec4"
+          "sha256": "e106619d96c82e23c8f031550f35364caac55e0943a31936100f782ba3a59500"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.23.1",
-      "published": "2026-12-31T23:53:04Z",
-      "notes": "## What's Changed\n* v0.23.1: Fix UI freeze and crash on large folders (Unreal projects, etc.) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/37\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.0...v0.23.1",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.23.1",
+      "version": "0.24.0",
+      "published": "2027-01-01T06:37:02Z",
+      "notes": "## What's Changed\n* Add pack auto-discovery (NTFS MFT), auto-seeding, and custom download folders (v0.24.0) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/38\n* Fix cross-drive file save in download_v1 on Windows by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/39\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.23.1...v0.24.0",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.24.0",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.23.1/KittyConnect-macos.zip",
-        "size": 19168514,
-        "sha256": "265d59cfa6b84e3c8c84364a4f8c296d45c402d2314148ad319725ddf062e4e1"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.24.0/KittyConnect-macos.zip",
+        "size": 19263352,
+        "sha256": "c9de77fbdb6e80681cb466ed5efd6bcd6a7d60f796bc5fb4226a7cc7392e9445"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "5cd1837750f869aa437a4c54da42dba3437a82715b78cbcf7cf6d4ccf48fd077"
+          "sha256": "79a15ba64f4f754e77442df55c969497ba6d0ea96d9e805d727f1360cd913856"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "895ec19d277b1e4401fe974ebee85e93d5c1c667dabd50d1a6ba3f453b15e3f7"
+          "sha256": "df18575eb42903bee1f776a1fe341e9d7e65e7a16abca7dca40046fd5e6559af"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
-          "size": 13088160,
-          "sha256": "84b36dc1dfb48b657c627bcb5fc63c7a97278f6ad4ee185e90f6e0fc3ef0d68d"
+          "size": 13268720,
+          "sha256": "a8cc97781bb0905510b28ef427b21c9a7ca44d414a20942779049723036cb9bb"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "18e68d3052044f25a83502ac2ff574d3178bbb117c6d2ccfabb4bd2b8c39eec4"
+          "sha256": "e106619d96c82e23c8f031550f35364caac55e0943a31936100f782ba3a59500"
         },
         {
           "path": "Start KittyConnect.command",
