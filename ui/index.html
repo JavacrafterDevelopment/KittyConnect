@@ -405,26 +405,40 @@ ignore=saves/**, options.txt</pre>
                 </div>
                 <div class="filelist saved-list on" id="recv-saved"></div>
               </div>
-              <div class="saved-strip" id="tracked-packs-wrap">
-                <div class="saved-head">
-                  <span class="field-label">Tracked packs</span>
-                  <span class="meta" id="tracked-packs-meta"></span>
-                  <span class="grow"></span>
-                  <button class="btn small primary" id="packs-scan-pc" title="Fast NTFS / Spotlight scan for version.kittyconnect files on your PC (does not save an NTFS table)">Scan PC</button>
-                  <button class="btn small ghost" id="packs-locate-manual" title="Pick a version.kittyconnect file manually">Locate manually…</button>
-                </div>
-                <div class="tracked-packs-note hide" id="tracked-packs-note"></div>
-                <div class="pack-list" id="tracked-packs"></div>
-              </div>
-              <div class="saved-strip hide" id="swarm-seeds-wrap">
-                <div class="saved-head">
-                  <span class="field-label">Seeding to hub</span>
-                  <span class="meta" id="swarm-seeds-meta"></span>
-                  <span class="grow"></span>
-                </div>
-                <div class="filelist saved-list on" id="swarm-seeds"></div>
-              </div>
               <div class="logbox" data-log="recv"></div>
+            </div>
+          </div>
+
+          <!-- Dedicated Seeding area -->
+          <div class="card seed-card" id="seed-card">
+            <div class="card-head">
+              <h3>Seeding</h3>
+              <span class="row">
+                <span class="meta" id="swarm-seeds-meta"></span>
+                <span class="pill" id="seed-pill"><span class="dot"></span><span class="pill-text">Off</span></span>
+              </span>
+            </div>
+
+            <div class="saved-strip" id="tracked-packs-wrap">
+              <div class="saved-head">
+                <span class="field-label">Tracked packs</span>
+                <span class="meta" id="tracked-packs-meta"></span>
+                <span class="grow"></span>
+                <button class="btn small primary" id="packs-scan-pc" title="Fast NTFS / Spotlight scan for version.kittyconnect files on your PC (does not save an NTFS table)">Scan PC</button>
+                <button class="btn small ghost" id="packs-locate-manual" title="Pick a version.kittyconnect file manually">Locate manually…</button>
+              </div>
+              <div class="tracked-packs-note hide" id="tracked-packs-note"></div>
+              <div class="pack-list" id="tracked-packs"></div>
+            </div>
+
+            <div class="saved-strip" id="swarm-seeds-wrap">
+              <div class="saved-head">
+                <span class="field-label">Seeded files</span>
+                <span class="meta" id="swarm-seeds-count"></span>
+                <span class="grow"></span>
+              </div>
+              <div class="pack-note" id="swarm-seeds-empty">Nothing seeding yet. Files you download or tracked packs in a live Hub show up here while seeding to friends.</div>
+              <div class="filelist seed-list on hide" id="swarm-seeds"></div>
             </div>
           </div>
         </div>

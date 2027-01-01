@@ -89,11 +89,13 @@ pub fn is_swarm_id(s: &str) -> bool {
 }
 
 pub fn choose_chunk_size(total: u64) -> u64 {
-    if total <= 2 * 1024 * 1024 {
+    if total <= 1024 * 1024 {
         total.max(1)
-    } else if total <= 32 * 1024 * 1024 {
+    } else if total <= 16 * 1024 * 1024 * 1024 {
+        // 1 MiB pieces (Steam-style) so large game/pack updates only transfer changed pieces.
         1024 * 1024
     } else {
+        // 4 MiB above 16 GiB so the JSON piece manifest stays compact under MAX_MANIFEST_LINE.
         4 * 1024 * 1024
     }
 }
@@ -874,11 +876,14 @@ pub struct HubSwarmInfo {
 
 // --------------------------------------------------------- Upload tracking
 
+const UPLOAD_PEER_TTL: Duration = Duration::from_secs(4);
+
 #[derive(Clone, Debug, Default)]
 pub struct SwarmUploadStat {
     pub uploaded_bytes: u64,
     pub active_peers: usize,
     pub bps: f64,
+    pub peer_names: Vec<String>,
 }
 
 struct UploadMeter {
@@ -887,22 +892,56 @@ struct UploadMeter {
     bps: f64,
     total_uploaded: u64,
     active_conns: usize,
+    active_peers: HashMap<String, usize>,
+    recent_peers: HashMap<String, Instant>,
 }
 
 impl UploadMeter {
     fn new() -> UploadMeter {
-        UploadMeter { at: Instant::now(), bytes_in_window: 0, bps: 0.0, total_uploaded: 0, active_conns: 0 }
+        UploadMeter {
+            at: Instant::now(),
+            bytes_in_window: 0,
+            bps: 0.0,
+            total_uploaded: 0,
+            active_conns: 0,
+            active_peers: HashMap::new(),
+            recent_peers: HashMap::new(),
+        }
     }
 
-    fn record(&mut self, n: u64) {
+    fn note_start(&mut self, peer_name: &str) {
+        self.active_conns += 1;
+        if !peer_name.is_empty() {
+            *self.active_peers.entry(peer_name.to_string()).or_insert(0) += 1;
+            self.recent_peers.insert(peer_name.to_string(), Instant::now());
+        }
+    }
+
+    fn record(&mut self, n: u64, peer_name: &str) {
         self.total_uploaded = self.total_uploaded.saturating_add(n);
         self.bytes_in_window = self.bytes_in_window.saturating_add(n);
+        if !peer_name.is_empty() {
+            self.recent_peers.insert(peer_name.to_string(), Instant::now());
+        }
         let dt = self.at.elapsed().as_secs_f64();
         if dt >= 0.4 {
             let rate = self.bytes_in_window as f64 / dt;
             self.bps = if self.bps == 0.0 { rate } else { self.bps * 0.5 + rate * 0.5 };
             self.bytes_in_window = 0;
             self.at = Instant::now();
+        }
+    }
+
+    fn note_end(&mut self, peer_name: &str) {
+        self.active_conns = self.active_conns.saturating_sub(1);
+        if !peer_name.is_empty() {
+            if let Some(c) = self.active_peers.get_mut(peer_name) {
+                *c = c.saturating_sub(1);
+                if *c == 0 {
+                    self.active_peers.remove(peer_name);
+                }
+            }
+            self.recent_peers.insert(peer_name.to_string(), Instant::now());
         }
     }
 
@@ -917,6 +956,22 @@ impl UploadMeter {
             self.at = Instant::now();
         }
         self.bps
+    }
+
+    fn current_peer_names(&mut self) -> Vec<String> {
+        let now = Instant::now();
+        self.recent_peers
+            .retain(|k, t| self.active_peers.contains_key(k) || now.duration_since(*t) <= UPLOAD_PEER_TTL);
+        let mut names: Vec<String> = self
+            .active_peers
+            .keys()
+            .chain(self.recent_peers.keys())
+            .cloned()
+            .collect::<HashSet<_>>()
+            .into_iter()
+            .collect();
+        names.sort_by_key(|n| n.to_ascii_lowercase());
+        names
     }
 }
 
@@ -1147,36 +1202,43 @@ impl SwarmRegistry {
     pub fn upload_stat(&self, swarm_id: &str) -> SwarmUploadStat {
         let mut map = self.uploads.lock().unwrap();
         match map.get_mut(swarm_id) {
-            Some(m) => SwarmUploadStat { uploaded_bytes: m.total_uploaded, active_peers: m.active_conns, bps: m.current_bps() },
+            Some(m) => SwarmUploadStat {
+                uploaded_bytes: m.total_uploaded,
+                active_peers: m.active_conns,
+                bps: m.current_bps(),
+                peer_names: m.current_peer_names(),
+            },
             None => SwarmUploadStat::default(),
         }
     }
 
     pub fn global_upload_stat(&self) -> SwarmUploadStat {
         let mut m = self.global_upload.lock().unwrap();
-        SwarmUploadStat { uploaded_bytes: m.total_uploaded, active_peers: m.active_conns, bps: m.current_bps() }
-    }
-
-    fn note_upload_start(&self, swarm_id: &str) {
-        self.global_upload.lock().unwrap().active_conns += 1;
-        let mut map = self.uploads.lock().unwrap();
-        map.entry(swarm_id.to_string()).or_insert_with(UploadMeter::new).active_conns += 1;
-    }
-
-    fn note_upload_bytes(&self, swarm_id: &str, n: u64) {
-        self.global_upload.lock().unwrap().record(n);
-        let mut map = self.uploads.lock().unwrap();
-        map.entry(swarm_id.to_string()).or_insert_with(UploadMeter::new).record(n);
-    }
-
-    fn note_upload_end(&self, swarm_id: &str) {
-        {
-            let mut g = self.global_upload.lock().unwrap();
-            g.active_conns = g.active_conns.saturating_sub(1);
+        SwarmUploadStat {
+            uploaded_bytes: m.total_uploaded,
+            active_peers: m.active_conns,
+            bps: m.current_bps(),
+            peer_names: m.current_peer_names(),
         }
+    }
+
+    fn note_upload_start(&self, swarm_id: &str, peer_name: &str) {
+        self.global_upload.lock().unwrap().note_start(peer_name);
+        let mut map = self.uploads.lock().unwrap();
+        map.entry(swarm_id.to_string()).or_insert_with(UploadMeter::new).note_start(peer_name);
+    }
+
+    fn note_upload_bytes(&self, swarm_id: &str, n: u64, peer_name: &str) {
+        self.global_upload.lock().unwrap().record(n, peer_name);
+        let mut map = self.uploads.lock().unwrap();
+        map.entry(swarm_id.to_string()).or_insert_with(UploadMeter::new).record(n, peer_name);
+    }
+
+    fn note_upload_end(&self, swarm_id: &str, peer_name: &str) {
+        self.global_upload.lock().unwrap().note_end(peer_name);
         let mut map = self.uploads.lock().unwrap();
         if let Some(m) = map.get_mut(swarm_id) {
-            m.active_conns = m.active_conns.saturating_sub(1);
+            m.note_end(peer_name);
         }
     }
 
@@ -1294,6 +1356,8 @@ struct SwarmReq {
     swarm: String,
     #[serde(default)]
     idx: usize,
+    #[serde(default)]
+    name: String,
 }
 
 fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<AtomicBool>) -> std::io::Result<()> {
@@ -1458,8 +1522,9 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                     continue;
                 }
 
+                let peer_name = crate::peers::clean_name(&req.name);
                 write_json(&mut writer, &json!({ "ok": true, "idx": req.idx, "len": len }))?;
-                registry.note_upload_start(&req.swarm);
+                registry.note_upload_start(&req.swarm, &peer_name);
                 let mut sent = 0u64;
                 let mut aborted = false;
                 while sent < len {
@@ -1485,12 +1550,12 @@ fn serve_swarm_conn(stream: TcpStream, registry: Arc<SwarmRegistry>, stop: Arc<A
                         break;
                     }
                     sent += n as u64;
-                    registry.note_upload_bytes(&req.swarm, n as u64);
+                    registry.note_upload_bytes(&req.swarm, n as u64, &peer_name);
                 }
                 // Close file handle before releasing part_guard so Windows rename can proceed.
                 drop(file);
                 drop(part_guard);
-                registry.note_upload_end(&req.swarm);
+                registry.note_upload_end(&req.swarm, &peer_name);
                 if aborted || writer.flush().is_err() {
                     break;
                 }
@@ -1583,6 +1648,7 @@ pub fn fetch_manifest_from_peer(port: u16, expected_id: &str) -> Result<Manifest
 #[derive(Clone, Debug)]
 pub struct PeerEndpoint {
     pub key: String,
+    pub name: String,
     pub port: u16,
     pub direct: bool,
     pub complete: bool,
@@ -1605,9 +1671,11 @@ pub type PeerList = Arc<Mutex<Vec<PeerEndpoint>>>;
 pub struct SwarmProgress {
     pub done: u64,
     pub total: u64,
+    pub reused_bytes: u64,
     pub conns: usize,
     pub peers: usize,
     pub direct_peers: usize,
+    pub peer_names: Vec<String>,
     pub retrying: bool,
     pub wait: u64,
     pub reason: String,
@@ -1644,6 +1712,7 @@ struct PeerState {
     bits_fetching: bool,
     bps: f64,
     active_workers: usize,
+    last_delivered: Option<Instant>,
     failures: u32,
     backoff_until: Option<Instant>,
     banned: bool,
@@ -1661,6 +1730,7 @@ impl PeerState {
             // Optimistic starting score so newly discovered peers get tried quickly.
             bps: 8.0 * 1024.0 * 1024.0,
             active_workers: 0,
+            last_delivered: None,
             failures: 0,
             backoff_until: None,
             banned: false,
@@ -1722,6 +1792,9 @@ impl SwarmDlState {
                 let port_changed = p.endpoint.port != ep.port;
                 p.endpoint.port = ep.port;
                 p.endpoint.direct = ep.direct;
+                if !ep.name.is_empty() {
+                    p.endpoint.name = ep.name.clone();
+                }
                 if port_changed {
                     p.endpoint.kind = ep.kind.clone();
                     p.stopped = false;
@@ -1768,6 +1841,47 @@ impl SwarmDlState {
             }
         }
         (total, direct)
+    }
+
+    fn active_peer_names(&self, now: Instant) -> Vec<String> {
+        let collect_names = |iter: Vec<&str>| -> Vec<String> {
+            let mut seen: HashSet<String> = HashSet::new();
+            let mut out: Vec<String> = Vec::new();
+            for raw in iter {
+                let cleaned = crate::peers::clean_name(raw);
+                if cleaned.is_empty() {
+                    continue;
+                }
+                if seen.insert(cleaned.to_ascii_lowercase()) {
+                    out.push(cleaned);
+                }
+            }
+            out.sort_by_key(|n| n.to_ascii_lowercase());
+            out
+        };
+
+        let active: Vec<&str> = self
+            .peers
+            .values()
+            .filter(|p| {
+                !p.banned
+                    && !p.stopped
+                    && (p.active_workers > 0
+                        || p.last_delivered.is_some_and(|t| now.duration_since(t) <= UPLOAD_PEER_TTL))
+            })
+            .map(|p| p.endpoint.name.as_str())
+            .collect();
+        let names = collect_names(active);
+        if !names.is_empty() {
+            return names;
+        }
+        let fallback: Vec<&str> = self
+            .peers
+            .values()
+            .filter(|p| p.available(now))
+            .map(|p| p.endpoint.name.as_str())
+            .collect();
+        collect_names(fallback)
     }
 
     fn snapshot_info(&self, swarm_id: &str, name: &str) -> SwarmPartInfo {
@@ -1970,6 +2084,111 @@ pub fn download_swarm(
     )
 }
 
+/// Steam-style piece-level delta pre-seeding: scans an existing local file at
+/// `existing_path` sequentially in `manifest.chunk_size` blocks, copies any
+/// SHA-256-verified matching pieces (both in-place and relocated) directly into
+/// `part_path`, and marks them verified in `bits` so only changed pieces are
+/// downloaded over the network.
+fn seed_part_from_existing_file(
+    existing_path: &Path,
+    part_path: &Path,
+    manifest: &Manifest,
+    bits: &mut BitSet,
+    job_cancel: &AtomicBool,
+    session_cancel: &AtomicBool,
+) -> u64 {
+    if existing_path == part_path {
+        return 0;
+    }
+    let chunk_size = manifest.chunk_size;
+    let total = manifest.size;
+    let n_chunks = manifest.num_pieces();
+    if chunk_size == 0 || chunk_size > MAX_CHUNK_LEN || n_chunks <= 1 || bits.is_complete() {
+        return 0;
+    }
+    let Ok(mut src) = File::open(existing_path) else {
+        return 0;
+    };
+    let Ok(mut dst) = OpenOptions::new().write(true).open(part_path) else {
+        return 0;
+    };
+
+    // Map each still-missing piece SHA-256 hash to the target piece indices needing it.
+    let mut needed: HashMap<&str, Vec<usize>> = HashMap::new();
+    for i in 0..n_chunks {
+        if !bits.get(i) {
+            needed.entry(manifest.pieces[i].as_str()).or_default().push(i);
+        }
+    }
+    if needed.is_empty() {
+        return 0;
+    }
+
+    let last_idx = n_chunks - 1;
+    let last_len = chunk_bounds(last_idx, chunk_size, total).1 as usize;
+    let mut buf = vec![0u8; chunk_size as usize];
+    let mut reused = 0u64;
+    let mut old_idx = 0usize;
+
+    let apply_slice = |slice: &[u8], dst: &mut File, bits: &mut BitSet, needed: &mut HashMap<&str, Vec<usize>>, reused: &mut u64| {
+        let mut h = Sha256::new();
+        h.update(slice);
+        let digest = hex(&h.finalize());
+        if let Some(targets) = needed.get_mut(digest.as_str()) {
+            let mut remaining = Vec::new();
+            for &ti in targets.iter() {
+                if bits.get(ti) {
+                    continue;
+                }
+                let (toff, tlen) = chunk_bounds(ti, chunk_size, total);
+                if tlen != slice.len() as u64 {
+                    remaining.push(ti);
+                    continue;
+                }
+                if dst.seek(SeekFrom::Start(toff)).is_ok() && dst.write_all(slice).is_ok() {
+                    bits.set(ti);
+                    *reused = reused.saturating_add(tlen);
+                } else {
+                    remaining.push(ti);
+                }
+            }
+            if remaining.is_empty() {
+                needed.remove(digest.as_str());
+            } else {
+                *targets = remaining;
+            }
+        }
+    };
+
+    loop {
+        if needed.is_empty() || job_cancel.load(Ordering::Relaxed) || session_cancel.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut got = 0usize;
+        while got < buf.len() {
+            match src.read(&mut buf[got..]) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(_) => return reused,
+            }
+        }
+        if got == 0 {
+            break;
+        }
+        apply_slice(&buf[..got], &mut dst, bits, &mut needed, &mut reused);
+        // If the old file is larger than the new file, also check the truncated tail length at the final piece offset.
+        if old_idx == last_idx && last_len > 0 && got > last_len && !bits.get(last_idx) {
+            apply_slice(&buf[..last_len], &mut dst, bits, &mut needed, &mut reused);
+        }
+        old_idx += 1;
+    }
+
+    if reused > 0 {
+        let _ = dst.flush();
+    }
+    reused
+}
+
 /// Same as [`download_swarm`], with `overwrite: true` replacing `<dest>/<rel>`
 /// in place (for `version.kittyconnect` pack updates) instead of creating a
 /// `(1)` duplicate.
@@ -2069,9 +2288,11 @@ pub fn download_swarm_with_overwrite(
             emit(SwarmProgress {
                 done: manifest.size,
                 total: manifest.size,
+                reused_bytes: manifest.size,
                 conns: 1,
                 peers: 1,
                 direct_peers: 1,
+                peer_names: Vec::new(),
                 retrying: false,
                 wait: 0,
                 reason: String::new(),
@@ -2113,6 +2334,35 @@ pub fn download_swarm_with_overwrite(
         };
     }
 
+    // Steam-style delta update: when updating an existing file in place, reuse any
+    // matching SHA-256-verified pieces from disk so only changed pieces are downloaded.
+    let reused_bytes = if overwrite && base_target.is_file() && !init_bits.is_complete() {
+        let r = seed_part_from_existing_file(
+            &base_target,
+            &part_path,
+            &manifest,
+            &mut init_bits,
+            job_cancel,
+            session_cancel,
+        );
+        if r > 0 && crate::share::resume_on() {
+            save_swarm_part_info(
+                &info_path,
+                &SwarmPartInfo {
+                    v: SWARM_PROTO,
+                    swarm_id: swarm_id.clone(),
+                    name: local_name.clone(),
+                    size: total,
+                    chunk_size,
+                    done_bits: init_bits.to_base64(),
+                },
+            );
+        }
+        r
+    } else {
+        0
+    };
+
     let mut verified_bytes = 0u64;
     for i in 0..n_chunks {
         if init_bits.get(i) {
@@ -2122,7 +2372,7 @@ pub fn download_swarm_with_overwrite(
 
     let bits = Arc::new(Mutex::new(init_bits));
 
-    // Already complete from a crash right before rename?
+    // Already complete from a crash right before rename, or 100% reused locally?
     if bits.lock().unwrap().is_complete() {
         let target = if overwrite { base_target.clone() } else { crate::share::unique(&base_target) };
         let fin = if overwrite {
@@ -2155,6 +2405,19 @@ pub fn download_swarm_with_overwrite(
                 added_at: now_secs(),
             });
         }
+        emit(SwarmProgress {
+            done: total,
+            total,
+            reused_bytes,
+            conns: 1,
+            peers: 1,
+            direct_peers: 1,
+            peer_names: Vec::new(),
+            retrying: false,
+            wait: 0,
+            reason: String::new(),
+            need_reconnect: false,
+        });
         return SwarmDownloadOutcome { result: Ok(target), cancelled: false, host_stopped: false, swarm_id };
     }
 
@@ -2265,9 +2528,11 @@ pub fn download_swarm_with_overwrite(
                 SwarmProgress {
                     done: done_bytes,
                     total: st.total,
+                    reused_bytes,
                     conns: st.active_conns,
                     peers: p_total,
                     direct_peers: p_direct,
+                    peer_names: st.active_peer_names(now),
                     retrying,
                     wait: st.next_wait,
                     reason: st.last_err.clone(),
@@ -2601,6 +2866,7 @@ fn run_swarm_worker(
                         "op": "swarm.chunk",
                         "swarm": manifest.swarm_id,
                         "idx": idx,
+                        "name": crate::peers::my_name(),
                     });
                     r.get_mut()
                         .write_all(format!("{ask}\n").as_bytes())
@@ -2744,6 +3010,7 @@ fn run_swarm_worker(
                     }
                     if let Some(p) = st.peers.get_mut(&pkey) {
                         p.active_workers = p.active_workers.saturating_sub(1);
+                        p.last_delivered = Some(Instant::now());
                         p.failures = 0;
                         p.backoff_until = None;
                         if len > 0 && !data.is_empty() {
@@ -3104,8 +3371,8 @@ mod tests {
         reg_d.set_active_hub(Some(hub_id.into()));
 
         let peers: PeerList = Arc::new(Mutex::new(vec![
-            PeerEndpoint { key: "peer-b".into(), port: srv_b.port, direct: true, complete: false, kind: PeerKind::SwarmPeer },
-            PeerEndpoint { key: "peer-c".into(), port: srv_c.port, direct: false, complete: false, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "peer-b".into(), name: "Alice".into(), port: srv_b.port, direct: true, complete: false, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "peer-c".into(), name: "Bob".into(), port: srv_c.port, direct: false, complete: false, kind: PeerKind::SwarmPeer },
         ]));
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3131,8 +3398,16 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), data);
         // Peer D also indexed the completed file for automatic seeding on hub rejoin!
         assert_eq!(reg_d.index().for_hub(hub_id).len(), 1);
-        assert!(reg_b.upload_stat(&manifest.swarm_id).uploaded_bytes >= 3 * 1024 * 1024);
-        assert!(reg_c.upload_stat(&manifest.swarm_id).uploaded_bytes >= 2 * 1024 * 1024);
+        let stat_b = reg_b.upload_stat(&manifest.swarm_id);
+        let stat_c = reg_c.upload_stat(&manifest.swarm_id);
+        assert!(stat_b.uploaded_bytes >= 3 * 1024 * 1024);
+        assert!(stat_c.uploaded_bytes >= 2 * 1024 * 1024);
+        let my_clean = crate::peers::clean_name(&crate::peers::my_name());
+        if !my_clean.is_empty() {
+            assert!(stat_b.peer_names.contains(&my_clean), "seeder B should record downloader name: {:?}", stat_b.peer_names);
+            assert!(stat_c.peer_names.contains(&my_clean), "seeder C should record downloader name: {:?}", stat_c.peer_names);
+            assert!(reg_b.global_upload_stat().peer_names.contains(&my_clean));
+        }
 
         drop(srv_b);
         drop(srv_c);
@@ -3208,8 +3483,8 @@ mod tests {
         let reg_dl = SwarmRegistry::new(SwarmIndex::load(dl_dir.join(".swarm")));
         reg_dl.set_active_hub(Some(hub_id.into()));
         let peers: PeerList = Arc::new(Mutex::new(vec![
-            PeerEndpoint { key: "bad-peer".into(), port: bad_port, direct: true, complete: true, kind: PeerKind::SwarmPeer },
-            PeerEndpoint { key: "clean-peer".into(), port: srv_clean.port, direct: false, complete: true, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "bad-peer".into(), name: "Mallory".into(), port: bad_port, direct: true, complete: true, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "clean-peer".into(), name: "Carol".into(), port: srv_clean.port, direct: false, complete: true, kind: PeerKind::SwarmPeer },
         ]));
 
         let cancel = Arc::new(AtomicBool::new(false));
@@ -3235,6 +3510,155 @@ mod tests {
         assert_eq!(std::fs::read(&saved).unwrap(), data);
 
         drop(srv_clean);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn upload_meter_and_download_state_track_peer_names() {
+        let mut meter = UploadMeter::new();
+        meter.note_start("Zoe");
+        meter.note_start("Alice");
+        meter.record(1024, "Alice");
+        assert_eq!(meter.current_peer_names(), vec!["Alice".to_string(), "Zoe".to_string()]);
+        meter.note_end("Alice");
+        // Recently uploaded peer stays visible briefly between chunks.
+        assert_eq!(meter.current_peer_names(), vec!["Alice".to_string(), "Zoe".to_string()]);
+        // Expired non-active peer drops off while active peer stays.
+        meter.recent_peers.insert("Alice".into(), Instant::now() - UPLOAD_PEER_TTL - Duration::from_secs(1));
+        assert_eq!(meter.current_peer_names(), vec!["Zoe".to_string()]);
+        meter.note_end("Zoe");
+        meter.recent_peers.insert("Zoe".into(), Instant::now() - UPLOAD_PEER_TTL - Duration::from_secs(1));
+        assert!(meter.current_peer_names().is_empty());
+
+        let now = Instant::now();
+        let mut dl = SwarmDlState {
+            bits: Arc::new(Mutex::new(BitSet::new(4))),
+            in_flight: HashMap::new(),
+            inflight_bytes: HashMap::new(),
+            peers: HashMap::new(),
+            verified_bytes: 0,
+            active_conns: 0,
+            retrying_workers: 0,
+            next_wait: 1,
+            last_err: String::new(),
+            retry_started: None,
+            last_progress_at: now,
+            last_save: now,
+            dirty_info: false,
+            fatal: None,
+            n_chunks: 4,
+            chunk_size: 1024 * 1024,
+            total: 4 * 1024 * 1024,
+        };
+        dl.sync_peers(&[
+            PeerEndpoint { key: "p1".into(), name: "Bob".into(), port: 1, direct: true, complete: true, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "p2".into(), name: "Alice".into(), port: 2, direct: false, complete: true, kind: PeerKind::SwarmPeer },
+            PeerEndpoint { key: "p3".into(), name: "Mallory".into(), port: 3, direct: false, complete: true, kind: PeerKind::SwarmPeer },
+        ]);
+        // Before any worker starts, falls back to available peers.
+        assert_eq!(dl.active_peer_names(now), vec!["Alice", "Bob", "Mallory"]);
+        // Once p1 is active and p2 recently delivered (and p3 is banned), only active/recent non-banned peers appear.
+        dl.peers.get_mut("p1").unwrap().active_workers = 1;
+        dl.peers.get_mut("p2").unwrap().last_delivered = Some(now);
+        dl.peers.get_mut("p3").unwrap().banned = true;
+        assert_eq!(dl.active_peer_names(now), vec!["Alice", "Bob"]);
+        // Updating a previously unnamed peer fills its name without dropping state.
+        dl.peers.get_mut("p1").unwrap().active_workers = 0;
+        dl.sync_peers(&[
+            PeerEndpoint { key: "origin".into(), name: "".into(), port: 4, direct: true, complete: true, kind: PeerKind::SwarmPeer },
+        ]);
+        dl.peers.get_mut("origin").unwrap().active_workers = 1;
+        dl.sync_peers(&[
+            PeerEndpoint { key: "origin".into(), name: "HostPC".into(), port: 4, direct: true, complete: true, kind: PeerKind::SwarmPeer },
+        ]);
+        assert_eq!(dl.active_peer_names(now), vec!["HostPC"]);
+    }
+
+    #[test]
+    fn delta_update_reuses_unchanged_1mb_pieces_from_existing_file() {
+        let dir = temp_dir("delta_update");
+        let hub_id = "cccccccccccccccccccccccccccccccc";
+        let one_mb = 1024 * 1024;
+        // 5 MiB v1 file and v2 file where only piece #2 (1 MiB) changed and pieces #0,#1,#3,#4 are unchanged.
+        let mut v1_data = vec![0u8; 5 * one_mb];
+        for (i, b) in v1_data.iter_mut().enumerate() {
+            *b = ((i * 13 + 7) & 0xff) as u8;
+        }
+        let mut v2_data = v1_data.clone();
+        for b in &mut v2_data[2 * one_mb..3 * one_mb] {
+            *b ^= 0x5A;
+        }
+
+        let server_file = dir.join("server_pak.bin");
+        std::fs::write(&server_file, &v2_data).unwrap();
+        let stop = AtomicBool::new(false);
+        let manifest = Manifest::from_file(&server_file, "game.pak", &stop).unwrap();
+        assert_eq!(manifest.chunk_size, one_mb as u64);
+        assert_eq!(manifest.num_pieces(), 5);
+
+        let srv_dir = dir.join("srv");
+        let reg_srv = SwarmRegistry::new(SwarmIndex::load(srv_dir.join(".swarm")));
+        reg_srv.set_active_hub(Some(hub_id.into()));
+        let meta = std::fs::metadata(&server_file).unwrap();
+        reg_srv.register_origin(OriginSource {
+            swarm_id: manifest.swarm_id.clone(),
+            hub_id: hub_id.into(),
+            name: "game.pak".into(),
+            size: manifest.size,
+            chunk_size: manifest.chunk_size,
+            path: server_file.clone(),
+            zip_entry: None,
+            mtime_nanos: mtime_nanos(&meta),
+            manifest: manifest.clone(),
+            from_share: true,
+        });
+        let srv = SwarmServer::start(reg_srv.clone()).unwrap();
+
+        // Client already has v1 on disk at `<dl_dir>/game.pak`.
+        let dl_dir = dir.join("client");
+        std::fs::create_dir_all(&dl_dir).unwrap();
+        let target_path = dl_dir.join("game.pak");
+        std::fs::write(&target_path, &v1_data).unwrap();
+
+        let reg_dl = SwarmRegistry::new(SwarmIndex::load(dl_dir.join(".swarm")));
+        reg_dl.set_active_hub(Some(hub_id.into()));
+        let peers: PeerList = Arc::new(Mutex::new(vec![PeerEndpoint {
+            key: "srv".into(),
+            name: "Seeder".into(),
+            port: srv.port,
+            direct: true,
+            complete: true,
+            kind: PeerKind::SwarmPeer,
+        }]));
+
+        let cancel = Arc::new(AtomicBool::new(false));
+        let socks = Arc::new(Mutex::new(Vec::new()));
+        let wake = Arc::new((Mutex::new(()), Condvar::new()));
+        let out = download_swarm_with_overwrite(
+            manifest.clone(),
+            &dl_dir,
+            Path::new("game.pak"),
+            Some(hub_id),
+            "share",
+            "",
+            Some(reg_dl),
+            peers,
+            4,
+            true,
+            &cancel,
+            &cancel,
+            &socks,
+            &wake,
+            &|_| {},
+        );
+        let saved = out.result.expect("delta update should succeed");
+        assert_eq!(saved, target_path);
+        assert_eq!(std::fs::read(&saved).unwrap(), v2_data);
+        // Only the 1 changed 1 MiB piece should have been uploaded over the network (4 MiB reused locally)!
+        let uploaded = reg_srv.upload_stat(&manifest.swarm_id).uploaded_bytes;
+        assert_eq!(uploaded, one_mb as u64, "expected only 1 MiB uploaded, got {uploaded}");
+
+        drop(srv);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

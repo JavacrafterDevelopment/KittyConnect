@@ -3497,4 +3497,20 @@ select.input { padding: 7px 9px; }
   margin-left: 6px;
   vertical-align: 1px;
 }
-
+.seed-card {
+  margin-top: 16px;
+}
+.seed-card .saved-strip {
+  margin-top: 10px;
+}
+.seed-card .saved-strip:first-of-type {
+  margin-top: 6px;
+}
+.seed-list {
+  max-height: 320px;
+  overflow-y: auto;
+}
+.file.seed-uploading {
+  background: var(--ok-wash);
+  border-left: 3px solid var(--ok);
+}

@@ -1429,6 +1429,51 @@ fn sha256_file_bounded(path: &Path, stop: &AtomicBool) -> std::io::Result<String
     Ok(swarm::hex(&h.finalize()))
 }
 
+/// Walks `dir` recursively to collect normalized slash-separated relative paths of
+/// regular non-hidden files (used to detect obsolete files removed in a new pack
+/// version when `target_dir` already contains a verified `version.kittyconnect`).
+fn walk_pack_disk_files(dir: &Path, stop: &AtomicBool) -> Vec<String> {
+    const MAX_FILES: usize = 50_000;
+    let mut out = Vec::new();
+    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
+    while let Some((cur, prefix)) = stack.pop() {
+        if stop.load(AtomicOrdering::Relaxed) || out.len() >= MAX_FILES {
+            break;
+        }
+        let Ok(rd) = std::fs::read_dir(&cur) else { continue };
+        for entry in rd.flatten() {
+            if stop.load(AtomicOrdering::Relaxed) || out.len() >= MAX_FILES {
+                break;
+            }
+            let Ok(ft) = entry.file_type() else { continue };
+            if ft.is_symlink() {
+                continue;
+            }
+            let fname = entry.file_name().to_string_lossy().to_string();
+            if fname.is_empty()
+                || fname.starts_with('.')
+                || fname.eq_ignore_ascii_case("Thumbs.db")
+                || fname.eq_ignore_ascii_case("desktop.ini")
+                || fname == "__MACOSX"
+            {
+                continue;
+            }
+            let rel = if prefix.is_empty() {
+                fname.clone()
+            } else {
+                format!("{prefix}/{fname}")
+            };
+            if ft.is_dir() {
+                stack.push((entry.path(), rel));
+            } else if ft.is_file() {
+                out.push(normalize_rel(&rel));
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Computes a per-file diff between the remote pack manifest and the receiver's
 /// local folder (or local `.zip` fallback).
 pub fn compute_pack_diff(
@@ -1438,13 +1483,26 @@ pub fn compute_pack_diff(
     swarm_dir: &Path,
     stop: &AtomicBool,
 ) -> PackDiff {
+    compute_pack_diff_with_extra_scan_roots(manifest, inbox, custom_dir, swarm_dir, None, stop)
+}
+
+/// Same as [`compute_pack_diff`], with optional explicit scan roots (used by tests
+/// to verify automatic discovery outside `inbox` without touching the real user home).
+pub fn compute_pack_diff_with_extra_scan_roots(
+    manifest: &PackManifest,
+    inbox: &Path,
+    custom_dir: Option<&Path>,
+    swarm_dir: &Path,
+    scan_roots_override: Option<&[PathBuf]>,
+    stop: &AtomicBool,
+) -> PackDiff {
     let spec = VersionSpec {
         version: manifest.version.clone(),
         id: manifest.id.clone(),
         name: manifest.name.clone(),
         ignore: manifest.ignore.clone(),
     };
-    let installed = find_installed_pack(
+    let mut installed = find_installed_pack(
         swarm_dir,
         manifest.id.as_deref(),
         manifest.name.as_deref(),
@@ -1453,6 +1511,45 @@ pub fn compute_pack_diff(
 
     let safe_root = crate::share::safe_relative(&manifest.root).unwrap_or_else(|| PathBuf::from("Pack"));
     let default_dir = inbox.join(&safe_root);
+
+    let is_valid_installed = |rec: &InstalledPack| -> bool {
+        rec.dir.is_dir()
+            && read_version_file(&rec.dir)
+                .map(|s| !ids_conflict(manifest.id.as_deref(), s.id.as_deref()))
+                .unwrap_or(false)
+    };
+
+    // If the user didn't pick a custom folder, we don't have a valid tracked folder yet,
+    // and the default inbox subfolder doesn't already have this pack's version.kittyconnect,
+    // run a fast zero-UAC local scan (Downloads, Desktop, Documents, Games, etc.) so an
+    // existing copy on the user's PC is updated in place instead of duplicated into inbox!
+    if custom_dir.is_none() {
+        let already_valid = installed.as_ref().is_some_and(is_valid_installed);
+        let default_has_pack = read_version_file(&default_dir)
+            .is_some_and(|s| !ids_conflict(manifest.id.as_deref(), s.id.as_deref()));
+        if !already_valid && !default_has_pack {
+            let missing_dirs: Vec<PathBuf> = installed
+                .as_ref()
+                .filter(|r| !r.dir.is_dir())
+                .map(|r| r.dir.clone())
+                .into_iter()
+                .collect();
+            let found = match scan_roots_override {
+                Some(roots) => crate::pack_scan::pruned_walk_roots(roots, Some(4), Some(std::time::Duration::from_secs(3)), stop),
+                None => crate::pack_scan::quick_local_scan(inbox, &missing_dirs, stop),
+            };
+            if !found.is_empty() {
+                register_scanned_version_files(swarm_dir, &found);
+                installed = find_installed_pack(
+                    swarm_dir,
+                    manifest.id.as_deref(),
+                    manifest.name.as_deref(),
+                    &manifest.root,
+                );
+            }
+        }
+    }
+
     let mut missing_prev_dir: Option<PathBuf> = None;
     let target_dir = if let Some(d) = custom_dir {
         d.to_path_buf()
@@ -1589,21 +1686,45 @@ pub fn compute_pack_diff(
         file_statuses.insert(entry.id, if is_ver { "version" } else { "new" });
     }
 
-    // Identify files removed since the previously installed version (ONLY from our tracked list).
+    // Identify files removed since the previously installed version.
+    // Prefer the exact tracked file list from `packs.json`, and when `target_dir`
+    // already holds a verified `version.kittyconnect` whose prior file list wasn't
+    // recorded yet (e.g. first update after auto-discovery or manual locate), scan
+    // `target_dir` while preserving every remote/local `ignore` rule!
     let mut removed_rels = Vec::new();
-    if let Some(ref rec) = installed {
-        if same_path(&rec.dir, &target_dir) {
+    let mut removed_seen: HashSet<String> = HashSet::new();
+    let has_tracked_files = installed
+        .as_ref()
+        .is_some_and(|rec| same_path(&rec.dir, &target_dir) && !rec.files.is_empty());
+    if has_tracked_files {
+        if let Some(ref rec) = installed {
             for prev_rel in &rec.files {
                 let norm = normalize_rel(prev_rel);
-                if is_version_rel(&norm) || spec.is_ignored(&norm) {
+                if is_version_rel(&norm)
+                    || spec.is_ignored(&norm)
+                    || folder_spec.as_ref().is_some_and(|fs| fs.is_ignored(&norm))
+                {
                     continue;
                 }
-                if !remote_rels_lower.contains(&norm.to_ascii_lowercase()) {
+                let low = norm.to_ascii_lowercase();
+                if !remote_rels_lower.contains(&low) && removed_seen.insert(low) {
                     if let Some(safe) = crate::share::safe_relative(&norm) {
                         if target_dir.join(&safe).is_file() {
                             removed_rels.push(norm);
                         }
                     }
+                }
+            }
+        }
+    } else if let Some(ref fspec) = folder_spec {
+        if !ids_conflict(manifest.id.as_deref(), fspec.id.as_deref()) {
+            for disk_rel in walk_pack_disk_files(&target_dir, stop) {
+                if is_version_rel(&disk_rel) || spec.is_ignored(&disk_rel) || fspec.is_ignored(&disk_rel) {
+                    continue;
+                }
+                let low = disk_rel.to_ascii_lowercase();
+                if !remote_rels_lower.contains(&low) && removed_seen.insert(low) {
+                    removed_rels.push(disk_rel);
                 }
             }
         }
@@ -1629,7 +1750,7 @@ pub fn compute_pack_diff(
                 }
             }
             Ordering::Equal => {
-                if needs_download || !local_zip_extract.is_empty() {
+                if needs_download || !removed_rels.is_empty() || !local_zip_extract.is_empty() {
                     "repair".to_string()
                 } else {
                     "up_to_date".to_string()
@@ -1994,7 +2115,7 @@ mod tests {
             ],
         };
         let stop = AtomicBool::new(false);
-        let diff_missing = compute_pack_diff(&manifest_v2, &inbox, None, &swarm_dir, &stop);
+        let diff_missing = compute_pack_diff_with_extra_scan_roots(&manifest_v2, &inbox, None, &swarm_dir, Some(&[]), &stop);
         assert_eq!(diff_missing.missing_prev_dir.as_deref(), Some(old_dir.as_path()));
 
         // 3. Auto-scan discovers the moved copy (plus an older backup copy) -> relocates to new_dir!
@@ -2018,6 +2139,79 @@ mod tests {
         assert_eq!(diff_found.local_version.as_deref(), Some("1.0"));
         assert_eq!(diff_found.unchanged_ids, vec![2]);
         assert_eq!(diff_found.changed_ids, vec![1]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auto_discovers_pack_outside_inbox_and_detects_removed_files() {
+        let dir = tmp_dir("auto_disc_removed");
+        let swarm_dir = dir.join("portable/data/downloads/.swarm");
+        let inbox = dir.join("portable/data/downloads");
+        std::fs::create_dir_all(&inbox).unwrap();
+
+        // Friend already has v1.0 of the game in their own user Downloads folder (NEVER tracked in packs.json yet!).
+        let user_downloads = dir.join("user_downloads");
+        let existing_game = user_downloads.join("MyGame");
+        std::fs::create_dir_all(existing_game.join("saves")).unwrap();
+        std::fs::write(
+            existing_game.join("version.kittyconnect"),
+            b"version=1.0\nid=mygame\nname=My Game\nignore=saves/**\n",
+        )
+        .unwrap();
+        std::fs::write(existing_game.join("core.pak"), b"same-core").unwrap();
+        std::fs::write(existing_game.join("old_removed_dlc.pak"), b"obsolete").unwrap();
+        std::fs::write(existing_game.join("saves/slot1.sav"), b"my-save").unwrap();
+
+        // Remote shares v2.0 where core.pak is unchanged, new_map.pak was added, and old_removed_dlc.pak was removed.
+        let manifest_v2 = PackManifest {
+            root: "MyGame".into(),
+            version: "2.0".into(),
+            id: Some("mygame".into()),
+            name: Some("My Game".into()),
+            ignore: vec!["saves/**".into()],
+            entries: vec![
+                PackManifestEntry {
+                    id: 1,
+                    rel: "version.kittyconnect".into(),
+                    name: "MyGame/version.kittyconnect".into(),
+                    size: 50,
+                    sha256: swarm::hex(&Sha256::digest(b"version=2.0\nid=mygame\nname=My Game\nignore=saves/**\n")),
+                },
+                PackManifestEntry {
+                    id: 2,
+                    rel: "core.pak".into(),
+                    name: "MyGame/core.pak".into(),
+                    size: 9,
+                    sha256: swarm::hex(&Sha256::digest(b"same-core")),
+                },
+                PackManifestEntry {
+                    id: 3,
+                    rel: "new_map.pak".into(),
+                    name: "MyGame/new_map.pak".into(),
+                    size: 7,
+                    sha256: swarm::hex(&Sha256::digest(b"new-map")),
+                },
+            ],
+        };
+
+        let stop = AtomicBool::new(false);
+        let diff = compute_pack_diff_with_extra_scan_roots(
+            &manifest_v2,
+            &inbox,
+            None,
+            &swarm_dir,
+            Some(&[user_downloads]),
+            &stop,
+        );
+        // Must bind to existing_game in user_downloads — NOT create a second copy inside portable inbox!
+        assert_eq!(diff.target_dir, existing_game);
+        assert_eq!(diff.status, "update");
+        assert_eq!(diff.local_version.as_deref(), Some("1.0"));
+        assert_eq!(diff.unchanged_ids, vec![2]);
+        assert_eq!(diff.new_ids, vec![3]);
+        // Must detect old_removed_dlc.pak for deletion while keeping ignored saves/slot1.sav untouched!
+        assert_eq!(diff.removed_rels, vec!["old_removed_dlc.pak".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

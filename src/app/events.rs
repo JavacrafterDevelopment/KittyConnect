@@ -249,7 +249,7 @@ impl App {
                 self.swarm_tick();
                 (true, None)
             }
-            RecvEvent::Progress { id, done, total, conns, peers, direct_peers } => {
+            RecvEvent::Progress { id, done, total, reused_bytes, conns, peers, direct_peers, peer_names } => {
                 if let Some(s) = self.recv.states.get_mut(&id) {
                     let was_dl = s.st == "downloading";
                     if !was_dl {
@@ -260,17 +260,25 @@ impl App {
                     s.st = "downloading";
                     s.done = done;
                     s.total = total;
+                    s.reused_bytes = reused_bytes;
                     s.conns = conns;
                     s.peers = peers;
                     s.direct_peers = direct_peers;
+                    s.from_peers = if !peer_names.is_empty() {
+                        peer_names
+                    } else if let Some(h) = self.recv.host_name.as_deref().filter(|n| !n.is_empty()) {
+                        vec![h.to_string()]
+                    } else {
+                        Vec::new()
+                    };
                     s.error.clear();
                     let bps = s.speed.bps;
                     s.eta = calc_eta(done, total, bps);
-                    let up_bps = s
+                    let up = s
                         .swarm_id
                         .as_deref()
-                        .map(|sid| self.swarm.registry.upload_stat(sid).bps as u64)
-                        .unwrap_or(0);
+                        .map(|sid| self.swarm.registry.upload_stat(sid))
+                        .unwrap_or_default();
                     if was_dl {
                         let msg = json!({
                             "type": "fileProgress",
@@ -278,11 +286,14 @@ impl App {
                             "id": id,
                             "done": done,
                             "total": total,
+                            "reusedBytes": reused_bytes,
                             "speed": bps as u64,
-                            "upSpeed": up_bps,
+                            "upSpeed": up.bps as u64,
+                            "uploadTo": up.peer_names,
                             "conns": conns,
                             "peers": peers,
                             "directPeers": direct_peers,
+                            "fromPeers": s.from_peers,
                             "eta": s.eta,
                         });
                         return (false, Some(msg));
@@ -663,6 +674,9 @@ impl App {
                 }
                 if name.is_some() {
                     self.recv.host_name = name;
+                    if !self.swarm.recv_swarms.is_empty() {
+                        self.feed_swarm_peers();
+                    }
                 }
                 let has_active_downloads = self
                     .recv

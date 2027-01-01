@@ -1312,7 +1312,7 @@ $('recv-packs').addEventListener('click', async (e) => {
       );
       if (!ok) return;
     }
-    const deleteRemoved = !!packDeleteChecked.get(root);
+    const deleteRemoved = packDeleteChecked.has(root) ? !!packDeleteChecked.get(root) : true;
     post({ cmd: 'recv.syncPack', root, deleteRemoved });
     return;
   }
@@ -1387,10 +1387,35 @@ function fmtPeers(peers, directPeers) {
   return `${peers} peers`;
 }
 
-function xferMeta(done, total, spd, conns, eta, peers = 0, directPeers = 0, upSpd = 0) {
-  const parts = [`${size(done)} of ${size(total)}`];
-  if (spd) parts.push(upSpd ? `↓ ${speed(spd)}` : speed(spd));
-  if (upSpd) parts.push(`↑ ${speed(upSpd)}`);
+function fmtPeerList(names, max = 3) {
+  if (!Array.isArray(names) || !names.length) return '';
+  const list = [];
+  const seen = new Set();
+  for (const raw of names) {
+    const n = String(raw || '').trim();
+    if (!n) continue;
+    const key = n.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    list.push(n);
+  }
+  if (!list.length) return '';
+  if (list.length <= max) return list.join(', ');
+  return `${list.slice(0, max).join(', ')} +${list.length - max} more`;
+}
+
+function xferMeta(done, total, spd, conns, eta, peers = 0, directPeers = 0, upSpd = 0, fromPeers = null, uploadTo = null, reusedBytes = 0) {
+  const progress = reusedBytes > 0
+    ? `${size(done)} of ${size(total)} (${size(reusedBytes)} reused)`
+    : `${size(done)} of ${size(total)}`;
+  const parts = [progress];
+  const upTo = fmtPeerList(uploadTo);
+  if (spd) parts.push(upSpd || upTo ? `↓ ${speed(spd)}` : speed(spd));
+  if (upSpd && upTo) parts.push(`↑ ${speed(upSpd)} to ${upTo}`);
+  else if (upSpd) parts.push(`↑ ${speed(upSpd)}`);
+  else if (upTo) parts.push(`seeding to ${upTo}`);
+  const fromWho = fmtPeerList(fromPeers);
+  if (fromWho) parts.push(`from ${fromWho}`);
   const pr = fmtPeers(peers, directPeers);
   if (pr) parts.push(pr);
   const st = fmtStreams(conns);
@@ -1428,7 +1453,7 @@ function patchFileProgress(msg) {
     if (bar) bar.style.width = `${p}%`;
     if (wrap) wrap.classList.remove('retrying');
     if (pctEl) pctEl.textContent = `${p}%`;
-    if (metaEl) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta, msg.peers, msg.directPeers, msg.upSpeed);
+    if (metaEl) metaEl.textContent = xferMeta(msg.done, msg.total, msg.speed, msg.conns, msg.eta, msg.peers, msg.directPeers, msg.upSpeed, msg.fromPeers, msg.uploadTo, msg.reusedBytes);
   }
 }
 
@@ -1600,12 +1625,15 @@ function renderRecvPacks(packs) {
       const parts = [];
       if (d.changedCount) parts.push(`${d.changedCount} changed`);
       if (d.newCount) parts.push(`${d.newCount} new`);
+      if (d.removedCount) parts.push(`${d.removedCount} removed`);
       if (d.unchangedCount) parts.push(`${d.unchangedCount} unchanged`);
       if (d.ignoredCount) parts.push(`${d.ignoredCount} kept local`);
       if (d.status === 'up_to_date') {
         metaText = `All ${d.unchangedCount + d.ignoredCount} files match v${d.remoteVersion}. Nothing to download.`;
       } else if (d.savedBytes > 0) {
-        metaText = `${parts.join(' · ')} — downloading ${size(d.downloadBytes)}, skipping ${size(d.savedBytes)}`;
+        metaText = d.downloadBytes > 0
+          ? `${parts.join(' · ')} — downloading ${size(d.downloadBytes)}, skipping ${size(d.savedBytes)}`
+          : `${parts.join(' · ')} — skipping ${size(d.savedBytes)}`;
       } else {
         metaText = `${parts.join(' · ') || `${p.fileCount} files`} · ${size(d.downloadBytes)}`;
       }
@@ -1617,7 +1645,7 @@ function renderRecvPacks(packs) {
       }
 
       if (d.removedCount > 0) {
-        const checked = !!packDeleteChecked.get(p.root);
+        const checked = packDeleteChecked.has(p.root) ? !!packDeleteChecked.get(p.root) : true;
         const listTitle = (d.removedFiles || []).slice(0, 12).join('\n');
         delHtml = `
           <label class="pack-del-opt" title="${esc(listTitle)}">
@@ -1638,9 +1666,15 @@ function renderRecvPacks(packs) {
       if (d.status === 'up_to_date') {
         actionHtml = '<button class="btn small" disabled>Up to date</button>';
       } else if (d.status === 'update') {
-        actionHtml = `<button class="btn small primary" ${commonAttrs}>Update to v${esc(d.remoteVersion)} (${size(d.downloadBytes)})</button>`;
+        const detail = d.downloadBytes > 0
+          ? size(d.downloadBytes)
+          : `remove ${d.removedCount} old file${d.removedCount === 1 ? '' : 's'}`;
+        actionHtml = `<button class="btn small primary" ${commonAttrs}>Update to v${esc(d.remoteVersion)} (${detail})</button>`;
       } else if (d.status === 'repair') {
-        actionHtml = `<button class="btn small primary" ${commonAttrs}>Repair (${size(d.downloadBytes)})</button>`;
+        const detail = d.downloadBytes > 0
+          ? size(d.downloadBytes)
+          : `remove ${d.removedCount} old file${d.removedCount === 1 ? '' : 's'}`;
+        actionHtml = `<button class="btn small primary" ${commonAttrs}>Repair (${detail})</button>`;
       } else if (d.status === 'older') {
         actionHtml = `<button class="btn small danger" ${commonAttrs}>Sync older v${esc(d.remoteVersion)} (${size(d.downloadBytes)})</button>`;
       } else {
@@ -1763,7 +1797,8 @@ function renderRecv(r) {
     html = '<div class="empty" data-key="re-empty">Connected, but nothing is shared yet.<br>Ask your friend to add files, then press Refresh list.</div>';
   } else {
     html = r.files.map((f) => {
-      let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="${f.got ? 'Download again' : 'Download'}">${ICON_DL}</button>`, bar = '';
+      const dlTitle = f.packStatus === 'changed' ? 'Update' : (f.got ? 'Download again' : 'Download');
+      let meta = size(f.size), cls = '', btn = `<button class="iconbtn" data-get="${f.id}" title="${dlTitle}">${ICON_DL}</button>`, bar = '';
       const pTag = f.st === 'idle' && !f.got ? packStatusBadge(f.packStatus) : '';
       if (f.got) { meta = `Downloaded · ${size(f.size)}`; cls = 'ok'; }
       if (f.st === 'queued') {
@@ -1772,7 +1807,7 @@ function renderRecv(r) {
       }
       if (f.st === 'downloading') {
         cls = '';
-        meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta, f.peers, f.directPeers, f.upSpeed);
+        meta = xferMeta(f.done, f.total, f.speed, f.conns, f.eta, f.peers, f.directPeers, f.upSpeed, f.fromPeers, f.uploadTo, f.reusedBytes);
         btn = `<button class="iconbtn danger" data-cancel-recv="${f.id}" title="Cancel">${ICON_X}</button>`;
         bar = barRowHtml(f.done, f.total, false);
       }
@@ -1804,7 +1839,7 @@ function renderRecv(r) {
     html += `
       <div class="file" data-key="rf-trunc">
         <div class="file-main">
-          <span class="file-meta">Showing ${r.files.length.toLocaleString()} of ${recvTotalCount.toLocaleString()} files (active and changed files first) — use the pack card or Download all to sync everything.</span>
+          <span class="file-meta">Showing ${r.files.length.toLocaleString()} of ${recvTotalCount.toLocaleString()} files (active and changed files first) — use the pack card or Update to sync everything.</span>
         </div>
       </div>`;
   }
@@ -1814,10 +1849,43 @@ function renderRecv(r) {
   const total = r.totalSize != null ? r.totalSize : r.files.reduce((a, f) => a + f.size, 0);
   $('recv-summary').textContent = `${recvTotalCount.toLocaleString()} file${recvTotalCount === 1 ? '' : 's'} · ${size(total)}`;
 
+  const recvAllBtn = $('recv-all');
+  const livePacks = r.st === 'live' ? (r.packs || []) : [];
+  if (livePacks.length) {
+    const anySyncing = livePacks.some((p) => p.syncing || p.unpackingLocal);
+    const anyUpdate = livePacks.some((p) => p.diff && (p.diff.status === 'update' || p.diff.status === 'repair'));
+    const allUpToDate = livePacks.every((p) => !p.checking && p.diff && p.diff.status === 'up_to_date')
+      && !r.files.some((f) => !f.packStatus);
+    if (anySyncing) {
+      recvAllBtn.textContent = 'Updating…';
+      recvAllBtn.disabled = true;
+    } else if (anyUpdate) {
+      recvAllBtn.textContent = livePacks.length === 1 ? 'Update' : 'Update all';
+      recvAllBtn.disabled = false;
+    } else if (allUpToDate) {
+      recvAllBtn.textContent = 'Up to date';
+      recvAllBtn.disabled = true;
+    } else {
+      recvAllBtn.textContent = 'Download all';
+      recvAllBtn.disabled = false;
+    }
+  } else {
+    recvAllBtn.textContent = 'Download all';
+    recvAllBtn.disabled = false;
+  }
+
   hide($('recv-saved-wrap'), !saved.length);
   $('recv-saved-count').textContent = saved.length ? `${saved.length}` : '';
   setHtml($('recv-saved'), saved.map((f) => {
-    const parts = [f.seeding ? (f.uploadBps ? `Seeding · ↑ ${speed(f.uploadBps)}` : 'Seeding') : (f.paused ? 'Seeding paused' : 'Downloaded'), size(f.size)];
+    const to = fmtPeerList(f.uploadTo);
+    let stText = f.paused ? 'Seeding paused' : 'Downloaded';
+    if (f.seeding) {
+      if (to && f.uploadBps) stText = `Seeding to ${to} · ↑ ${speed(f.uploadBps)}`;
+      else if (to) stText = `Seeding to ${to}`;
+      else if (f.uploadBps) stText = `Seeding · ↑ ${speed(f.uploadBps)}`;
+      else stText = 'Seeding';
+    }
+    const parts = [stText, size(f.size)];
     const seedBtn = f.swarmId
       ? `<button class="iconbtn" data-toggle-seed="${esc(f.swarmId)}" data-paused="${f.paused ? '1' : '0'}" title="${f.paused ? 'Resume seeding to hub' : 'Pause seeding'}">${f.paused ? ICON_PLAY : ICON_PAUSE}</button>`
       : '';
@@ -1843,18 +1911,56 @@ function renderSwarm(sw) {
     renderDownloadStorage();
   }
   const seeds = sw.seeds || [];
-  hide($('swarm-seeds-wrap'), !seeds.length);
-  if (!seeds.length) return;
   const activeCount = seeds.filter((s) => s.seeding).length;
-  const metaParts = [`${activeCount}/${seeds.length} active`];
-  if (sw.uploadBps) metaParts.push(`↑ ${speed(sw.uploadBps)}`);
-  else if (sw.uploadedBytes) metaParts.push(`↑ ${size(sw.uploadedBytes)} shared`);
+  const globalTo = fmtPeerList(sw.uploadTo);
+  const uploadingNow = !!(sw.uploadBps || globalTo);
+
+  const seedCard = $('seed-card');
+  const seedPill = $('seed-pill');
+  if (seedPill) {
+    let pCls = 'off', pText = 'Off';
+    if (uploadingNow) { pCls = 'live'; pText = 'Uploading'; }
+    else if (activeCount > 0 && sw.active) { pCls = 'live'; pText = 'Seeding'; }
+    else if (seeds.length > 0 && !sw.active) { pCls = 'off'; pText = 'Hub offline'; }
+    else if (seeds.length > 0) { pCls = 'off'; pText = 'Paused'; }
+    seedPill.className = `pill ${pCls}`;
+    seedPill.querySelector('.pill-text').textContent = pText;
+  }
+  if (seedCard) seedCard.classList.toggle('live', uploadingNow || (activeCount > 0 && !!sw.active));
+
+  const metaParts = [];
+  if (seeds.length) metaParts.push(`${activeCount}/${seeds.length} active`);
+  if (sw.uploadBps && globalTo) metaParts.push(`↑ ${speed(sw.uploadBps)} to ${globalTo}`);
+  else if (sw.uploadBps) metaParts.push(`↑ ${speed(sw.uploadBps)}`);
+  else if (globalTo) metaParts.push(`to ${globalTo}`);
+  if (sw.uploadedBytes) metaParts.push(`↑ ${size(sw.uploadedBytes)} shared`);
   $('swarm-seeds-meta').textContent = metaParts.join(' · ');
-  setHtml($('swarm-seeds'), seeds.map((s) => {
+  $('swarm-seeds-count').textContent = seeds.length ? `${seeds.length}` : '';
+
+  hide($('swarm-seeds-empty'), seeds.length > 0);
+  hide($('swarm-seeds'), !seeds.length);
+  if (!seeds.length) return;
+
+  // Put actively uploading files at the very top so you can immediately see what is uploading and to whom.
+  const ordered = [...seeds].sort((a, b) => {
+    const aUp = (a.uploadBps > 0 || (a.uploadTo && a.uploadTo.length)) ? 1 : 0;
+    const bUp = (b.uploadBps > 0 || (b.uploadTo && b.uploadTo.length)) ? 1 : 0;
+    if (bUp !== aUp) return bUp - aUp;
+    if (b.uploadBps !== a.uploadBps) return (b.uploadBps || 0) - (a.uploadBps || 0);
+    if (!!b.uploadedBytes !== !!a.uploadedBytes) return (b.uploadedBytes ? 1 : 0) - (a.uploadedBytes ? 1 : 0);
+    return (b.uploadedBytes || 0) - (a.uploadedBytes || 0);
+  });
+
+  setHtml($('swarm-seeds'), ordered.map((s) => {
+    const to = fmtPeerList(s.uploadTo);
+    const uploading = !!(s.uploadBps || to);
     const parts = [size(s.size)];
     if (s.source === 'room') parts.push('Room');
     if (s.seeding) {
-      parts.push(s.uploadBps ? `Seeding · ↑ ${speed(s.uploadBps)}` : 'Seeding');
+      if (to && s.uploadBps) parts.push(`Seeding to ${to} · ↑ ${speed(s.uploadBps)}`);
+      else if (to) parts.push(`Seeding to ${to}`);
+      else if (s.uploadBps) parts.push(`Seeding · ↑ ${speed(s.uploadBps)}`);
+      else parts.push('Seeding');
     } else if (s.paused) {
       parts.push('Paused');
     } else {
@@ -1862,7 +1968,7 @@ function renderSwarm(sw) {
     }
     if (s.uploadedBytes) parts.push(`↑ ${size(s.uploadedBytes)}`);
     return `
-      <div class="file" data-key="sw-${esc(s.swarmId)}">
+      <div class="file${uploading ? ' seed-uploading' : ''}" data-key="sw-${esc(s.swarmId)}">
         <span class="file-ico${s.seeding ? ' ok' : ''}">${esc(ext(s.name).slice(0, 4))}</span>
         <div class="file-main">
           <span class="file-name" title="${esc(s.name)}">${nameHtml(s.name)}</span>
@@ -3969,7 +4075,11 @@ function attachmentHtml(f, v, from) {
   if (d && d.st === 'downloading') {
     action = '';
     const pr = fmtPeers(d.peers, d.directPeers);
-    meta = d.size ? `${size(d.got)} of ${size(d.size)} · ${pct(d.got, d.size)}%${pr ? ` · ${pr}` : ''}` : 'Starting…';
+    const fromWho = fmtPeerList(d.fromPeers) || from || '';
+    const fromPart = fromWho ? ` · from ${fromWho}` : '';
+    meta = d.size
+      ? `${size(d.got)} of ${size(d.size)} · ${pct(d.got, d.size)}%${fromPart}${pr ? ` · ${pr}` : ''}`
+      : (fromWho ? `Starting from ${fromWho}…` : 'Starting…');
   } else if (d && d.st === 'done') {
     action = `<button class="btn small ghost" data-copy-voip="${f.aid}" title="Save a copy to…">${ICON_COPY_OUT} Copy to…</button><button class="btn small" data-show="${f.aid}">${ICON_FOLDER} Show in folder</button>`;
     meta = `Saved · ${size(f.size)}`;

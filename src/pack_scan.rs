@@ -312,6 +312,15 @@ pub fn quick_local_scan(
                 roots.push(p);
             }
         }
+        #[cfg(windows)]
+        {
+            for sub in ["OneDrive\\Desktop", "OneDrive\\Documents", "OneDrive\\Downloads"] {
+                let p = home.join(sub);
+                if p.is_dir() {
+                    roots.push(p);
+                }
+            }
+        }
     }
 
     #[cfg(windows)]
@@ -326,7 +335,7 @@ pub fn quick_local_scan(
         }
     }
 
-    pruned_walk_roots(&roots, Some(3), Some(Duration::from_secs(2)), stop)
+    pruned_walk_roots(&roots, Some(4), Some(Duration::from_secs(3)), stop)
 }
 
 fn user_home_dir() -> Option<PathBuf> {

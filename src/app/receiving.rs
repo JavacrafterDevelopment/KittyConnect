@@ -90,6 +90,118 @@ impl App {
         self.queue_with_opts(ids, None, false, &HashMap::new());
     }
 
+    /// Pack-aware single-file download: if `id` belongs to a versioned pack whose
+    /// folder is already known, updates it in place inside that pack folder instead
+    /// of creating a duplicate copy in `self.recv.inbox`.
+    pub(crate) fn queue_file_smart(&mut self, id: u64) {
+        let mut target_override: Option<(PathBuf, PathBuf)> = None;
+        for (root, p) in &self.recv.packs {
+            let entry_rel = p
+                .manifest
+                .as_ref()
+                .and_then(|m| m.entries.iter().find(|e| e.id == id).map(|e| e.rel.clone()))
+                .or_else(|| {
+                    let pref = format!("{root}/");
+                    self.recv
+                        .files
+                        .iter()
+                        .find(|f| f.id == id)
+                        .and_then(|f| f.name.strip_prefix(&pref).map(|r| r.to_string()))
+                });
+            if let Some(rel) = entry_rel {
+                let dir = p
+                    .diff
+                    .as_ref()
+                    .map(|d| d.target_dir.clone())
+                    .or_else(|| p.custom_dir.clone())
+                    .or_else(|| {
+                        pack::find_installed_pack(
+                            &portable::swarm_dir(),
+                            p.summary.id.as_deref(),
+                            p.summary.name.as_deref(),
+                            root,
+                        )
+                        .filter(|rec| rec.dir.is_dir())
+                        .map(|rec| rec.dir)
+                    });
+                if let (Some(dir), Some(safe_rel)) = (dir, share::safe_relative(&rel)) {
+                    target_override = Some((dir, safe_rel));
+                    break;
+                }
+            }
+        }
+        if let Some((dir, safe_rel)) = target_override {
+            let mut rel_overrides = HashMap::new();
+            rel_overrides.insert(id, safe_rel);
+            self.queue_with_opts(&[id], Some(&dir), true, &rel_overrides);
+        } else {
+            self.queue(&[id]);
+        }
+    }
+
+    /// Pack-aware "Download all" / "Update" handler: syncs every versioned pack
+    /// in place (removing deleted files by default and reusing unchanged files/pieces)
+    /// and only queues non-pack loose files into `self.recv.inbox`.
+    pub(crate) fn queue_all_smart(&mut self) {
+        if self.recv.packs.is_empty() {
+            let all: Vec<u64> = self.recv.files.iter().map(|f| f.id).collect();
+            let new: Vec<u64> = all.iter().copied().filter(|id| !self.recv.completed_ids.contains(id)).collect();
+            let ids = if new.is_empty() { all } else { new };
+            self.queue(&ids);
+            return;
+        }
+
+        let mut pack_file_ids: HashSet<u64> = HashSet::new();
+        let mut pack_prefixes: Vec<String> = Vec::new();
+        let mut roots_to_sync: Vec<String> = Vec::new();
+        let mut any_waiting_check = false;
+        let mut all_up_to_date = true;
+
+        for (root, p) in &mut self.recv.packs {
+            pack_prefixes.push(format!("{root}/"));
+            if let Some(m) = &p.manifest {
+                for e in &m.entries {
+                    pack_file_ids.insert(e.id);
+                }
+            }
+            if p.checking {
+                p.auto_sync_after_check = true;
+                any_waiting_check = true;
+                all_up_to_date = false;
+            } else if let Some(d) = &p.diff {
+                if d.status != "up_to_date" && d.status != "older" {
+                    roots_to_sync.push(root.clone());
+                    all_up_to_date = false;
+                }
+            }
+        }
+
+        for root in roots_to_sync {
+            self.start_pack_sync(&root, true);
+        }
+        if any_waiting_check {
+            self.set_status("Checking existing files before updating…", "busy");
+        }
+
+        // Queue any loose files that don't belong to any versioned pack.
+        let loose: Vec<u64> = self
+            .recv
+            .files
+            .iter()
+            .filter(|f| {
+                !pack_file_ids.contains(&f.id)
+                    && !pack_prefixes.iter().any(|pref| f.name.starts_with(pref))
+                    && !self.recv.completed_ids.contains(&f.id)
+            })
+            .map(|f| f.id)
+            .collect();
+        if !loose.is_empty() {
+            self.queue(&loose);
+        } else if all_up_to_date && !any_waiting_check {
+            self.set_status("Already up to date.", "ok");
+        }
+    }
+
     fn queue_with_opts(
         &mut self,
         ids: &[u64],
@@ -131,6 +243,7 @@ impl App {
                         peers,
                         from_hub,
                         known_hub_swarms: known_hub_swarms.clone(),
+                        origin_name: self.recv.host_name.clone(),
                     })
                 } else {
                     None
@@ -150,10 +263,12 @@ impl App {
                             st: "queued",
                             done: 0,
                             total,
+                            reused_bytes: 0,
                             speed: Speed::new(0),
                             conns: 0,
                             peers: 0,
                             direct_peers: 0,
+                            from_peers: Vec::new(),
                             swarm_id: None,
                             eta: None,
                             path: None,
@@ -195,6 +310,7 @@ impl App {
                 diff: None,
                 custom_dir: None,
                 unpacking_local: false,
+                auto_sync_after_check: false,
             });
             entry.summary = p;
             entry.error.clear();
@@ -254,25 +370,39 @@ impl App {
             return false;
         }
         let missing_dir = diff.as_ref().and_then(|d| d.missing_prev_dir.clone());
-        let Some(p) = self.recv.packs.get_mut(&root) else { return false };
-        p.checking = false;
-        match manifest {
-            Ok(m) => {
-                p.manifest = Some(m);
-                p.diff = diff;
-                p.error.clear();
+        let found_existing = diff.as_ref().is_some_and(|d| d.local_version.is_some());
+        let should_auto_sync;
+        {
+            let Some(p) = self.recv.packs.get_mut(&root) else { return false };
+            p.checking = false;
+            should_auto_sync = p.auto_sync_after_check;
+            p.auto_sync_after_check = false;
+            match manifest {
+                Ok(m) => {
+                    p.manifest = Some(m);
+                    p.diff = diff;
+                    p.error.clear();
+                }
+                Err(e) => {
+                    p.error = e;
+                }
             }
-            Err(e) => {
-                p.error = e;
-            }
+        }
+        if found_existing {
+            // compute_pack_diff may have just auto-discovered an existing pack on disk;
+            // refresh hub seeding so it starts seeding automatically.
+            self.invalidate_pack_seed_cache(None);
+            self.swarm_tick();
         }
         // If this pack was previously tracked at a folder that moved, silently run a
         // fast zero-UAC Tier 1 local check once so nearby moves/renames recover automatically.
         if let Some(prev) = missing_dir {
             let key = prev.to_string_lossy().to_ascii_lowercase();
             if self.auto_quick_scanned_missing.insert(key) && !self.pack_scanning {
-                self.start_pack_scan(false, false, Some(root));
+                self.start_pack_scan(false, false, Some(root.clone()));
             }
+        } else if should_auto_sync {
+            self.start_pack_sync(&root, true);
         }
         true
     }
