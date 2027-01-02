@@ -140,9 +140,10 @@ impl App {
     }
 
     /// Pack-aware "Download all" / "Update" handler: syncs every versioned pack
-    /// in place (removing deleted files by default and reusing unchanged files/pieces)
-    /// and only queues non-pack loose files into `self.recv.inbox`.
-    pub(crate) fn queue_all_smart(&mut self) {
+    /// in place (honoring each pack's removal checkbox state from the UI, defaulting
+    /// safely to `false` if unspecified) and only queues non-pack loose files into
+    /// `self.recv.inbox`.
+    pub(crate) fn queue_all_smart(&mut self, delete_removed_by_root: &HashMap<String, bool>) {
         if self.recv.packs.is_empty() {
             let all: Vec<u64> = self.recv.files.iter().map(|f| f.id).collect();
             let new: Vec<u64> = all.iter().copied().filter(|id| !self.recv.completed_ids.contains(id)).collect();
@@ -153,7 +154,7 @@ impl App {
 
         let mut pack_file_ids: HashSet<u64> = HashSet::new();
         let mut pack_prefixes: Vec<String> = Vec::new();
-        let mut roots_to_sync: Vec<String> = Vec::new();
+        let mut roots_to_sync: Vec<(String, bool)> = Vec::new();
         let mut any_waiting_check = false;
         let mut all_up_to_date = true;
 
@@ -164,20 +165,21 @@ impl App {
                     pack_file_ids.insert(e.id);
                 }
             }
+            let del = delete_removed_by_root.get(root).copied().unwrap_or(false);
             if p.checking {
-                p.auto_sync_after_check = true;
+                p.auto_sync_after_check = Some(del);
                 any_waiting_check = true;
                 all_up_to_date = false;
             } else if let Some(d) = &p.diff {
                 if d.status != "up_to_date" && d.status != "older" {
-                    roots_to_sync.push(root.clone());
+                    roots_to_sync.push((root.clone(), del));
                     all_up_to_date = false;
                 }
             }
         }
 
-        for root in roots_to_sync {
-            self.start_pack_sync(&root, true);
+        for (root, del) in roots_to_sync {
+            self.start_pack_sync(&root, del);
         }
         if any_waiting_check {
             self.set_status("Checking existing files before updating…", "busy");
@@ -310,7 +312,7 @@ impl App {
                 diff: None,
                 custom_dir: None,
                 unpacking_local: false,
-                auto_sync_after_check: false,
+                auto_sync_after_check: None,
             });
             entry.summary = p;
             entry.error.clear();
@@ -371,12 +373,11 @@ impl App {
         }
         let missing_dir = diff.as_ref().and_then(|d| d.missing_prev_dir.clone());
         let found_existing = diff.as_ref().is_some_and(|d| d.local_version.is_some());
-        let should_auto_sync;
+        let auto_sync_del;
         {
             let Some(p) = self.recv.packs.get_mut(&root) else { return false };
             p.checking = false;
-            should_auto_sync = p.auto_sync_after_check;
-            p.auto_sync_after_check = false;
+            auto_sync_del = p.auto_sync_after_check.take();
             match manifest {
                 Ok(m) => {
                     p.manifest = Some(m);
@@ -401,8 +402,8 @@ impl App {
             if self.auto_quick_scanned_missing.insert(key) && !self.pack_scanning {
                 self.start_pack_scan(false, false, Some(root.clone()));
             }
-        } else if should_auto_sync {
-            self.start_pack_sync(&root, true);
+        } else if let Some(del) = auto_sync_del {
+            self.start_pack_sync(&root, del);
         }
         true
     }

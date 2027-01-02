@@ -1429,51 +1429,6 @@ fn sha256_file_bounded(path: &Path, stop: &AtomicBool) -> std::io::Result<String
     Ok(swarm::hex(&h.finalize()))
 }
 
-/// Walks `dir` recursively to collect normalized slash-separated relative paths of
-/// regular non-hidden files (used to detect obsolete files removed in a new pack
-/// version when `target_dir` already contains a verified `version.kittyconnect`).
-fn walk_pack_disk_files(dir: &Path, stop: &AtomicBool) -> Vec<String> {
-    const MAX_FILES: usize = 50_000;
-    let mut out = Vec::new();
-    let mut stack: Vec<(PathBuf, String)> = vec![(dir.to_path_buf(), String::new())];
-    while let Some((cur, prefix)) = stack.pop() {
-        if stop.load(AtomicOrdering::Relaxed) || out.len() >= MAX_FILES {
-            break;
-        }
-        let Ok(rd) = std::fs::read_dir(&cur) else { continue };
-        for entry in rd.flatten() {
-            if stop.load(AtomicOrdering::Relaxed) || out.len() >= MAX_FILES {
-                break;
-            }
-            let Ok(ft) = entry.file_type() else { continue };
-            if ft.is_symlink() {
-                continue;
-            }
-            let fname = entry.file_name().to_string_lossy().to_string();
-            if fname.is_empty()
-                || fname.starts_with('.')
-                || fname.eq_ignore_ascii_case("Thumbs.db")
-                || fname.eq_ignore_ascii_case("desktop.ini")
-                || fname == "__MACOSX"
-            {
-                continue;
-            }
-            let rel = if prefix.is_empty() {
-                fname.clone()
-            } else {
-                format!("{prefix}/{fname}")
-            };
-            if ft.is_dir() {
-                stack.push((entry.path(), rel));
-            } else if ft.is_file() {
-                out.push(normalize_rel(&rel));
-            }
-        }
-    }
-    out.sort();
-    out
-}
-
 /// Computes a per-file diff between the remote pack manifest and the receiver's
 /// local folder (or local `.zip` fallback).
 pub fn compute_pack_diff(
@@ -1686,11 +1641,10 @@ pub fn compute_pack_diff_with_extra_scan_roots(
         file_statuses.insert(entry.id, if is_ver { "version" } else { "new" });
     }
 
-    // Identify files removed since the previously installed version.
-    // Prefer the exact tracked file list from `packs.json`, and when `target_dir`
-    // already holds a verified `version.kittyconnect` whose prior file list wasn't
-    // recorded yet (e.g. first update after auto-discovery or manual locate), scan
-    // `target_dir` while preserving every remote/local `ignore` rule!
+    // Identify files removed since the previously installed version ONLY from our
+    // tracked manifest of files previously supplied by this pack (`rec.files`), so
+    // local-only files (saves, configs, mods, screenshots, or unrelated files in
+    // an existing directory) are never deleted on a first untracked update!
     let mut removed_rels = Vec::new();
     let mut removed_seen: HashSet<String> = HashSet::new();
     let has_tracked_files = installed
@@ -1713,18 +1667,6 @@ pub fn compute_pack_diff_with_extra_scan_roots(
                             removed_rels.push(norm);
                         }
                     }
-                }
-            }
-        }
-    } else if let Some(ref fspec) = folder_spec {
-        if !ids_conflict(manifest.id.as_deref(), fspec.id.as_deref()) {
-            for disk_rel in walk_pack_disk_files(&target_dir, stop) {
-                if is_version_rel(&disk_rel) || spec.is_ignored(&disk_rel) || fspec.is_ignored(&disk_rel) {
-                    continue;
-                }
-                let low = disk_rel.to_ascii_lowercase();
-                if !remote_rels_lower.contains(&low) && removed_seen.insert(low) {
-                    removed_rels.push(disk_rel);
                 }
             }
         }
@@ -2144,13 +2086,14 @@ mod tests {
     }
 
     #[test]
-    fn auto_discovers_pack_outside_inbox_and_detects_removed_files() {
+    fn auto_discovers_pack_outside_inbox_preserves_local_files_and_removes_only_tracked_deleted() {
         let dir = tmp_dir("auto_disc_removed");
         let swarm_dir = dir.join("portable/data/downloads/.swarm");
         let inbox = dir.join("portable/data/downloads");
         std::fs::create_dir_all(&inbox).unwrap();
 
-        // Friend already has v1.0 of the game in their own user Downloads folder (NEVER tracked in packs.json yet!).
+        // Friend already has v1.0 of the game in their own user Downloads folder (NEVER tracked in packs.json yet!),
+        // along with local-only files the sender never supplied (custom mod, notes, save file).
         let user_downloads = dir.join("user_downloads");
         let existing_game = user_downloads.join("MyGame");
         std::fs::create_dir_all(existing_game.join("saves")).unwrap();
@@ -2161,6 +2104,8 @@ mod tests {
         .unwrap();
         std::fs::write(existing_game.join("core.pak"), b"same-core").unwrap();
         std::fs::write(existing_game.join("old_removed_dlc.pak"), b"obsolete").unwrap();
+        std::fs::write(existing_game.join("my_custom_mod.pak"), b"local-only").unwrap();
+        std::fs::write(existing_game.join("local_notes.txt"), b"user-notes").unwrap();
         std::fs::write(existing_game.join("saves/slot1.sav"), b"my-save").unwrap();
 
         // Remote shares v2.0 where core.pak is unchanged, new_map.pak was added, and old_removed_dlc.pak was removed.
@@ -2196,7 +2141,7 @@ mod tests {
         };
 
         let stop = AtomicBool::new(false);
-        let diff = compute_pack_diff_with_extra_scan_roots(
+        let diff_first = compute_pack_diff_with_extra_scan_roots(
             &manifest_v2,
             &inbox,
             None,
@@ -2205,13 +2150,45 @@ mod tests {
             &stop,
         );
         // Must bind to existing_game in user_downloads — NOT create a second copy inside portable inbox!
-        assert_eq!(diff.target_dir, existing_game);
-        assert_eq!(diff.status, "update");
-        assert_eq!(diff.local_version.as_deref(), Some("1.0"));
-        assert_eq!(diff.unchanged_ids, vec![2]);
-        assert_eq!(diff.new_ids, vec![3]);
-        // Must detect old_removed_dlc.pak for deletion while keeping ignored saves/slot1.sav untouched!
-        assert_eq!(diff.removed_rels, vec!["old_removed_dlc.pak".to_string()]);
+        assert_eq!(diff_first.target_dir, existing_game);
+        assert_eq!(diff_first.status, "update");
+        assert_eq!(diff_first.local_version.as_deref(), Some("1.0"));
+        assert_eq!(diff_first.unchanged_ids, vec![2]);
+        assert_eq!(diff_first.new_ids, vec![3]);
+        // First update of an untracked folder MUST NOT mark any local-only / untracked files for deletion!
+        assert!(
+            diff_first.removed_rels.is_empty(),
+            "first untracked update must not mark local files for deletion: {:?}",
+            diff_first.removed_rels
+        );
+
+        // Once the pack's v1.0 file list IS tracked in packs.json, updating to v2.0 marks ONLY
+        // files previously supplied by v1.0 (old_removed_dlc.pak) — never local-only files!
+        save_installed_pack(
+            &swarm_dir,
+            "MyGame",
+            Some("mygame".into()),
+            Some("My Game".into()),
+            existing_game.clone(),
+            "1.0".into(),
+            vec![
+                "version.kittyconnect".into(),
+                "core.pak".into(),
+                "old_removed_dlc.pak".into(),
+                "saves/slot1.sav".into(),
+            ],
+        );
+        let diff_tracked = compute_pack_diff_with_extra_scan_roots(
+            &manifest_v2,
+            &inbox,
+            None,
+            &swarm_dir,
+            Some(&[]),
+            &stop,
+        );
+        assert_eq!(diff_tracked.target_dir, existing_game);
+        assert_eq!(diff_tracked.status, "update");
+        assert_eq!(diff_tracked.removed_rels, vec!["old_removed_dlc.pak".to_string()]);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
