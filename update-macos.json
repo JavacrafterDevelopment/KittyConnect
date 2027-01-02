@@ -2,31 +2,31 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.25.0",
-      "published": "2027-01-01T08:36:23Z",
-      "notes": "## What's Changed\n* Peer transfer names, dedicated Seeding area, 1 MB delta updates, and smart pack updates by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/40\n* Release 0.25.0 (peer names, Seeding area, delta updates) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/41\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.24.0...v0.25.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.0",
+      "version": "0.25.1",
+      "published": "2027-01-02T12:30:38Z",
+      "notes": "## What's Changed\n* Fix safe pack file removal and honor per-pack checkbox in Update all (v0.25.1) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/42\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.25.0...v0.25.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.0/KittyConnect-macos.zip",
-        "size": 19295040,
-        "sha256": "bada385f1733ba3999c2e3887ba16cbcad196603c6304b1917c425d6d538b3fc"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.1/KittyConnect-macos.zip",
+        "size": 19294315,
+        "sha256": "bec462bfeb23f5db0472a48deadf81c943d51fa31f9b1734b12ce930e6b916ad"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "2d821ccad52b2a1991d2e2f9bf6b72d6456ff8806f9132caceafc014bac2c5b0"
+          "sha256": "dc41ecc7c7464d3bd96130b288d62131c437b879e622a4e3ebc69c8d83b20ef7"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "1d05f7840f5f6d82cfee0dd0ee1e240487fff50dde2b340e79bb0d489003707b"
+          "sha256": "1724acc282a6827aa1550e9a59ff9e5eea968b61af281e833dfaa36dcabe9294"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 13367184,
-          "sha256": "1436f9cdec3cee49bb650a8c48536c4ff0301785b9931aad59e0b89b4c473670"
+          "sha256": "a7543e39cbf0cf6f2bb95f02afe58b645ac6eb1d0684e67d3c4ed04add082de0"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -41,7 +41,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "b9c45772599f04747ee80501ea534d57e10882b3d36a95de06c16b3f292d03e0"
+          "sha256": "ad16ff90e5968560c23b730baf4df8d2d28289ea83af5fef5a289cdb092c3025"
         },
         {
           "path": "Start KittyConnect.command",
@@ -396,31 +396,31 @@
       ]
     },
     "stable": {
-      "version": "0.25.0",
-      "published": "2027-01-01T08:36:23Z",
-      "notes": "## What's Changed\n* Peer transfer names, dedicated Seeding area, 1 MB delta updates, and smart pack updates by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/40\n* Release 0.25.0 (peer names, Seeding area, delta updates) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/41\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.24.0...v0.25.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.0",
+      "version": "0.25.1",
+      "published": "2027-01-02T12:30:38Z",
+      "notes": "## What's Changed\n* Fix safe pack file removal and honor per-pack checkbox in Update all (v0.25.1) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/42\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.25.0...v0.25.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.0/KittyConnect-macos.zip",
-        "size": 19295040,
-        "sha256": "bada385f1733ba3999c2e3887ba16cbcad196603c6304b1917c425d6d538b3fc"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.1/KittyConnect-macos.zip",
+        "size": 19294315,
+        "sha256": "bec462bfeb23f5db0472a48deadf81c943d51fa31f9b1734b12ce930e6b916ad"
       },
       "exe": "KittyConnect.app/Contents/MacOS/KittyConnect",
       "files": [
         {
           "path": "KittyConnect.app/Contents/Frameworks/libportside_net.dylib",
           "size": 35091168,
-          "sha256": "2d821ccad52b2a1991d2e2f9bf6b72d6456ff8806f9132caceafc014bac2c5b0"
+          "sha256": "dc41ecc7c7464d3bd96130b288d62131c437b879e622a4e3ebc69c8d83b20ef7"
         },
         {
           "path": "KittyConnect.app/Contents/Info.plist",
           "size": 1302,
-          "sha256": "1d05f7840f5f6d82cfee0dd0ee1e240487fff50dde2b340e79bb0d489003707b"
+          "sha256": "1724acc282a6827aa1550e9a59ff9e5eea968b61af281e833dfaa36dcabe9294"
         },
         {
           "path": "KittyConnect.app/Contents/MacOS/KittyConnect",
           "size": 13367184,
-          "sha256": "1436f9cdec3cee49bb650a8c48536c4ff0301785b9931aad59e0b89b4c473670"
+          "sha256": "a7543e39cbf0cf6f2bb95f02afe58b645ac6eb1d0684e67d3c4ed04add082de0"
         },
         {
           "path": "KittyConnect.app/Contents/Resources/KittyConnect.icns",
@@ -435,7 +435,7 @@
         {
           "path": "KittyConnect.app/Contents/_CodeSignature/CodeResources",
           "size": 3113,
-          "sha256": "b9c45772599f04747ee80501ea534d57e10882b3d36a95de06c16b3f292d03e0"
+          "sha256": "ad16ff90e5968560c23b730baf4df8d2d28289ea83af5fef5a289cdb092c3025"
         },
         {
           "path": "Start KittyConnect.command",

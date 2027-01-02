@@ -2,21 +2,21 @@
   "schema": 1,
   "channels": {
     "beta": {
-      "version": "0.25.0",
-      "published": "2027-01-01T08:36:23Z",
-      "notes": "## What's Changed\n* Peer transfer names, dedicated Seeding area, 1 MB delta updates, and smart pack updates by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/40\n* Release 0.25.0 (peer names, Seeding area, delta updates) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/41\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.24.0...v0.25.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.0",
+      "version": "0.25.1",
+      "published": "2027-01-02T12:30:38Z",
+      "notes": "## What's Changed\n* Fix safe pack file removal and honor per-pack checkbox in Update all (v0.25.1) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/42\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.25.0...v0.25.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.0/KittyConnect-windows-x64.zip",
-        "size": 15773070,
-        "sha256": "d28ed7b55ddc737c53f7dfa213675e3b731399a8e945f47c4dfd5f012764bda6"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.1/KittyConnect-windows-x64.zip",
+        "size": 15772950,
+        "sha256": "5715191738d22c3ab663014b3aeea2fb94109b6b8121f49686ef93246c3968cd"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 7248896,
-          "sha256": "57298a74beabf4cdc82f532bc36d28ba5fb8b352e3e9c62a250b7d900bdca0db"
+          "size": 7247872,
+          "sha256": "8f82df852b33b79432cb99da65b35ac79c78b4be0e76eb54afc65dad1da3c109"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -396,7 +396,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "fb7f611f10f7c99a58068a13cced9d3b6658fc3394feda464885d096cd24ba32"
+          "sha256": "bd13e30b396a0059952cc57bdbc77d07db9b7c833d7ce6bfe1a93e0588ee475b"
         },
         {
           "path": "Start KittyConnect.bat",
@@ -406,21 +406,21 @@
       ]
     },
     "stable": {
-      "version": "0.25.0",
-      "published": "2027-01-01T08:36:23Z",
-      "notes": "## What's Changed\n* Peer transfer names, dedicated Seeding area, 1 MB delta updates, and smart pack updates by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/40\n* Release 0.25.0 (peer names, Seeding area, delta updates) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/41\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.24.0...v0.25.0",
-      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.0",
+      "version": "0.25.1",
+      "published": "2027-01-02T12:30:38Z",
+      "notes": "## What's Changed\n* Fix safe pack file removal and honor per-pack checkbox in Update all (v0.25.1) by @JavacrafterDevelopment in https://github.com/JavacrafterDevelopment/KittyConnect/pull/42\n\n\n**Full Changelog**: https://github.com/JavacrafterDevelopment/KittyConnect/compare/v0.25.0...v0.25.1",
+      "page": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/tag/v0.25.1",
       "package": {
-        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.0/KittyConnect-windows-x64.zip",
-        "size": 15773070,
-        "sha256": "d28ed7b55ddc737c53f7dfa213675e3b731399a8e945f47c4dfd5f012764bda6"
+        "url": "https://github.com/JavacrafterDevelopment/KittyConnect/releases/download/v0.25.1/KittyConnect-windows-x64.zip",
+        "size": 15772950,
+        "sha256": "5715191738d22c3ab663014b3aeea2fb94109b6b8121f49686ef93246c3968cd"
       },
       "exe": "KittyConnect.exe",
       "files": [
         {
           "path": "KittyConnect.exe",
-          "size": 7248896,
-          "sha256": "57298a74beabf4cdc82f532bc36d28ba5fb8b352e3e9c62a250b7d900bdca0db"
+          "size": 7247872,
+          "sha256": "8f82df852b33b79432cb99da65b35ac79c78b4be0e76eb54afc65dad1da3c109"
         },
         {
           "path": "licenses/LICENSE-APACHE",
@@ -800,7 +800,7 @@
         {
           "path": "portside_net.dll",
           "size": 33508743,
-          "sha256": "fb7f611f10f7c99a58068a13cced9d3b6658fc3394feda464885d096cd24ba32"
+          "sha256": "bd13e30b396a0059952cc57bdbc77d07db9b7c833d7ce6bfe1a93e0588ee475b"
         },
         {
           "path": "Start KittyConnect.bat",
