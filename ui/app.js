@@ -1264,11 +1264,26 @@ window.addEventListener('dragleave', () => { if (--dragDepth <= 0) { dragDepth =
 window.addEventListener('dragover', (e) => { if (isFileDrag(e)) e.preventDefault(); });
 window.addEventListener('drop', (e) => { e.preventDefault(); dragDepth = 0; clearDropHot(); });
 
-$('recv-connect').addEventListener('click', () => post({ cmd: 'recv.connect', code: $('recv-code').value }));
+$('recv-connect').addEventListener('click', () => {
+  packDeleteChecked.clear();
+  post({ cmd: 'recv.connect', code: $('recv-code').value });
+});
 $('recv-code').addEventListener('keydown', (e) => { if (e.key === 'Enter') $('recv-connect').click(); });
-$('recv-stop').addEventListener('click', () => post({ cmd: 'recv.stop' }));
+$('recv-stop').addEventListener('click', () => {
+  packDeleteChecked.clear();
+  post({ cmd: 'recv.stop' });
+});
 $('recv-refresh').addEventListener('click', () => post({ cmd: 'recv.refresh' }));
-$('recv-all').addEventListener('click', () => post({ cmd: 'recv.getAll' }));
+$('recv-all').addEventListener('click', () => {
+  const deleteRemovedByRoot = {};
+  for (const [root, val] of packDeleteChecked.entries()) {
+    deleteRemovedByRoot[root] = !!val;
+  }
+  $('recv-packs').querySelectorAll('[data-pack-del]').forEach((cb) => {
+    deleteRemovedByRoot[cb.dataset.packDel] = !!cb.checked;
+  });
+  post({ cmd: 'recv.getAll', deleteRemovedByRoot });
+});
 $('recv-open').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-inbox').addEventListener('click', () => post({ cmd: 'recv.openInbox' }));
 $('recv-pick-inbox').addEventListener('click', () => post({ cmd: 'downloads.pickInbox' }));

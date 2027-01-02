@@ -362,7 +362,7 @@ struct RecvPackState {
     diff: Option<pack::PackDiff>,
     custom_dir: Option<PathBuf>,
     unpacking_local: bool,
-    auto_sync_after_check: bool,
+    auto_sync_after_check: Option<bool>,
 }
 
 struct ActivePackSync {
@@ -2010,7 +2010,15 @@ impl App {
                 self.queue_file_smart(id);
             }
             "recv.getAll" => {
-                self.queue_all_smart();
+                let mut delete_removed_by_root: HashMap<String, bool> = HashMap::new();
+                if let Some(obj) = msg["deleteRemovedByRoot"].as_object() {
+                    for (k, v) in obj {
+                        if let Some(b) = v.as_bool() {
+                            delete_removed_by_root.insert(k.clone(), b);
+                        }
+                    }
+                }
+                self.queue_all_smart(&delete_removed_by_root);
             }
             "recv.cancel" => {
                 let id = msg["id"].as_u64().unwrap_or(0);
